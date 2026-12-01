@@ -181,6 +181,18 @@ data class TmdbProductionCompany(
         get() = logoPath?.takeIf(String::isNotBlank)?.let { "https://image.tmdb.org/t/p/w300$it" }
 }
 
+/** A genre associated with a TMDB movie. */
+@Serializable
+data class TmdbMovieGenre(
+    @SerializedName("id")
+    @SerialName("id")
+    val id: Int,
+
+    @SerializedName("name")
+    @SerialName("name")
+    val name: String? = null
+)
+
 /**
  * Detailed movie record returned by TMDB `/movie/{id}` with appended credits.
  */
@@ -217,6 +229,10 @@ data class TmdbMovieDetails(
     @SerializedName("vote_count")
     @SerialName("vote_count")
     val voteCount: Int? = null,
+
+    @SerializedName("genres")
+    @SerialName("genres")
+    val genres: List<TmdbMovieGenre>? = emptyList(),
 
     @SerializedName("production_companies")
     @SerialName("production_companies")
@@ -469,4 +485,3 @@ data class TmdbMoviePage(
     @SerialName("results")
     val results: List<TmdbMovieSummary>? = emptyList()
 )
-

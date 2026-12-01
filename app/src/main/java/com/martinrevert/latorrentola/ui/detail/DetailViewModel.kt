@@ -21,6 +21,7 @@ import com.martinrevert.latorrentola.network.TmdbRepository
 import com.martinrevert.latorrentola.network.UserLibraryRepository
 import com.martinrevert.latorrentola.network.YtsRepository
 import com.martinrevert.latorrentola.utils.PreferenceManager
+import com.martinrevert.latorrentola.utils.TorrentioMetadataParser
 import com.martinrevert.latorrentola.model.user.PlaybackProgress
 import com.martinrevert.latorrentola.utils.TranslationManager
 import com.martinrevert.latorrentola.utils.UiText
@@ -133,10 +134,14 @@ class DetailViewModel @Inject constructor(
     /** Shows [movie] immediately, then refreshes its details and records genre visits. */
     fun setMovie(movie: Movie) {
         lastLoadAction = { setMovie(movie) }
+        if (movie.tmdbId != null) {
+            setTmdbMovie(movie)
+            return
+        }
         viewModelScope.launch {
             // Optimization: Show passed movie immediately to avoid blank loading screen without YTS cast
             val movieWithoutYtsCast = movie.copy(cast = null)
-            val isFavorite = ytsRepository.isFavorite(movie.id)
+            val isFavorite = ytsRepository.isFavorite(movie.id, movie.imdbCode)
             val initialYts = buildInitialYtsReleases(movieWithoutYtsCast)
             val initialBackdrop = movieWithoutYtsCast.backgroundImageOriginal ?: movieWithoutYtsCast.backgroundImage
             val hasImdb = !movieWithoutYtsCast.imdbCode.isNullOrBlank()
@@ -164,6 +169,11 @@ class DetailViewModel @Inject constructor(
                 if (!imdbId.isNullOrBlank()) {
                     val tmdbDetails = tmdbRepository.getMovieDetailsByImdbId(imdbId)
                     if (tmdbDetails != null) {
+                        fullMovie = fullMovie.copy(
+                            genres = tmdbDetails.genres.orEmpty()
+                                .mapNotNull { it.name?.takeIf(String::isNotBlank) }
+                                .takeIf { it.isNotEmpty() } ?: fullMovie.genres
+                        )
                         director = tmdbDetails.director
                         studioLogoUrl = tmdbDetails.studioLogoUrl
                         studioName = tmdbDetails.studioName
@@ -175,6 +185,7 @@ class DetailViewModel @Inject constructor(
                                 urlSmallImage = tmdbCastMember.fullProfileUrl
                             )
                         }
+
                         if (tmdbCast.isNotEmpty()) {
                             fullMovie = fullMovie.copy(cast = tmdbCast)
                         }
@@ -266,9 +277,105 @@ class DetailViewModel @Inject constructor(
         }
     }
 
+    private fun setTmdbMovie(seed: Movie) {
+        viewModelScope.launch {
+            _uiState.value = DetailUiState.Loading
+            try {
+                val tmdbId = requireNotNull(seed.tmdbId)
+                val imdbId = seed.imdbCode ?: tmdbRepository.getMovieImdbIdStrict(tmdbId)
+                val details = tmdbRepository.getMovieDetails(tmdbId)
+                val ytsMovie = imdbId?.let { imdb ->
+                    try {
+                        ytsRepository.searchMovies(imdb, 1).data?.movies.orEmpty().firstOrNull {
+                            com.martinrevert.latorrentola.utils.MediaIdHelper.normalizeImdbId(it.imdbCode) ==
+                                com.martinrevert.latorrentola.utils.MediaIdHelper.normalizeImdbId(imdb) &&
+                                it.torrents.orEmpty().any { torrent ->
+                                    !torrent.hash.isNullOrBlank() &&
+                                        TorrentioMetadataParser.isOfficialMovieRelease(torrent.type)
+                                }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+                val movie = seed.copy(
+                    id = ytsMovie?.id ?: seed.id.takeIf { it > 0 } ?: -tmdbId,
+                    imdbCode = imdbId,
+                    title = details?.title ?: seed.title,
+                    titleLong = listOfNotNull(
+                        details?.title ?: seed.title,
+                        details?.releaseYear?.takeIf(String::isNotBlank)
+                    ).joinToString(" "),
+                    year = details?.releaseYear?.toIntOrNull() ?: seed.year,
+                    rating = details?.voteAverage?.takeIf { it > 0.0 }
+                        ?.let { "%.1f".format(Locale.US, it) } ?: seed.rating,
+                    summary = details?.overview ?: seed.summary,
+                    descriptionFull = details?.overview ?: seed.descriptionFull,
+                    backgroundImage = details?.fullBackdropUrl ?: seed.backgroundImage,
+                    backgroundImageOriginal = details?.fullBackdropUrl ?: seed.backgroundImageOriginal,
+                    smallCoverImage = details?.fullPosterUrl ?: seed.smallCoverImage,
+                    mediumCoverImage = details?.fullPosterUrl ?: seed.mediumCoverImage,
+                    largeCoverImage = details?.fullPosterUrl ?: seed.largeCoverImage,
+                    torrents = ytsMovie?.torrents ?: seed.torrents,
+                    genres = details?.genres.orEmpty()
+                        .mapNotNull { it.name?.takeIf(String::isNotBlank) }
+                        .takeIf { it.isNotEmpty() } ?: seed.genres,
+                    cast = details?.credits?.cast.orEmpty().map { member ->
+                        Cast(
+                            name = member.name,
+                            characterName = member.character,
+                            urlSmallImage = member.fullProfileUrl
+                        )
+                    }.takeIf { it.isNotEmpty() } ?: seed.cast
+                )
+                val isFavorite = ytsRepository.isFavorite(movie.id, imdbId)
+                val tmdbMovie = imdbId?.let { tmdbRepository.findMovieByImdbId(it) }
+                val torrentioReleases = imdbId?.let {
+                    try {
+                        torrentioRepository.getMovieTorrents(it)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                }.orEmpty()
+                val ytsReleases = buildInitialYtsReleases(movie)
+                val ratings = imdbId?.let { omdbRepository.getRatingsByImdbId(it) }
+                val logoUrl = details?.logoUrl?.takeIf(String::isNotBlank)
+                    ?: tmdbRepository.getMovieLogo(tmdbId)
+                _uiState.value = DetailUiState.Success(
+                    movie = movie,
+                    isFavorite = isFavorite,
+                    releasesByQuality = groupAndSortReleases(ytsReleases + torrentioReleases),
+                    tmdbMovie = tmdbMovie,
+                    director = details?.director,
+                    studioLogoUrl = details?.studioLogoUrl,
+                    studioName = details?.studioName,
+                    ratings = ratings,
+                    backdropUrl = details?.fullBackdropUrl ?: movie.backgroundImageOriginal ?: movie.backgroundImage,
+                    logoUrl = logoUrl,
+                    isCastLoading = false
+                )
+                voiceJob?.cancel()
+                voiceJob = viewModelScope.launch { handleVoice(movie) }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                _uiState.value = DetailUiState.Error(
+                    UiText.DynamicString(e.localizedMessage ?: "Unable to load movie details.")
+                )
+            }
+        }
+    }
+
     /** Loads a movie by its YTS identifier and publishes loading, success, or error state. */
     fun setMovieById(movieId: Int) {
         lastLoadAction = { setMovieById(movieId) }
+        if (movieId < 0) {
+            fetchAndOpenMovieByTmdbId(tmdbMovieId = -movieId, fallbackTitle = "")
+            return
+        }
         viewModelScope.launch {
             _uiState.value = DetailUiState.Loading
             try {
@@ -286,6 +393,11 @@ class DetailViewModel @Inject constructor(
                     if (!imdbId.isNullOrBlank()) {
                         val tmdbDetails = tmdbRepository.getMovieDetailsByImdbId(imdbId)
                         if (tmdbDetails != null) {
+                            fullMovie = fullMovie.copy(
+                                genres = tmdbDetails.genres.orEmpty()
+                                    .mapNotNull { it.name?.takeIf(String::isNotBlank) }
+                                    .takeIf { it.isNotEmpty() } ?: fullMovie.genres
+                            )
                             director = tmdbDetails.director
                             studioLogoUrl = tmdbDetails.studioLogoUrl
                             studioName = tmdbDetails.studioName
@@ -402,14 +514,9 @@ class DetailViewModel @Inject constructor(
         return regex.find(input)?.value
     }
 
-    /** Resolves a TMDB movie to an IMDb ID when possible and searches YTS using that ID. */
+    /** Opens a TMDB movie directly while preserving its canonical IMDb identity. */
     fun fetchAndOpenMovieByTmdbId(tmdbMovieId: Int, fallbackTitle: String) {
-        viewModelScope.launch {
-            _uiState.value = DetailUiState.Loading
-            val imdbId = tmdbRepository.getMovieImdbId(tmdbMovieId)
-            val searchQuery = imdbId ?: fallbackTitle
-            setMovieByQuery(searchQuery)
-        }
+        setMovie(Movie(id = -tmdbMovieId, tmdbId = tmdbMovieId, title = fallbackTitle))
     }
 
     /** Speaks the movie title and optionally a translated or original summary. */
@@ -455,7 +562,7 @@ class DetailViewModel @Inject constructor(
     /** Adds [movie] to favorites or removes it if already saved. */
     fun toggleFavorite(movie: Movie) {
         viewModelScope.launch {
-            if (ytsRepository.isFavorite(movie.id)) {
+            if (ytsRepository.isFavorite(movie.id, movie.imdbCode)) {
                 ytsRepository.removeFavorite(movie)
                 _uiState.value = (uiState.value as? DetailUiState.Success)?.copy(isFavorite = false) ?: uiState.value
             } else {
@@ -551,7 +658,12 @@ class DetailViewModel @Inject constructor(
 
     /** Converts YTS torrents into [TorrentRelease] representations. */
     private fun buildInitialYtsReleases(movie: Movie): List<TorrentRelease> {
-        return movie.torrents?.map { torrentioRepository.fromYtsTorrent(it, movie.title.orEmpty()) } ?: emptyList()
+        return movie.torrents.orEmpty()
+            .filter {
+                !it.hash.isNullOrBlank() &&
+                    TorrentioMetadataParser.isOfficialMovieRelease(it.type)
+            }
+            .map { torrentioRepository.fromYtsTorrent(it, movie.title.orEmpty()) }
     }
 
     /** Deduplicates by infoHash, groups by video quality, and sorts each group by seeds descending. */

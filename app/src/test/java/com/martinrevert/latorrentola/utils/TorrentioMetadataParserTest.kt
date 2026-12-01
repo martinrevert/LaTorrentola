@@ -50,6 +50,18 @@ class TorrentioMetadataParserTest {
     }
 
     @Test
+    fun isOfficialMovieRelease_acceptsWebAndBluRayAndRejectsCameraSources() {
+        assertTrue(TorrentioMetadataParser.isOfficialMovieRelease("Film.1080p.WEB-DL.mkv"))
+        assertTrue(TorrentioMetadataParser.isOfficialMovieRelease("Film 2160p WEBRip"))
+        assertTrue(TorrentioMetadataParser.isOfficialMovieRelease("Film 1080p Blu-Ray"))
+        assertTrue(TorrentioMetadataParser.isOfficialMovieRelease("Film 1080p BDRip"))
+        assertFalse(TorrentioMetadataParser.isOfficialMovieRelease("Film 1080p TS"))
+        assertFalse(TorrentioMetadataParser.isOfficialMovieRelease("Film 1080p CAMRip"))
+        assertFalse(TorrentioMetadataParser.isOfficialMovieRelease("Film 1080p HDCAM"))
+        assertFalse(TorrentioMetadataParser.isOfficialMovieRelease("Film 1080p"))
+    }
+
+    @Test
     fun isEztvStream_detectsEztvProviderAndTitle() {
         val eztvStream = TorrentioStream(
             title = "Show S01E01 720p\n👤 50 💾 500 MB ⚙️ EZTV"

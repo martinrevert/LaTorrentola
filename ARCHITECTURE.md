@@ -392,7 +392,8 @@ if (context.isTvDevice()) {
 ## 5. Core Subsystems
 
 ### 5.1 Dual-Catalog Engine (Movies & TV Series)
-* **Movie Pipeline**: Catalogs are queried from YTS via `YtsRepository`. Detail requests enrich the movie with TMDB cast/crew credits (via IMDb ID resolution), OMDb aggregated ratings (Rotten Tomatoes, Metacritic, IMDb), and on-device ML Kit summary translation.
+* **Movie Pipeline**: `MovieCatalogRepository` uses TMDB for movie search and for a Home feed that interleaves popular titles and current releases; the final deduplicated Home candidates from both sources are limited to valid release dates within the inclusive rolling two-year window through today, so neither source can reintroduce older titles. Discovery lists require at least one usable YTS or Torrentio release with a recognized WEB/WEBRip/Blu-ray source; TS, CAM/CAMRip, and source-unclassified releases do not count toward availability or appear in movie torrent lists. Explicit TMDB search results remain visible even without a verified release so users can search for a title directly; opening its details still shows only qualifying torrents. Personal Favorites, Downloads, and Watch History remain intact and are not filtered by current release availability. Catalog availability requires a canonical IMDb ID; provider failures are treated as unknown availability rather than a confirmed absence. Detail screens load directly by TMDB ID and aggregate qualifying YTS and Torrentio releases, so a TMDB movie does not need a YTS catalog record to open. Movie genres come from the TMDB detail response and render as localized chips beneath the logo in handheld and TV layouts. Existing watch history remains keyed by its canonical IMDb `mediaId`; catalog changes do not alter Room entities, Firestore paths, or history keys. Detail requests enrich movies with TMDB cast/crew credits, OMDb aggregated ratings (Rotten Tomatoes, Metacritic, IMDb), and on-device ML Kit summary translation.
+* **Favorites Badge**: `HomeViewModel.favoritesCount` combines movie and TV favorites without a 99-item cap. The Home toolbar renders the badge in its own dynamically sized action area, centers the exact count, and expands the badge width as the count gains digits.
 * **TV Series Pipeline**: Powered by TMDB via `TmdbRepository` for series overview, seasons, and episodes. Episode torrent releases are resolved via `TvEpisodeReleasesRepository`, which queries both `TorrentioRepository` and `EztvRepository` (matching by numeric IMDb ID with `tt` stripped).
 * **Cinematic Immersive Layouts & TMDB Logo Resolution**: Both Handheld (`HandheldTvSeriesImmersiveContainer`) and Android TV (`TvSeriesImmersiveContainer`) utilize debounced D-pad/touch focus traversal (120ms) and dynamic transparent title logo resolution (`TmdbRepository.getTvSeriesLogo`) with cooperative coroutine cancellation and language-keyed memory caching.
 * **10-Foot D-Pad Accessibility on Episode Details**: `TvEpisodeDetailScreen` establishes seamless bidirectional focus bridges between top navigation, the hero episode still banner (supporting `adaptiveLongClickable` for watch progress options), and categorized torrent release lists.
@@ -495,20 +496,22 @@ To ensure optimal audio fidelity and prevent silent stereo downmixes:
 
 ### 5.8 Canonical Watch History, Cost-Optimized Sync & Completion Authority
 To guarantee seamless watch history parity and minimal cloud consumption across Torrents, Local files, and Network Storage (SMB/NFS):
-* **Canonical Movie IDs**: Standardized purely and exclusively on global industry-standard IMDb IDs (e.g. `"tt0111161"` for The Shawshank Redemption). All previous migration and retrocompatibility routines have been cleanly dismantled following full user migration in Room and Firestore. Raw infoHashes, filenames, or legacy numeric IDs are strictly prohibited.
-* **Canonical TV Episode IDs**: Standardized purely and exclusively on the IMDb composite format `"${imdbId}_s${season}_e${episode}"` (e.g. `"tt0944947_s1_e2"` for regular episodes, `"tt0944947_s0_e1"` for Season 0 specials). Legacy `"media_..."` / `"tmdb_..."` candidate formats and defensive cleanup deletions have been fully removed.
+* **Canonical Movie IDs**: New watch-history writes use global industry-standard IMDb IDs (e.g. `"tt0111161"` for The Shawshank Redemption). Raw infoHashes, filenames, or legacy numeric IDs are strictly prohibited for new writes.
+* **Canonical TV Episode IDs**: New writes use the IMDb composite format `"${imdbId}_s${season}_e${episode}"` (e.g. `"tt0944947_s1_e2"` for regular episodes, `"tt0944947_s0_e1"` for Season 0 specials). New records never use legacy `"media_..."`, `"tmdb_..."`, or `"tv_..."` keys.
   * **Season 0 Specials Canonical Integrity**: Season 0 episodes are parsed, resolved, and stored canonically as `${imdbId}_s0_e${episode}` instead of falling back to raw title strings.
   * **Season 0 Series Progress Exclusion**: Specials possess their own individual status chips in episode detail views, but are strictly excluded from series-level progress percentage calculations and completion state evaluations.
-* **Pure Canonical Single-Key Lookups & Zero Data Loss**: In `AppDatabase` (v15) and Firestore collections (`users/{uid}/watch_history`, `downloads`, `favorites_movies`, `favorites_tv`), items are accessed directly by canonical IMDb key (`tt...`), ensuring maximum performance without candidate multiplexing.
+* **Canonical IMDb Identity & Zero Data Loss**: Room and Firestore writes and all TV progress reads use canonical IMDb keys (`tt...`). Titles and numeric catalog IDs are never identity fallbacks. Existing noncanonical stored rows are left untouched.
   * **Sentinel Key Defense**: Attempted persistence of invalid or empty keys (`"unknown_movie"`, `"unknown_episode"`, or blank) is strictly intercepted and dropped in `UserLibraryRepository.savePlaybackProgress`, preventing corrupted document creation in Room or Firestore.
 * **Inverse Metadata Resolution (`MediaMetadataResolver`)**: Filenames from NAS or local storage are regex-cleaned and queried against TMDB/YTS asynchronously to resolve both numeric and IMDb IDs before saving watch history.
-* **Delimited Episode Title Matching & Movie Collision Prevention**:
-  * Fallback progress matching uses strict regex word boundaries (`isEpisodeTitleMatchingSeries`) and candidate episode verification (`isEpisodeCandidate`) to ensure TV series (e.g., "Halo") never match unrelated movies that share title prefixes (e.g., "Halloween").
+* **IMDb-Only Episode Progress Identity**:
+  * Episode progress is indexed and associated with series only by the canonical IMDb identifier embedded in the episode key, independent of display titles and TMDB numeric identifiers.
+  * Older Room favorites can have a blank `imdbId` because the schema migration added that column with an empty default. When canonical episode history exists, `SearchViewModel` resolves the favorite's IMDb identifier through TMDB using its saved TMDB series ID, then matches history only by IMDb. The corrected identifier may be cached in `tv_progress_cache`; the favorite record and watch-history rows are not rewritten. TMDB IDs are metadata lookup inputs, never progress identities.
+  * When a series is resolved from a history episode's IMDb ID, that queried canonical IMDb remains authoritative if TMDB's returned summary omits or disagrees with its external ID. Titles are display metadata only; unresolved or mismatched IMDb IDs produce no inferred progress, and Room/Firestore history rows are never changed.
 * **Upcoming Seasons & Availability Rules (`TvSeriesProgressCalculator`)**:
   * When a new season chip exists (e.g. Season 2) but has empty episode counts, has no available torrents, has not yet aired (`airDate > todayIso`), or has no air date announced yet (`airDate.isNullOrBlank()` for season > 1 when earlier seasons have aired), it is ignored in completion checks. If all previous available seasons are completed, the series status remains **"Watched"** until episodes of the new season air and become available.
   * Unreleased series with future air dates and 0 views remain **"Unwatched"**.
   * **Unified SSOT Progress Model**: `isSeriesWatched`, `isSeriesInProgress`, and `isSeriesUnwatched` derive directly from `TvSeriesProgressCalculator.calculateProgressPercent`. Completed series reach 100% without arbitrary caps and never appear in "Watching".
-  * **Offline-First Room TV Progress Cache (`tv_progress_cache`) & Lightweight Bounded Enrichment**: Because Room's `FavoriteTvSeriesEntity` stores lightweight summaries without `seasons`, `AppDatabase` (v15) adds a standalone device-shared `tv_progress_cache` table (`TvProgressCacheEntity` / `TvProgressCacheDao`) completely decoupled from `favorites_tv` and Firestore sync, with adaptive TTL (**6 hours** for ongoing/in-production series, **7 days** for ended/canceled series). When opening Favorites or Watching TV, `SearchViewModel` skips TMDB enrichment entirely for unwatched series with known IMDb IDs (and when watch history has no episodes), hydrates immediately from Room `tv_progress_cache` (offline-first, zero flicker), refreshes stale entries silently in the background, and fetches true cache misses concurrently (`Semaphore(6)` + `async`/`awaitAll`) via the lightweight `TmdbService.getTvProgressSummary` endpoint (`append_to_response="external_ids"`, ~3 KB instead of 500 KB–2 MB). While true misses are pending under progress-dependent filters (`IN_PROGRESS`, `WATCHED`, `UNWATCHED`), `_uiState.value` remains `SearchUiState.Loading` (`MovieListPlaceholder`), eliminating post-load poster shrinking. `HomeViewModel` also triggers a one-shot low-priority background pre-warm (`Semaphore(4)`) for favorited series with episode progress.
+  * **Offline-First Room TV Progress Cache (`tv_progress_cache`) & Lightweight Bounded Enrichment**: Because Room's `FavoriteTvSeriesEntity` stores lightweight summaries without `seasons`, `AppDatabase` (v15) adds a standalone device-shared `tv_progress_cache` table (`TvProgressCacheEntity` / `TvProgressCacheDao`) completely decoupled from `favorites_tv` and Firestore sync, with adaptive TTL (**6 hours** for ongoing/in-production series, **7 days** for ended/canceled series). When opening Favorites or Watching TV, `SearchViewModel` skips TMDB enrichment for known-IMDb series with no matching episode history (and when watch history has no episodes), hydrates cached metadata from Room first, refreshes stale entries silently in the background, and fetches true cache misses concurrently (`Semaphore(6)` + `async`/`awaitAll`) via the lightweight `TmdbService.getTvProgressSummary` endpoint (`append_to_response="external_ids"`). Favorites missing IMDb metadata are resolved from their saved TMDB series ID and TMDB external-ID metadata; title matching is never used. While true misses are pending under progress-dependent filters (`IN_PROGRESS`, `WATCHED`, `UNWATCHED`), `_uiState.value` remains `SearchUiState.Loading` (`MovieListPlaceholder`), eliminating post-load poster shrinking. `HomeViewModel` also triggers a one-shot low-priority background pre-warm (`Semaphore(4)`) for favorited series with episode progress.
 * **Favorites Filter Ordering & Watching Feeds Contract (`FavoritesFilter`)**:
   * **Favorites Filter Hierarchy**: The `FavoritesFilter` enum is strictly ordered to match user workflow priority: `IN_PROGRESS` (Watching), `UNWATCHED` (Unwatched), `WATCHED` (Watched), `ALL` (All), `MOVIES` (Movies), and `TV_SERIES` (TV Series).
   * **Default Filter**: `SearchViewModel` initializes `selectedFavoritesFilter` to `FavoritesFilter.IN_PROGRESS`, ensuring users instantly resume active media when opening their Favorites library.
@@ -548,8 +551,8 @@ To guarantee seamless watch history parity and minimal cloud consumption across 
   * On handheld devices, tapping any saved profile avatar invokes `BiometricAuthHelper.authenticate` (`androidx.biometric.BiometricPrompt` and `BiometricManager`) to unlock the profile via fingerprint, face, or device PIN/pattern passwordlessly. If the selected profile matches the active Firebase session, it proceeds immediately to `Route.Home` with a background delta sync; otherwise (or on biometric cancellation/fallback), it invokes Google Sign-In via Credential Manager.
   * On Android TV (`isTvDevice() == true`), avatars are navigated using standard D-pad spatial focus traversal, instantly activating the profile without biometric prompts.
 * **Controlled Cloud Synchronization**:
-  * **Bootstrap Sync**: When signing in on a new device, `syncFromCloud(forceFull = true)` performs a single one-shot batch read (`Source.SERVER`) and populates local Room tables.
-  * **Full Library Delta Sync**: Background library synchronizations (`syncFromCloud`) query changes modified after `lastSyncTimestamp` (`whereGreaterThan("updatedAt", lastSync)`), throttled to at most once every 15 minutes (delegating to `syncWatchHistoryDelta` when throttled).
+  * **Bootstrap Sync**: When signing in on a new device, `syncFromCloud(forceFull = true)` performs a one-shot bootstrap and populates local Room tables. For every account without `watch_history_backfill_v1` metadata, it also imports the entire `watch_history` collection in timestamp-descending pages of 100 documents. The per-user marker is written only after every page succeeds; failures leave it absent so a later sync retries, without changing the Room schema or canonical IMDb document keys. This repairs histories that older limited reads permanently skipped.
+  * **Full Library Delta Sync**: Background library synchronizations (`syncFromCloud`) query changes modified after `lastSyncTimestamp` (`whereGreaterThan("updatedAt", lastSync)`), throttled to at most once every 15 minutes (delegating to `syncWatchHistoryDelta` when throttled). Accounts still missing the one-time history backfill marker bypass this cooldown until the full paginated import succeeds.
   * **Near-Instant Watch History Delta Sync (`syncWatchHistoryDelta`)**: Dedicated single-field Firestore delta query (`whereGreaterThan("timestamp", lastSync - 5_000L).orderBy("timestamp", DESCENDING).limit(50)`, requiring zero composite indexes), serialized via `watchHistoryDeltaMutex` (with initial bootstrap delegated outside the mutex), tracked under `COLLECTION_KEY_WATCH_HISTORY_DELTA`, and throttled by a **30-second cooldown**. Automatically invoked on `MainActivity.onResume`, Favorites/Watching entry, and bypassed (`force = true`) on Home pull-to-refresh. Delivers ~0–30s cross-device progress convergence (e.g., Android TV → Phone) at minimal read cost while keeping the player's 10-second ticker strictly Room-only (`syncRemote = false`).
   * **Settings Sync**: Remote user settings (`settings/config`) are synchronized on login and saved on demand; individual ViewModels no longer attach duplicate real-time listeners.
 * **Google Credential Manager**: Modern, one-tap identity retrieval via `GetGoogleIdOption` passing ID Tokens directly to Firebase Auth.
@@ -597,21 +600,34 @@ sequenceDiagram
     participant LS as LoginScreen
     participant HS as HomeScreen
     participant VM as HomeViewModel
-    participant R as YtsRepository
-    participant N as YtsService
+    participant MC as MovieCatalogRepository
+    participant TR as TmdbRepository
+    participant TMDB as TMDB API
+    participant YTS as YtsRepository
+    participant TOR as TorrentioRepository
 
-    LS->>R: prefetchHomeFirstPage (singleton prefetchScope)
-    R->>N: listMovies(page=1) with 5s/8s failover timeouts
+    LS->>MC: prefetchHomeFirstPage (singleton prefetchScope)
+    MC->>TR: getPopularMovies + getNowPlayingMovies
+    TR->>TMDB: /movie/popular + /movie/now_playing
+    TMDB-->>TR: TMDB movie summaries
+    loop Candidate movies with bounded concurrency
+        MC->>TR: getMovieImdbIdStrict(tmdbId)
+        TR-->>MC: Canonical IMDb ID
+        par Availability checks by IMDb ID
+            MC->>YTS: searchMovies(imdbId)
+            MC->>TOR: getMovieTorrentsStrict(imdbId)
+        end
+    end
     U->>HS: Select Profile / Open Home
     HS->>VM: Observe uiState (StateFlow)
-    VM->>R: getMovies(page=1, filters)
-    R-->>VM: Coalesced / cached Page 1 movies
+    VM->>MC: getHomeMovies(page=1)
+    MC-->>VM: Cached TMDB movies with confirmed torrents
     VM-->>HS: Emit progressive Success state immediately
     HS-->>U: Render Page 1 grid with Haze frosted blur
-    VM->>R: Top up subsequent pages up to TARGET_INITIAL_BATCH
+    VM->>MC: Top up subsequent pages up to TARGET_INITIAL_BATCH
     U->>HS: Scroll to bottom
     HS->>VM: loadMore()
-    VM->>R: getMovies(nextPage, filters)
+    VM->>MC: getHomeMovies(nextPage)
 ```
 
 ### Diagram 2: Movie Details, TMDB Cast Enrichment & Torrent Launch
@@ -620,12 +636,24 @@ sequenceDiagram
     participant U as User
     participant DS as MovieDetailScreen
     participant VM as DetailViewModel
+    participant YTS as YtsRepository
+    participant TOR as TorrentioRepository
     participant TR as TmdbRepository
     participant TMDB as TMDB API
     participant MLK as Google ML Kit
     participant UREP as UserLibraryRepository
 
-    U->>DS: Tap movie poster
+    U->>DS: Tap TMDB movie poster
+    DS->>VM: fetchAndOpenMovieByTmdbId(tmdbId)
+    VM->>TR: getMovieDetails + getMovieImdbIdStrict
+    TR-->>VM: TMDB details + canonical IMDb ID
+    par Load torrent sources by IMDb ID
+        VM->>YTS: searchMovies(imdbId)
+        VM->>TOR: getMovieTorrents(imdbId)
+    end
+    VM-->>DS: TMDB detail + merged YTS/Torrentio releases
+    Note over VM,UREP: Watch history continues to use the same canonical IMDb mediaId
+    U->>DS: Open existing YTS movie
     DS->>VM: Initialize(Movie)
     VM->>MLK: translate(summary EN to ES)
     MLK-->>VM: Spanish summary
@@ -721,7 +749,9 @@ sequenceDiagram
     participant U as User
     participant SS as SearchScreen
     participant VM as SearchViewModel
+    participant MC as MovieCatalogRepository
     participant YTS as YtsRepository
+    participant TOR as TorrentioRepository
     participant TR as TmdbRepository
     participant UR as UserLibraryRepository
     participant FS as Cloud Firestore
@@ -729,8 +759,15 @@ sequenceDiagram
     U->>SS: Enter query or select tab
     alt Remote Movie Search
         SS->>VM: onSearch(query)
-        VM->>YTS: searchMovies(query)
-        YTS-->>VM: Filtered movie results
+        VM->>MC: searchMovies(query, page)
+        MC->>TR: searchMovies(query, page)
+        TR-->>MC: TMDB movie summaries
+        loop Canonical IMDb lookup and torrent availability
+            MC->>TR: getMovieImdbIdStrict(tmdbId)
+            MC->>YTS: searchMovies(imdbId)
+            MC->>TOR: getMovieTorrentsStrict(imdbId)
+        end
+        MC-->>VM: TMDB results with confirmed torrent availability
     else Actor & Director Person Search
         SS->>VM: onSearchPerson(query)
         VM->>TR: searchActors(query)

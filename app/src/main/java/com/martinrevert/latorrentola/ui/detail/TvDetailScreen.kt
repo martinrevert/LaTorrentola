@@ -69,7 +69,6 @@ import androidx.compose.material3.SheetValue
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -101,6 +100,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.tv.material3.Button as TvButton
 import androidx.tv.material3.ButtonDefaults as TvButtonDefaults
 import androidx.tv.material3.ClickableSurfaceDefaults
@@ -108,6 +108,7 @@ import androidx.tv.material3.Surface as TvSurface
 import coil3.compose.AsyncImage
 import com.martinrevert.latorrentola.R
 import com.martinrevert.latorrentola.utils.MediaIdHelper
+import com.martinrevert.latorrentola.utils.TvSeriesProgressCalculator
 import com.martinrevert.latorrentola.model.TMDB.TmdbCastCredit
 import com.martinrevert.latorrentola.model.TMDB.TmdbTvEpisode
 import com.martinrevert.latorrentola.model.TMDB.TmdbTvSeason
@@ -154,18 +155,18 @@ fun TvDetailScreen(
     onFilmographyCreditClick: (TmdbCastCredit) -> Unit = {},
     themeMode: Int? = null
 ) {
-    val uiState by viewModel.uiState.collectAsState()
-    val selectedSeason by viewModel.selectedSeason.collectAsState()
-    val seasonState by viewModel.seasonState.collectAsState()
-    val downloadedEpisodes by viewModel.downloadedEpisodes.collectAsState()
-    val watchHistoryMap by viewModel.watchHistoryMap.collectAsState()
-    val favoriteTvSeriesIds by viewModel.favoriteTvSeriesIds.collectAsState()
-    val favoriteActionError by viewModel.favoriteActionError.collectAsState()
-    val selectedActorDetail by viewModel.selectedActorDetail.collectAsState()
-    val isActorLoading by viewModel.isActorLoading.collectAsState()
-    val logoUrl by viewModel.logoUrl.collectAsState()
-    val isLogoLoading by viewModel.isLogoLoading.collectAsState()
-    val trailerKey by viewModel.trailerKey.collectAsState()
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val selectedSeason by viewModel.selectedSeason.collectAsStateWithLifecycle()
+    val seasonState by viewModel.seasonState.collectAsStateWithLifecycle()
+    val downloadedEpisodes by viewModel.downloadedEpisodes.collectAsStateWithLifecycle()
+    val watchHistoryMap by viewModel.watchHistoryMap.collectAsStateWithLifecycle()
+    val favoriteTvSeriesIds by viewModel.favoriteTvSeriesIds.collectAsStateWithLifecycle()
+    val favoriteActionError by viewModel.favoriteActionError.collectAsStateWithLifecycle()
+    val selectedActorDetail by viewModel.selectedActorDetail.collectAsStateWithLifecycle()
+    val isActorLoading by viewModel.isActorLoading.collectAsStateWithLifecycle()
+    val logoUrl by viewModel.logoUrl.collectAsStateWithLifecycle()
+    val isLogoLoading by viewModel.isLogoLoading.collectAsStateWithLifecycle()
+    val trailerKey by viewModel.trailerKey.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val resources = LocalResources.current
@@ -518,6 +519,9 @@ private fun TvSeriesDetailTvContent(
     val contentFocusRequester = remember { FocusRequester() }
     val firstCastFocusRequester = remember { FocusRequester() }
     val firstEpisodeFocusRequester = remember { FocusRequester() }
+    val episodeProgressIndex = remember(watchHistoryMap) {
+        TvSeriesProgressCalculator.buildEpisodeProgressIndex(watchHistoryMap.values)
+    }
 
     var isRevealed by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
@@ -901,17 +905,22 @@ private fun TvSeriesDetailTvContent(
                             R.string.tv_season_number,
                             season.seasonNumber
                         )
-                        val completedEpisodeNumbers = remember(seriesDownloads, watchHistoryMap, season.seasonNumber, series.id) {
+                        val completedEpisodeNumbers = remember(
+                            seriesDownloads,
+                            watchHistoryMap,
+                            season.seasonNumber,
+                            series.id,
+                            series.effectiveImdbId
+                        ) {
                             val numbers = seriesDownloads
                                 .filter { it.seasonNumber == season.seasonNumber }
                                 .map { it.episodeNumber }
                                 .toMutableSet()
-                            watchHistoryMap.forEach { (mediaId, progress) ->
-                                if (progress.isCompleted || progress.progressPercent >= 95) {
-                                    val parsed = MediaIdHelper.parseCanonicalEpisode(mediaId)
-                                    if (parsed != null && parsed.matchesSeries(series.effectiveImdbId) && parsed.second == season.seasonNumber) {
-                                        numbers.add(parsed.third)
-                                    }
+                            episodeProgressIndex.findEpisodesForSeries(
+                                series.effectiveImdbId
+                            ).forEach { (parsed, progress) ->
+                                if (parsed.seasonNumber == season.seasonNumber && progress.isCompleted) {
+                                    numbers.add(parsed.episodeNumber)
                                 }
                             }
                             numbers
@@ -1005,13 +1014,12 @@ private fun TvSeriesDetailTvContent(
                                     it.seasonNumber == (selectedSeasonNumber ?: episode.seasonNumber) &&
                                             it.episodeNumber == episode.episodeNumber
                                 }
-                                val mediaId = MediaIdHelper.forEpisode(
-                                    imdbId = series.effectiveImdbId,
-                                    seriesId = series.id,
-                                    seasonNumber = episode.seasonNumber,
-                                    episodeNumber = episode.episodeNumber
+                                val progress = TvSeriesProgressCalculator.findEpisodeProgress(
+                                    series,
+                                    episode.seasonNumber,
+                                    episode.episodeNumber,
+                                    episodeProgressIndex
                                 )
-                                val progress = watchHistoryMap[mediaId]
                                 val progressPercent = progress?.let { if (it.isCompleted) 100 else it.progressPercent }
                                 TvEpisodeCard(
                                     episode = episode,
@@ -1075,6 +1083,9 @@ private fun HandheldTvSeriesDetailContent(
     val isTablet = screenWidthDp >= 840
     val isWideScreen = screenWidthDp >= 600
     val isConstrainedWidth = screenWidthDp < 360
+    val episodeProgressIndex = remember(watchHistoryMap) {
+        TvSeriesProgressCalculator.buildEpisodeProgressIndex(watchHistoryMap.values)
+    }
 
     var isRevealed by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { isRevealed = true }
@@ -1417,17 +1428,22 @@ private fun HandheldTvSeriesDetailContent(
                             R.string.tv_season_number,
                             season.seasonNumber
                         )
-                        val completedEpisodeNumbers = remember(seriesDownloads, watchHistoryMap, season.seasonNumber, series.id) {
+                        val completedEpisodeNumbers = remember(
+                            seriesDownloads,
+                            watchHistoryMap,
+                            season.seasonNumber,
+                            series.id,
+                            series.effectiveImdbId
+                        ) {
                             val numbers = seriesDownloads
                                 .filter { it.seasonNumber == season.seasonNumber }
                                 .map { it.episodeNumber }
                                 .toMutableSet()
-                            watchHistoryMap.forEach { (mediaId, progress) ->
-                                if (progress.isCompleted || progress.progressPercent >= 95) {
-                                    val parsed = MediaIdHelper.parseCanonicalEpisode(mediaId)
-                                    if (parsed != null && parsed.matchesSeries(series.effectiveImdbId) && parsed.second == season.seasonNumber) {
-                                        numbers.add(parsed.third)
-                                    }
+                            episodeProgressIndex.findEpisodesForSeries(
+                                series.effectiveImdbId
+                            ).forEach { (parsed, progress) ->
+                                if (parsed.seasonNumber == season.seasonNumber && progress.isCompleted) {
+                                    numbers.add(parsed.episodeNumber)
                                 }
                             }
                             numbers
@@ -1510,13 +1526,12 @@ private fun HandheldTvSeriesDetailContent(
                                             it.seasonNumber == (selectedSeasonNumber ?: episode.seasonNumber) &&
                                                     it.episodeNumber == episode.episodeNumber
                                         }
-                                        val mediaId = MediaIdHelper.forEpisode(
-                                            imdbId = series.effectiveImdbId,
-                                            seriesId = series.id,
-                                            seasonNumber = episode.seasonNumber,
-                                            episodeNumber = episode.episodeNumber
+                                        val progress = TvSeriesProgressCalculator.findEpisodeProgress(
+                                            series,
+                                            episode.seasonNumber,
+                                            episode.episodeNumber,
+                                            episodeProgressIndex
                                         )
-                                        val progress = watchHistoryMap[mediaId]
                                         val progressPercent = progress?.let { if (it.isCompleted) 100 else it.progressPercent }
                                         Box(modifier = Modifier.weight(1f)) {
                                             TvEpisodeCard(
@@ -1542,13 +1557,12 @@ private fun HandheldTvSeriesDetailContent(
                                     it.seasonNumber == (selectedSeasonNumber ?: episode.seasonNumber) &&
                                             it.episodeNumber == episode.episodeNumber
                                 }
-                                val mediaId = MediaIdHelper.forEpisode(
-                                    imdbId = series.effectiveImdbId,
-                                    seriesId = series.id,
-                                    seasonNumber = episode.seasonNumber,
-                                    episodeNumber = episode.episodeNumber
+                                val progress = TvSeriesProgressCalculator.findEpisodeProgress(
+                                    series,
+                                    episode.seasonNumber,
+                                    episode.episodeNumber,
+                                    episodeProgressIndex
                                 )
-                                val progress = watchHistoryMap[mediaId]
                                 val progressPercent = progress?.let { if (it.isCompleted) 100 else it.progressPercent }
                                 TvEpisodeCard(
                                     episode = episode,

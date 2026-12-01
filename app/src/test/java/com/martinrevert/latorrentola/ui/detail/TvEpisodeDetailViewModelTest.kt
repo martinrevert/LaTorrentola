@@ -135,7 +135,6 @@ class TvEpisodeDetailViewModelTest {
             seasonNumber = seasonNum,
             episodes = listOf(episode)
         )
-
         viewModel.loadEpisode(
             seriesId = seriesId,
             seasonNumber = seasonNum,
@@ -178,7 +177,6 @@ class TvEpisodeDetailViewModelTest {
             seasonNumber = seasonNum,
             episodes = listOf(episode)
         )
-
         viewModel.loadEpisode(
             seriesId = seriesId,
             seasonNumber = seasonNum,
@@ -212,7 +210,6 @@ class TvEpisodeDetailViewModelTest {
             seasonNumber = seasonNum,
             episodes = emptyList()
         )
-
         viewModel.loadEpisode(
             seriesId = seriesId,
             seasonNumber = seasonNum,

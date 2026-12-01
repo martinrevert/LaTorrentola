@@ -49,6 +49,22 @@ interface TmdbService {
         @Query("language") language: String = TmdbLanguage.current()
     ): TmdbMoviePage
 
+    /** Retrieves a page of popular movies. */
+    @GET("movie/popular")
+    suspend fun getPopularMovies(
+        @Query("api_key") apiKey: String,
+        @Query("page") page: Int,
+        @Query("language") language: String = TmdbLanguage.current()
+    ): TmdbMoviePage
+
+    /** Retrieves a page of movies currently in theaters. */
+    @GET("movie/now_playing")
+    suspend fun getNowPlayingMovies(
+        @Query("api_key") apiKey: String,
+        @Query("page") page: Int,
+        @Query("language") language: String = TmdbLanguage.current()
+    ): TmdbMoviePage
+
     /** Retrieves a person's details and requested appended response data. */
     @GET("person/{person_id}")
     suspend fun getPersonDetail(

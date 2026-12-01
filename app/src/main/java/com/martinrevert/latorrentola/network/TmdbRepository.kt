@@ -16,6 +16,7 @@ import com.martinrevert.latorrentola.model.TMDB.TmdbTvSummary
 import com.martinrevert.latorrentola.model.TMDB.TmdbWatchProvider
 import com.martinrevert.latorrentola.model.TMDB.combineActingAndDirectingCredits
 import com.martinrevert.latorrentola.model.TMDB.sortedByYearDescending
+import com.martinrevert.latorrentola.utils.MediaIdHelper
 import com.martinrevert.latorrentola.model.YTS.Cast
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -68,6 +69,9 @@ class TmdbRepository @Inject constructor(
 
     /** In-memory cache of TMDB movie lookups keyed by IMDb ID. */
     private val movieResultCache = ConcurrentHashMap<String, TmdbMovieResult>()
+
+    /** In-memory cache of TMDB movie IMDb identifiers. */
+    private val movieImdbIdCache = ConcurrentHashMap<Int, String>()
 
     /** In-memory cache of TMDB movie details keyed by TMDB movie ID. */
     private val movieDetailsCache = ConcurrentHashMap<Int, TmdbMovieDetails>()
@@ -160,13 +164,23 @@ class TmdbRepository @Inject constructor(
     /** Returns a linked IMDb identifier for a TMDB movie, or `null` when unavailable. */
     suspend fun getMovieImdbId(tmdbMovieId: Int): String? {
         return try {
-            if (apiKey.isEmpty()) return null
-            val response = tmdbService.getMovieExternalIds(movieId = tmdbMovieId, apiKey = apiKey)
-            val imdbId = response.imdbId
-            if (imdbId.isNullOrEmpty()) null else imdbId
+            getMovieImdbIdStrict(tmdbMovieId)
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             null
         }
+    }
+
+    /** Resolves a TMDB movie's IMDb identifier, propagating request failures to availability checks. */
+    suspend fun getMovieImdbIdStrict(tmdbMovieId: Int): String? {
+        requireConfiguredApiKey()
+        require(tmdbMovieId > 0) { "TMDB movie ID must be positive." }
+        movieImdbIdCache[tmdbMovieId]?.let { return it }
+        val imdbId = tmdbService.getMovieExternalIds(movieId = tmdbMovieId, apiKey = apiKey)
+            .imdbId
+            ?.takeIf(String::isNotBlank)
+        if (imdbId != null) movieImdbIdCache[tmdbMovieId] = imdbId
+        return imdbId
     }
 
     /**
@@ -386,6 +400,18 @@ class TmdbRepository @Inject constructor(
             year = year,
             page = page
         )
+    }
+
+    /** Loads popular movies for the Home feed. */
+    suspend fun getPopularMovies(page: Int): TmdbMoviePage {
+        requireConfiguredApiKey()
+        return tmdbService.getPopularMovies(apiKey = apiKey, page = page)
+    }
+
+    /** Loads current theatrical releases for the Home feed. */
+    suspend fun getNowPlayingMovies(page: Int): TmdbMoviePage {
+        requireConfiguredApiKey()
+        return tmdbService.getNowPlayingMovies(apiKey = apiKey, page = page)
     }
 
     /**
@@ -651,8 +677,21 @@ class TmdbRepository @Inject constructor(
             if (apiKey.isEmpty()) return null
             val response = tmdbService.getTvExternalIds(seriesId = seriesId, apiKey = apiKey)
             val imdbId = response.imdbId
-            if (imdbId.isNullOrEmpty()) null else imdbId.removePrefix("tt")
+            val normalizedImdbId = MediaIdHelper.normalizeImdbId(imdbId)
+            if (normalizedImdbId != null) {
+                tvDetailsCache[seriesId]?.let { tvDetailsCache[seriesId] = it.copy(imdbId = normalizedImdbId) }
+                val cachedSummary = tvDetailsCache[seriesId]
+                    ?: tvProgressSummaryCache[seriesId]
+                    ?: tvProgressCacheDao?.get(seriesId)?.toTmdbTvSummary()
+                if (cachedSummary != null) {
+                    val updatedSummary = cachedSummary.copy(imdbId = normalizedImdbId)
+                    tvProgressSummaryCache[seriesId] = updatedSummary
+                    persistTvProgressSummary(updatedSummary)
+                }
+            }
+            normalizedImdbId?.removePrefix("tt")
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             null
         }
     }
@@ -673,6 +712,7 @@ class TmdbRepository @Inject constructor(
             )
             findResponse.tvResults?.firstOrNull()
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             null
         }
     }

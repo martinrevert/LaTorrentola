@@ -368,7 +368,7 @@ private fun SearchScreenContent(
     )
     val navBarHeight = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
-    val hasTopChips = isShowingFavorites || (!isTvMode && !isActorMode) ||
+    val hasTopChips = isShowingFavorites ||
         (isActorMode && actorUiState is SearchActorUiState.Success)
     val isTvMoviesSearch = isTv && !isTvMode && !isActorMode && !isShowingFavorites
     val isHandheldMoviesSearch = !isTv && !isTvMode && !isActorMode && !isShowingFavorites
@@ -414,6 +414,7 @@ private fun SearchScreenContent(
                                 isActorMode = isActorMode,
                                 modifier = Modifier
                                     .focusRequester(focusRequester)
+                                    .focusProperties { down = resultsFocusRequester }
                                     .then(if (isTv) Modifier.focusHighlight() else Modifier)
                                     .onPreviewKeyEvent { event ->
                                         if (isTv && (event.key == Key.Back || event.key == Key.Escape)) {
@@ -459,7 +460,7 @@ private fun SearchScreenContent(
     ) { padding ->
         if (isTv) {
             if (isTvMoviesSearch) {
-                // TV Movies Search: Full edge-to-edge immersive backdrop behind search bar and chips
+                // TV Movies Search: Full edge-to-edge immersive backdrop behind the search bar.
                 TvMovieImmersiveContainer(
                     focusedMovie = focusedMovie,
                     focusedMovieTmdb = focusedMovieTmdb,
@@ -470,7 +471,7 @@ private fun SearchScreenContent(
                     modifier = Modifier.fillMaxSize(),
                     topBar = {
                         TopAppBar(
-                            modifier = Modifier.focusProperties { down = qualityChipsFocusRequester },
+                            modifier = Modifier.focusProperties { down = resultsFocusRequester },
                             colors = TopAppBarDefaults.topAppBarColors(
                                 containerColor = Color.Transparent,
                                 scrolledContainerColor = Color.Transparent
@@ -516,18 +517,7 @@ private fun SearchScreenContent(
                             }
                         )
                     },
-                    chips = {
-                        if (uiState !is SearchUiState.Error) {
-                            QualityChips(
-                                options = qualityOptions,
-                                selectedQuality = selectedQuality ?: "All",
-                                onQualityClick = onQualityClick,
-                                modifier = Modifier
-                                    .focusRequester(qualityChipsFocusRequester)
-                                    .focusProperties { down = resultsFocusRequester }
-                            )
-                        }
-                    }
+                    chips = {}
                 ) {
                     when (uiState) {
                         is SearchUiState.Idle -> Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -591,15 +581,6 @@ private fun SearchScreenContent(
                                 .focusProperties { down = resultsFocusRequester }
                         )
                     }
-                } else if (!isTvMode) {
-                    QualityChips(
-                        options = qualityOptions,
-                        selectedQuality = selectedQuality ?: "All",
-                        onQualityClick = onQualityClick,
-                        modifier = Modifier
-                            .focusRequester(qualityChipsFocusRequester)
-                            .focusProperties { down = resultsFocusRequester }
-                    )
                 }
                 HorizontalDivider(
                     modifier = Modifier.padding(top = 4.dp),
@@ -782,15 +763,7 @@ private fun SearchScreenContent(
                         }
                     )
                 },
-                chips = {
-                    if (uiState !is SearchUiState.Error) {
-                        QualityChips(
-                            options = qualityOptions,
-                            selectedQuality = selectedQuality ?: "All",
-                            onQualityClick = onQualityClick
-                        )
-                    }
-                }
+                chips = {}
             ) {
                 when (uiState) {
                     is SearchUiState.Idle -> Box(
@@ -884,13 +857,6 @@ private fun SearchScreenContent(
                                     modifier = Modifier.focusRequester(qualityChipsFocusRequester)
                                 )
                             }
-                        } else if (!isTvMode) {
-                            QualityChips(
-                                options = qualityOptions,
-                                selectedQuality = selectedQuality ?: "All",
-                                onQualityClick = onQualityClick,
-                                modifier = Modifier.focusRequester(qualityChipsFocusRequester)
-                            )
                         }
                         HorizontalDivider(
                             modifier = Modifier.padding(top = 4.dp),

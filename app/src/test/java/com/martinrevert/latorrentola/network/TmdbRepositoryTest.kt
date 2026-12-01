@@ -25,6 +25,7 @@ import com.martinrevert.latorrentola.model.TMDB.TmdbWatchProvidersResponse
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.mockk
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
 import org.junit.Before
 import org.junit.Test
@@ -42,6 +43,61 @@ class TmdbRepositoryTest {
         coEvery { tvProgressCacheDao.getByIds(any()) } returns emptyList()
         coEvery { tvProgressCacheDao.getByImdbIds(any()) } returns emptyList()
         repository = TmdbRepository(tmdbService, tvGenreDao, tvProgressCacheDao)
+    }
+
+    @Test
+    fun `getTvImdbId rethrows coroutine cancellation`() = runTest {
+        val cancellation = CancellationException("cancelled")
+        coEvery {
+            tmdbService.getTvExternalIds(seriesId = 403, apiKey = any())
+        } throws cancellation
+
+        val thrown = try {
+            repository.getTvImdbId(403)
+            null
+        } catch (e: CancellationException) {
+            e
+        }
+
+        assertThat(thrown).isSameInstanceAs(cancellation)
+    }
+
+    @Test
+    fun `findTvSeriesByImdbId rethrows coroutine cancellation`() = runTest {
+        val cancellation = CancellationException("cancelled")
+        coEvery {
+            tmdbService.findByExternalId(externalId = "tt0000403", apiKey = any())
+        } throws cancellation
+
+        val thrown = try {
+            repository.findTvSeriesByImdbId("tt0000403")
+            null
+        } catch (e: CancellationException) {
+            e
+        }
+
+        assertThat(thrown).isSameInstanceAs(cancellation)
+    }
+
+    @Test
+    fun `getTvImdbId replaces a conflicting cached identity with TMDB external ID`() = runTest {
+        coEvery {
+            tmdbService.getTvProgressSummary(
+                seriesId = 403,
+                apiKey = any(),
+                appendToResponse = "external_ids",
+                language = any()
+            )
+        } returns TmdbTvSummary(id = 403, imdbId = "tt0000999", numberOfEpisodes = 2)
+        coEvery {
+            tmdbService.getTvExternalIds(seriesId = 403, apiKey = any())
+        } returns TmdbTvExternalIds(id = 403, imdbId = "tt0000403")
+
+        repository.getTvProgressSummary(seriesId = 403, forceRefresh = true)
+        val imdbId = repository.getTvImdbId(403)
+
+        assertThat(imdbId).isEqualTo("0000403")
+        assertThat(repository.getCachedTvProgressSummary(403)?.effectiveImdbId).isEqualTo("tt0000403")
     }
 
     @Test
@@ -572,4 +628,3 @@ class TmdbRepositoryTest {
         }
     }
 }
-

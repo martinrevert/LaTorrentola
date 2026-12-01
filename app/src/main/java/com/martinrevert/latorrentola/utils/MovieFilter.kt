@@ -22,7 +22,8 @@ object MovieFilter {
         movies: List<Movie>?,
         excludedLanguages: String,
         selectedQuality: String? = null,
-        minimumRating: Float? = null
+        minimumRating: Float? = null,
+        requireOfficialMovieRelease: Boolean = false
     ): List<Movie> {
         if (movies == null) return emptyList()
         
@@ -41,10 +42,17 @@ object MovieFilter {
             val langMatch = excludedList.isEmpty() || !excludedList.contains(movieLang)
             
             // Filter by quality
+            val officialReleaseMatch = !requireOfficialMovieRelease || movie.torrents.orEmpty().any { torrent ->
+                !torrent.hash.isNullOrBlank() &&
+                    TorrentioMetadataParser.isOfficialMovieRelease(torrent.type)
+            }
+
             val qualityMatch = if (selectedQuality == null || selectedQuality == "All") {
                 true
             } else {
                 movie.torrents?.any { torrent ->
+                    (!requireOfficialMovieRelease ||
+                        (!torrent.hash.isNullOrBlank() && TorrentioMetadataParser.isOfficialMovieRelease(torrent.type))) &&
                     when (selectedQuality) {
                         "1080p.x265" -> torrent.quality == "1080p" && torrent.type == "x265"
                         else -> torrent.quality == selectedQuality
@@ -55,7 +63,7 @@ object MovieFilter {
             val ratingMatch = minimumRating == null || minimumRating <= 0f ||
                 (movie.rating?.toDoubleOrNull()?.let { it >= minimumRating.toDouble() } ?: false)
             
-            langMatch && qualityMatch && ratingMatch
+            langMatch && qualityMatch && ratingMatch && officialReleaseMatch
         }
     }
 }

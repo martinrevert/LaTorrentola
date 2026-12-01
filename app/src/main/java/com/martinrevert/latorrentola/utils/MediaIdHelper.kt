@@ -7,7 +7,7 @@ import com.martinrevert.latorrentola.model.user.PlaybackProgress
  * Parsed components of an episode media identifier.
  *
  * Implements backward-compatible destructuring and properties:
- * - [first]: Int seriesId (always 0 in pure IMDb format).
+ * - [first]: Int seriesId (always 0 in the canonical IMDb format).
  * - [second]: season number.
  * - [third]: episode number.
  * - [seriesIdentifier]: raw series identifier string (e.g. "tt0944947").
@@ -16,7 +16,7 @@ import com.martinrevert.latorrentola.model.user.PlaybackProgress
 data class EpisodeComponents(
     val imdbId: String,
     val seasonNumber: Int,
-    val episodeNumber: Int
+    val episodeNumber: Int,
 ) {
     val first: Int get() = 0
     val second: Int get() = seasonNumber
@@ -39,12 +39,6 @@ data class EpisodeComponents(
         return false
     }
 
-    @Deprecated("seriesId is unused in pure IMDb canonical model", ReplaceWith("matchesSeries(targetImdbId, normTarget)"))
-    fun matchesSeries(
-        seriesId: Int,
-        targetImdbId: String?,
-        normTarget: String? = null
-    ): Boolean = matchesSeries(targetImdbId, normTarget)
 }
 
 /**

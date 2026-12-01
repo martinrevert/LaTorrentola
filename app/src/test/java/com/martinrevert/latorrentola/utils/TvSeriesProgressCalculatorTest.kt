@@ -637,7 +637,7 @@ class TvSeriesProgressCalculatorTest {
     }
 
     @Test
-    fun `inferImdbIdForSeries resolves IMDb ID when progress isEpisode is false but mediaId is canonical`() {
+    fun `canonical episode keys are indexed by IMDb regardless of episode flag`() {
         val epId = "tt0903747_s1_e1"
         val progress = PlaybackProgress(
             mediaId = epId,
@@ -647,8 +647,7 @@ class TvSeriesProgressCalculatorTest {
             isEpisode = false
         )
         val index = TvSeriesProgressCalculator.buildEpisodeProgressIndex(listOf(progress))
-        val inferred = index.inferImdbIdForSeries("Breaking Bad")
-        assertEquals("tt0903747", inferred)
+        assertEquals(1, index.findEpisodesForSeries("tt0903747").size)
     }
 
     @Test
@@ -670,4 +669,153 @@ class TvSeriesProgressCalculatorTest {
         assertEquals(false, TvSeriesProgressCalculator.isSeriesWatched(series, index))
         assertEquals(false, TvSeriesProgressCalculator.isSeriesUnwatched(series, index))
     }
+
+    @Test
+    fun `series progress never falls back to titles when IMDb IDs do not match`() {
+        val series = createSeries(
+            id = 500,
+            name = "Breaking Bad",
+            numberOfEpisodes = 2,
+            imdbId = "tt1111111"
+        )
+        val history = listOf(
+            PlaybackProgress(
+                mediaId = "tt0903747_s1_e1",
+                title = "Breaking Bad - S01E01 - Pilot",
+                positionMs = 1000L,
+                durationMs = 1000L,
+                isEpisode = true
+            ),
+            PlaybackProgress(
+                mediaId = "tt0903747_s1_e2",
+                title = "Breaking Bad - S01E02 - Cat's in the Bag",
+                positionMs = 960L,
+                durationMs = 1000L,
+                isEpisode = true
+            )
+        )
+        val index = TvSeriesProgressCalculator.buildEpisodeProgressIndex(history)
+
+        assertNull(TvSeriesProgressCalculator.calculateProgressPercent(series, index))
+        assertEquals(false, TvSeriesProgressCalculator.isSeriesWatched(series, index))
+        assertNull(TvSeriesProgressCalculator.findEpisodeProgress(series, 1, 1, index))
+    }
+
+    @Test
+    fun `canonical IMDb identity determines progress regardless of saved episode title`() {
+        val series = createSeries(
+            id = 84773,
+            name = "The Lord of the Rings: The Rings of Power",
+            numberOfEpisodes = 2,
+            imdbId = "tt7631058"
+        )
+        val history = (1..2).map { episode ->
+            PlaybackProgress(
+                mediaId = "tt7631058_s1_e$episode",
+                title = "A completely unrelated saved display title $episode",
+                positionMs = 960L,
+                durationMs = 1000L,
+                isEpisode = true
+            )
+        }
+        val index = TvSeriesProgressCalculator.buildEpisodeProgressIndex(history)
+
+        assertEquals(100, TvSeriesProgressCalculator.calculateProgressPercent(series, index))
+        assertEquals(true, TvSeriesProgressCalculator.isSeriesWatched(series, index))
+        assertEquals(false, TvSeriesProgressCalculator.isSeriesInProgress(series, index))
+    }
+
+    @Test
+    fun `matching IMDb identity remains authoritative regardless of saved title`() {
+        val series = createSeries(
+            id = 500,
+            name = "Breaking Bad",
+            numberOfEpisodes = 2,
+            imdbId = "tt1111111"
+        )
+        val unrelatedEpisode = PlaybackProgress(
+            mediaId = "tt1111111_s1_e1",
+            title = "Better Call Saul - S01E01 - Uno",
+            positionMs = 1000L,
+            durationMs = 1000L,
+            isEpisode = true
+        )
+        val index = TvSeriesProgressCalculator.buildEpisodeProgressIndex(listOf(unrelatedEpisode))
+
+        assertEquals(50, TvSeriesProgressCalculator.calculateProgressPercent(series, index))
+        assertEquals(true, TvSeriesProgressCalculator.isSeriesInProgress(series, index))
+    }
+
+    @Test
+    fun `historical numeric episode keys do not contribute to IMDb progress`() {
+        val series = createSeries(
+            id = 500,
+            name = "Test Series",
+            numberOfEpisodes = 2,
+            imdbId = "tt0903747"
+        )
+        val legacyProgress = PlaybackProgress(
+            mediaId = "media_500_s01_e02",
+            title = "Episode 2",
+            positionMs = 960L,
+            durationMs = 1000L,
+            isEpisode = true
+        )
+        val canonicalProgress = PlaybackProgress(
+            mediaId = "tt0903747_s1_e1",
+            title = "Episode 1",
+            positionMs = 950L,
+            durationMs = 1000L,
+            isEpisode = true
+        )
+        val index = TvSeriesProgressCalculator.buildEpisodeProgressIndex(
+            listOf(legacyProgress, canonicalProgress)
+        )
+
+        assertEquals(50, TvSeriesProgressCalculator.calculateProgressPercent(series, index))
+        assertEquals(false, TvSeriesProgressCalculator.isSeriesWatched(series, index))
+        assertNull(TvSeriesProgressCalculator.findEpisodeProgress(series, 1, 2, index))
+        assertEquals("media_500_s01_e02", legacyProgress.mediaId)
+    }
+
+    @Test
+    fun `series progress index ignores historical numeric IDs even when titles match`() {
+        val series = createSeries(
+            id = 500,
+            name = "Test Series",
+            numberOfEpisodes = 3,
+            imdbId = "tt0903747"
+        )
+        val history = listOf("tmdb", "media", "tv").map { prefix ->
+            PlaybackProgress(
+                mediaId = "${prefix}_500_s01_e02",
+                title = "Episode 2",
+                positionMs = 960L,
+                durationMs = 1000L,
+                isEpisode = true
+            )
+        }
+        val index = TvSeriesProgressCalculator.buildEpisodeProgressIndex(history)
+
+        assertEquals(0, index.findEpisodesForSeries("tt0903747").size)
+        assertNull(TvSeriesProgressCalculator.findEpisodeProgress(series, 1, 2, index))
+        assertNull(TvSeriesProgressCalculator.findEpisodeProgress(series, 2, 1, index))
+    }
+
+    @Test
+    fun `historical episode key is never attributed to a different TMDB series`() {
+        val series = createSeries(id = 500, name = "Test Series", numberOfEpisodes = 1)
+        val unrelatedProgress = PlaybackProgress(
+            mediaId = "media_501_s1_e1",
+            title = "Episode 1",
+            positionMs = 1000L,
+            durationMs = 1000L,
+            isEpisode = true
+        )
+        val index = TvSeriesProgressCalculator.buildEpisodeProgressIndex(listOf(unrelatedProgress))
+
+        assertNull(TvSeriesProgressCalculator.calculateProgressPercent(series, index))
+        assertEquals(true, TvSeriesProgressCalculator.isSeriesUnwatched(series, index))
+    }
+
 }

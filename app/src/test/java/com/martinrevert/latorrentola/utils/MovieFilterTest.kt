@@ -2,6 +2,7 @@ package com.martinrevert.latorrentola.utils
 
 import com.google.common.truth.Truth.assertThat
 import com.martinrevert.latorrentola.model.YTS.Movie
+import com.martinrevert.latorrentola.model.YTS.Torrent
 import org.junit.Test
 
 class MovieFilterTest {
@@ -78,5 +79,26 @@ class MovieFilterTest {
         val result = MovieFilter.filterMovies(movies, "")
 
         assertThat(result.map { it.id }).containsExactly(100)
+    }
+
+    @Test
+    fun `official release requirement filters discovery results but remains opt in`() {
+        val movies = listOf(
+            Movie(id = 1, torrents = listOf(Torrent(hash = "cam", type = "camrip"))),
+            Movie(id = 2, torrents = listOf(Torrent(hash = "ts", type = "ts"))),
+            Movie(id = 3, torrents = listOf(Torrent(hash = "web", type = "web"))),
+            Movie(id = 4, torrents = listOf(Torrent(hash = "bluray", type = "bluray"))),
+            Movie(id = 5, torrents = listOf(Torrent(hash = null, type = "web")))
+        )
+
+        assertThat(MovieFilter.filterMovies(movies, "").map { it.id })
+            .containsExactly(1, 2, 3, 4, 5)
+        assertThat(
+            MovieFilter.filterMovies(
+                movies,
+                "",
+                requireOfficialMovieRelease = true
+            ).map { it.id }
+        ).containsExactly(3, 4)
     }
 }

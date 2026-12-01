@@ -744,6 +744,8 @@ private fun HandheldMovieDetailContent(
                             maxLines = 2
                         )
 
+                        MovieGenreChips(genres = movie.genres)
+
                         Spacer(modifier = Modifier.height(12.dp))
 
                         HandheldMetadataBadges(movie = movie, tmdbMovie = tmdbMovie)
@@ -844,6 +846,8 @@ private fun HandheldMovieDetailContent(
                             maxWidth = 260.dp,
                             maxLines = 2
                         )
+
+                        MovieGenreChips(genres = movie.genres)
 
                         Spacer(modifier = Modifier.height(8.dp))
 
@@ -1138,17 +1142,35 @@ private fun HandheldMetadataBadges(
             }
         }
 
-        movie.genres?.take(2)?.forEach { genre ->
-            val translatedGenre = GenreTranslation.getGenreText(genre).asString()
+    }
+}
+
+@Composable
+private fun MovieGenreChips(
+    genres: List<String>?,
+    modifier: Modifier = Modifier
+) {
+    val visibleGenres = genres.orEmpty()
+        .map(String::trim)
+        .filter(String::isNotEmpty)
+        .distinct()
+    if (visibleGenres.isEmpty()) return
+
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        visibleGenres.forEach { genre ->
             Box(
                 modifier = Modifier
-                    .clip(MaterialTheme.shapes.extraSmall)
-                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
-                    .padding(horizontal = 6.dp, vertical = 3.dp)
+                    .clip(MaterialTheme.shapes.small)
+                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.82f))
+                    .padding(horizontal = 10.dp, vertical = 5.dp)
             ) {
                 Text(
-                    text = translatedGenre,
-                    style = MaterialTheme.typography.labelSmall,
+                    text = GenreTranslation.getGenreText(genre).asString(),
+                    style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     softWrap = false
@@ -1650,6 +1672,8 @@ private fun TvMovieDetailContent(
                         maxLines = 2
                     )
 
+                    MovieGenreChips(genres = movie.genres)
+
                     Spacer(modifier = Modifier.height(14.dp))
 
                     // Metadata Badges Row (Year, Duration, MPA, Language, Genres)
@@ -1724,21 +1748,6 @@ private fun TvMovieDetailContent(
                             }
                         }
 
-                        movie.genres?.take(3)?.forEach { genre ->
-                            val translatedGenre = GenreTranslation.getGenreText(genre).asString()
-                            Box(
-                                modifier = Modifier
-                                    .clip(MaterialTheme.shapes.extraSmall)
-                                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
-                                    .padding(horizontal = 8.dp, vertical = 4.dp)
-                            ) {
-                                Text(
-                                    text = translatedGenre,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                            }
-                        }
                     }
 
                     // Director & Studio Information

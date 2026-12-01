@@ -8,6 +8,7 @@ import com.martinrevert.latorrentola.model.date.DateLastVisit
 import com.martinrevert.latorrentola.model.user.PlaybackProgress
 import com.martinrevert.latorrentola.model.TMDB.TmdbMovieResult
 import com.martinrevert.latorrentola.network.AuthRepository
+import com.martinrevert.latorrentola.network.MovieCatalogRepository
 import com.martinrevert.latorrentola.network.TmdbRepository
 import com.martinrevert.latorrentola.network.UserLibraryRepository
 import com.martinrevert.latorrentola.network.YtsRepository
@@ -49,8 +50,24 @@ class HomeViewModel @Inject constructor(
     private val userLibraryRepository: UserLibraryRepository,
     private val preferenceManager: PreferenceManager,
     private val authRepository: AuthRepository,
-    private val tmdbRepository: TmdbRepository
+    private val tmdbRepository: TmdbRepository,
+    private val movieCatalogRepository: MovieCatalogRepository
 ) : ViewModel() {
+
+    constructor(
+        ytsRepository: YtsRepository,
+        userLibraryRepository: UserLibraryRepository,
+        preferenceManager: PreferenceManager,
+        authRepository: AuthRepository,
+        tmdbRepository: TmdbRepository
+    ) : this(
+        ytsRepository,
+        userLibraryRepository,
+        preferenceManager,
+        authRepository,
+        tmdbRepository,
+        MovieCatalogRepository(tmdbRepository, ytsRepository, null)
+    )
 
     companion object {
         private const val TARGET_INITIAL_BATCH = 18
@@ -315,20 +332,20 @@ class HomeViewModel @Inject constructor(
                     canLoadMore &&
                     (addedInBatch == 0 || (lastPageWasFull && addedInBatch < targetBatchSize && pagesFetchedInBatch < MAX_PAGES_PER_BATCH))
                 ) {
-                    val result = ytsRepository.getMovies(
-                        currentPage,
-                        _selectedQuality.value,
-                        preferenceManager.getMinimumRating()
-                    )
+                    val result = movieCatalogRepository.getHomeMovies(currentPage)
                     if (generation != requestGeneration) return@launch
-                    val moviesFromApi = result.data?.movies
+                    val moviesFromApi = result.movies
 
                     if (moviesFromApi.isNullOrEmpty()) {
-                        canLoadMore = false
-                        break
+                        canLoadMore = result.hasMore
+                        if (!canLoadMore) break
+                        pagesFetchedInBatch++
+                        currentPage++
+                        continue
                     }
 
-                    lastPageWasFull = moviesFromApi.size >= YTS_PAGE_SIZE
+                    lastPageWasFull = result.hasMore
+                    canLoadMore = result.hasMore
                     pagesFetchedInBatch++
                     currentPage++
 
@@ -426,21 +443,23 @@ class HomeViewModel @Inject constructor(
                     canLoadMore &&
                     (addedInBatch == 0 || (lastPageWasFull && addedInBatch < TARGET_INITIAL_BATCH && pagesFetchedInBatch < MAX_PAGES_PER_BATCH))
                 ) {
-                    val result = ytsRepository.getMovies(
+                    val result = movieCatalogRepository.getHomeMovies(
                         page = currentPage,
-                        quality = _selectedQuality.value,
-                        minimumRating = preferenceManager.getMinimumRating(),
-                        forceRefresh = showIndicator
+                        forceRefresh = currentPage == 1 && (force || showIndicator)
                     )
                     if (generation != requestGeneration) return@launch
-                    val moviesFromApi = result.data?.movies
+                    val moviesFromApi = result.movies
 
                     if (moviesFromApi.isNullOrEmpty()) {
-                        canLoadMore = false
-                        break
+                        canLoadMore = result.hasMore
+                        if (!canLoadMore) break
+                        pagesFetchedInBatch++
+                        currentPage++
+                        continue
                     }
 
-                    lastPageWasFull = moviesFromApi.size >= YTS_PAGE_SIZE
+                    lastPageWasFull = result.hasMore
+                    canLoadMore = result.hasMore
                     pagesFetchedInBatch++
                     currentPage++
 
@@ -510,7 +529,7 @@ class HomeViewModel @Inject constructor(
                 val candidates = favoriteSeries.filter { series ->
                     if (!series.seasons.isNullOrEmpty()) return@filter false
                     val normImdb = MediaIdHelper.normalizeImdbId(series.effectiveImdbId)
-                    normImdb == null || progressIndex.findEpisodesForSeries(normImdb, series.name.orEmpty()).isNotEmpty()
+                    normImdb != null && progressIndex.findEpisodesForSeries(normImdb).isNotEmpty()
                 }
                 if (candidates.isEmpty()) return@launch
 

@@ -58,6 +58,32 @@ class TorrentioRepositoryTest {
     }
 
     @Test
+    fun getMovieTorrents_excludesCameraReleasesAndUnclassifiedSources() = runTest {
+        val webRelease = TorrentioStream(
+            name = "Torrentio\n1080p",
+            title = "Film.2025.1080p.WEB-DL\n👤 20 💾 2 GB ⚙️ 1337x",
+            infoHash = "WEB_HASH"
+        )
+        val camRelease = TorrentioStream(
+            name = "Torrentio\n1080p",
+            title = "Film.2025.1080p.CAMRip\n👤 200 💾 1 GB ⚙️ 1337x",
+            infoHash = "CAM_HASH"
+        )
+        val unknownSource = TorrentioStream(
+            name = "Torrentio\n1080p",
+            title = "Film.2025.1080p.x264\n👤 100 💾 1 GB ⚙️ 1337x",
+            infoHash = "UNKNOWN_HASH"
+        )
+        coEvery { torrentioService.getMovieStreams("tt1234567") } returns
+            TorrentioResponse(listOf(webRelease, camRelease, unknownSource))
+
+        val releases = repository.getMovieTorrents("tt1234567")
+
+        assertEquals(1, releases.size)
+        assertEquals("web_hash", releases.single().hash)
+    }
+
+    @Test
     fun getSeriesTorrents_filtersOutEztvAndSeasonPacks() = runTest {
         val singleEpisodeValid = TorrentioStream(
             name = "Torrentio\n1080p",

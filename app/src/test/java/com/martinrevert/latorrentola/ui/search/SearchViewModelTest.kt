@@ -14,6 +14,8 @@ import com.martinrevert.latorrentola.model.YTS.Movie
 import com.martinrevert.latorrentola.model.YTS.MovieDetails
 import com.martinrevert.latorrentola.model.YTS.Torrent
 import com.martinrevert.latorrentola.model.user.PlaybackProgress
+import com.martinrevert.latorrentola.network.MovieCatalogPage
+import com.martinrevert.latorrentola.network.MovieCatalogRepository
 import com.martinrevert.latorrentola.network.PersistedTvProgress
 import com.martinrevert.latorrentola.network.TmdbRepository
 import com.martinrevert.latorrentola.network.TmdbTvFeed
@@ -42,6 +44,7 @@ class SearchViewModelTest {
 
     private val repository: YtsRepository = mockk(relaxed = true)
     private val tmdbRepository: TmdbRepository = mockk(relaxed = true)
+    private val movieCatalogRepository: MovieCatalogRepository = mockk(relaxed = true)
     private val userLibraryRepository: UserLibraryRepository = mockk(relaxed = true)
     private val preferenceManager: com.martinrevert.latorrentola.utils.PreferenceManager = mockk(relaxed = true)
     private lateinit var viewModel: SearchViewModel
@@ -57,18 +60,25 @@ class SearchViewModelTest {
         coEvery { tmdbRepository.getPersistedTvProgressSummariesByImdbIds(any()) } returns emptyMap()
         coEvery { tmdbRepository.getTvDetails(any()) } answers { TmdbTvSummary(id = firstArg()) }
         coEvery { tmdbRepository.getTvProgressSummary(any(), any()) } answers { TmdbTvSummary(id = firstArg()) }
+        coEvery { movieCatalogRepository.searchMovies(any(), any()) } returns MovieCatalogPage(emptyList(), false)
         every { preferenceManager.getFilteredLanguages() } returns ""
         every { preferenceManager.filteredLanguagesFlow } returns MutableStateFlow("")
         every { preferenceManager.getMinimumRating() } returns 6f
         every { preferenceManager.minimumRatingFlow } returns MutableStateFlow(6f)
-        viewModel = SearchViewModel(repository, tmdbRepository, userLibraryRepository, preferenceManager, mainDispatcherRule.testDispatcher)
+        viewModel = SearchViewModel(
+            repository,
+            tmdbRepository,
+            userLibraryRepository,
+            preferenceManager,
+            movieCatalogRepository,
+            mainDispatcherRule.testDispatcher
+        )
     }
 
     @Test
     fun `pure search should not apply minimum IMDb rating`() = runTest {
         val unratedMovie = Movie(id = 1, title = "Search Result", rating = "2.0")
-        coEvery { repository.searchMovies("query", 1, null) } returns
-            MovieDetails(data = Data(movies = listOf(unratedMovie)))
+        coEvery { movieCatalogRepository.searchMovies("query", 1) } returns MovieCatalogPage(listOf(unratedMovie), false)
 
         viewModel.search("query")
 
@@ -84,7 +94,7 @@ class SearchViewModelTest {
     @Test
     fun `search should update state to Success when results found`() = runTest {
         val movies = listOf(Movie(id = 1, title = "Search Result"))
-        coEvery { repository.searchMovies("query", 1, null) } returns MovieDetails(data = Data(movies = movies))
+        coEvery { movieCatalogRepository.searchMovies("query", 1) } returns MovieCatalogPage(movies, false)
 
         viewModel.search("query")
 
@@ -95,7 +105,7 @@ class SearchViewModelTest {
 
     @Test
     fun `search with empty results should update state to Empty`() = runTest {
-        coEvery { repository.searchMovies("empty", 1, null) } returns MovieDetails(data = Data(movies = emptyList()))
+        coEvery { movieCatalogRepository.searchMovies("empty", 1) } returns MovieCatalogPage(emptyList(), false)
 
         viewModel.search("empty")
 
@@ -105,7 +115,12 @@ class SearchViewModelTest {
     @Test
     fun `searchByGenre should update state to Success`() = runTest {
         val movies = listOf(
-            Movie(id = 1, title = "Genre Movie", rating = "7"),
+            Movie(
+                id = 1,
+                title = "Genre Movie",
+                rating = "7",
+                torrents = listOf(Torrent(hash = "official-web", type = "web"))
+            ),
             Movie(id = 2, title = "Low-rated genre movie", rating = "5")
         )
         coEvery { repository.searchByGenre("Action", 1, null) } returns MovieDetails(data = Data(movies = movies))
@@ -253,30 +268,30 @@ class SearchViewModelTest {
 
     @Test
     fun `loadMore should deduplicate and append movies`() = runTest {
-        val firstPage = listOf(Movie(id = 1, title = "Movie 1"))
-        coEvery { repository.searchMovies("query", 1, null) } returns MovieDetails(data = Data(movies = firstPage))
+        val firstPage = (1..18).map { Movie(id = it, title = "Movie $it") }
+        coEvery { movieCatalogRepository.searchMovies("query", 1) } returns MovieCatalogPage(firstPage, true)
 
         viewModel.search("query")
-        assertThat((viewModel.uiState.value as SearchUiState.Success).movies).hasSize(1)
+        assertThat((viewModel.uiState.value as SearchUiState.Success).movies).hasSize(18)
 
         val secondPage = listOf(
             Movie(id = 1, title = "Movie 1"), // Duplicate
-            Movie(id = 2, title = "Movie 2")  // New
+            Movie(id = 19, title = "Movie 19")  // New
         )
-        coEvery { repository.searchMovies("query", 2, null) } returns MovieDetails(data = Data(movies = secondPage))
+        coEvery { movieCatalogRepository.searchMovies("query", 2) } returns MovieCatalogPage(secondPage, false)
 
         viewModel.loadMore()
 
         val state = viewModel.uiState.value
         assertThat(state).isInstanceOf(SearchUiState.Success::class.java)
         val success = state as SearchUiState.Success
-        assertThat(success.movies).hasSize(2)
-        assertThat(success.movies.map { it.id }).containsExactly(1, 2)
+        assertThat(success.movies).hasSize(19)
+        assertThat(success.movies.map { it.id }).contains(19)
     }
 
     @Test
     fun `error should update state to Error`() = runTest {
-        coEvery { repository.searchMovies(any(), any(), any()) } throws Exception("Search Error")
+        coEvery { movieCatalogRepository.searchMovies(any(), any()) } throws Exception("Search Error")
 
         viewModel.search("error")
 
@@ -292,7 +307,7 @@ class SearchViewModelTest {
             Movie(id = 2, title = "ES", language = "es")
         )
         every { preferenceManager.getFilteredLanguages() } returns "es"
-        coEvery { repository.searchMovies("query", 1, null) } returns MovieDetails(data = Data(movies = movies))
+        coEvery { movieCatalogRepository.searchMovies("query", 1) } returns MovieCatalogPage(movies, false)
 
         viewModel.search("query")
 
@@ -304,20 +319,16 @@ class SearchViewModelTest {
     }
 
     @Test
-    fun `setQuality should reload results with new quality`() = runTest {
-        coEvery { repository.searchMovies("query", 1, null) } returns MovieDetails(
-            data = Data(movies = listOf(Movie(id = 1)))
-        )
+    fun `setQuality should not alter the TMDB catalog results`() = runTest {
+        val movie = Movie(id = 1)
+        coEvery { movieCatalogRepository.searchMovies("query", 1) } returns MovieCatalogPage(listOf(movie), false)
         viewModel.search("query")
 
-        coEvery { repository.searchMovies("query", 1, "720p") } returns MovieDetails(
-            data = Data(movies = listOf(Movie(id = 2, torrents = listOf(Torrent(quality = "720p")))))
-        )
         viewModel.setQuality("720p")
 
         assertThat(viewModel.selectedQuality.value).isEqualTo("720p")
         val state = viewModel.uiState.value
-        assertThat((state as SearchUiState.Success).movies[0].id).isEqualTo(2)
+        assertThat((state as SearchUiState.Success).movies).containsExactly(movie)
     }
 
     @Test
@@ -600,7 +611,7 @@ class SearchViewModelTest {
     }
 
     @Test
-    fun `showWatchingTvSeries preserves canonical imdbId when series is resolved via findTvSeriesByImdbId`() = runTest {
+    fun `showWatchingTvSeries preserves history IMDb when TMDB summary returns a different IMDb`() = runTest {
         val episodeProgress = PlaybackProgress(
             mediaId = "tt0000055_s1_e1",
             title = "Episode 1",
@@ -608,17 +619,17 @@ class SearchViewModelTest {
             durationMs = 1000000L,
             isEpisode = true
         )
-        val tmdbResultWithoutImdb = TmdbTvSummary(
+        val tmdbResultWithDifferentImdb = TmdbTvSummary(
             id = 55,
-            imdbId = null,
+            imdbId = "tt0000056",
             name = "Different Name",
             numberOfEpisodes = 10,
             seasons = listOf(TmdbTvSeason(id = 2, seasonNumber = 1, episodeCount = 10))
         )
         every { userLibraryRepository.getFavoriteTvSeries() } returns flowOf(emptyList())
         every { userLibraryRepository.getWatchHistory() } returns flowOf(listOf(episodeProgress))
-        coEvery { tmdbRepository.findTvSeriesByImdbId("tt0000055") } returns tmdbResultWithoutImdb
-        coEvery { tmdbRepository.getTvProgressSummary(55, any()) } returns tmdbResultWithoutImdb
+        coEvery { tmdbRepository.findTvSeriesByImdbId("tt0000055") } returns tmdbResultWithDifferentImdb
+        coEvery { tmdbRepository.getTvProgressSummary(55, any()) } returns tmdbResultWithDifferentImdb
 
         val vm = SearchViewModel(repository, tmdbRepository, userLibraryRepository, preferenceManager, mainDispatcherRule.testDispatcher)
         vm.showWatchingTvSeries()
@@ -721,7 +732,7 @@ class SearchViewModelTest {
     @Test
     fun `initializeIfNeeded preserves search state and query on back navigation`() = runTest {
         val movie = Movie(id = 7, title = "Matrix")
-        coEvery { repository.searchMovies("Matrix", 1, null) } returns MovieDetails(data = Data(movies = listOf(movie)))
+        coEvery { movieCatalogRepository.searchMovies("Matrix", 1) } returns MovieCatalogPage(listOf(movie), false)
 
         // First entry from magnifying glass (all nulls/false)
         viewModel.initializeIfNeeded(initialGenre = null, initialQuery = null, initialTvMode = false, initialActorMode = false)
@@ -867,7 +878,7 @@ class SearchViewModelTest {
         viewModel.onMovieFocused(movie)
         assertThat(viewModel.focusedMovie.value).isNotNull()
 
-        coEvery { repository.searchMovies("new_query", 1, null) } returns MovieDetails(data = Data(movies = emptyList()))
+        coEvery { movieCatalogRepository.searchMovies("new_query", 1) } returns MovieCatalogPage(emptyList(), false)
         viewModel.search("new_query")
 
         assertThat(viewModel.focusedMovie.value).isNull()
@@ -943,6 +954,182 @@ class SearchViewModelTest {
 
         val state = vm.uiState.value as SearchUiState.Success
         assertThat(state.favoriteSeries).containsExactly(series)
+    }
+
+    @Test
+    fun `showFavorites does not classify legacy non IMDb episode keys by title or TMDB ID`() = runTest {
+        val roomSeries = TmdbTvSummary(
+            id = 500,
+            imdbId = "tt0903747",
+            name = "Test Series",
+            numberOfSeasons = 1
+        )
+        val history = PlaybackProgress(
+            mediaId = "media_500_s01_e01",
+            title = "Episode 1",
+            positionMs = 960L,
+            durationMs = 1000L,
+            isEpisode = true
+        )
+
+        every { repository.getFavoriteMovies() } returns flowOf(emptyList())
+        every { userLibraryRepository.getFavoriteTvSeries() } returns flowOf(listOf(roomSeries))
+        every { userLibraryRepository.getWatchHistory() } returns flowOf(listOf(history))
+
+        val vm = SearchViewModel(
+            repository,
+            tmdbRepository,
+            userLibraryRepository,
+            preferenceManager,
+            movieCatalogRepository,
+            mainDispatcherRule.testDispatcher
+        )
+        vm.setFavoritesFilter(FavoritesFilter.WATCHED)
+        vm.showFavorites()
+        testScheduler.advanceUntilIdle()
+
+        assertThat(vm.uiState.value).isEqualTo(SearchUiState.Empty)
+        coVerify(exactly = 0) { tmdbRepository.getTvProgressSummary(any(), any()) }
+    }
+
+    @Test
+    fun `showFavorites keeps Room IMDb identity when TMDB progress summary has a different IMDb ID`() = runTest {
+        val favoriteSeries = TmdbTvSummary(
+            id = 401,
+            imdbId = "tt0090000",
+            name = "Canonical Favorite",
+            numberOfEpisodes = 2
+        )
+        val enrichedSummary = TmdbTvSummary(
+            id = 401,
+            imdbId = "tt0080000",
+            name = "Canonical Favorite",
+            numberOfEpisodes = 2,
+            seasons = listOf(
+                TmdbTvSeason(id = 1, seasonNumber = 1, episodeCount = 2, airDate = "2020-01-01")
+            )
+        )
+        val history = (1..2).map { episode ->
+            PlaybackProgress(
+                mediaId = MediaIdHelper.forEpisode("tt0090000", 1, episode),
+                title = "Canonical Favorite - S01E$episode",
+                positionMs = 1000L,
+                durationMs = 1000L,
+                isEpisode = true
+            )
+        } + PlaybackProgress(
+            mediaId = MediaIdHelper.forEpisode("tt0080000", 1, 1),
+            title = "Another Series - S01E01",
+            positionMs = 500L,
+            durationMs = 1000L,
+            isEpisode = true
+        )
+
+        every { repository.getFavoriteMovies() } returns flowOf(emptyList())
+        every { userLibraryRepository.getFavoriteTvSeries() } returns flowOf(listOf(favoriteSeries))
+        every { userLibraryRepository.getWatchHistory() } returns flowOf(history)
+        coEvery { tmdbRepository.getTvProgressSummary(401, any()) } returns enrichedSummary
+
+        val vm = SearchViewModel(
+            repository,
+            tmdbRepository,
+            userLibraryRepository,
+            preferenceManager,
+            movieCatalogRepository,
+            mainDispatcherRule.testDispatcher
+        )
+        vm.setFavoritesFilter(FavoritesFilter.WATCHED)
+        vm.showFavorites()
+        testScheduler.advanceUntilIdle()
+
+        val state = vm.uiState.value as SearchUiState.Success
+        assertThat(state.favoriteSeries.map { it.id }).containsExactly(401)
+        assertThat(state.favoriteSeries.single().effectiveImdbId).isEqualTo("tt0090000")
+    }
+
+    @Test
+    fun `showFavorites does not use episode titles to classify a different IMDb series`() = runTest {
+        val favoriteSeries = TmdbTvSummary(
+            id = 402,
+            imdbId = "tt1111111",
+            name = "Breaking Bad",
+            numberOfEpisodes = 2,
+            seasons = listOf(
+                TmdbTvSeason(id = 1, seasonNumber = 1, episodeCount = 2, airDate = "2008-01-20")
+            )
+        )
+        val history = listOf(
+            PlaybackProgress(
+                mediaId = "tt1111111_s1_e1",
+                title = "Better Call Saul - S01E01 - Uno",
+                positionMs = 1000L,
+                durationMs = 1000L,
+                isEpisode = true
+            ),
+            PlaybackProgress(
+                mediaId = "tt0903747_s1_e1",
+                title = "Breaking Bad - S01E01 - Pilot",
+                positionMs = 1000L,
+                durationMs = 1000L,
+                isEpisode = true
+            ),
+            PlaybackProgress(
+                mediaId = "tt0903747_s1_e2",
+                title = "Breaking Bad - S01E02 - Cat's in the Bag",
+                positionMs = 960L,
+                durationMs = 1000L,
+                isEpisode = true
+            )
+        )
+        every { repository.getFavoriteMovies() } returns flowOf(emptyList())
+        every { userLibraryRepository.getFavoriteTvSeries() } returns flowOf(listOf(favoriteSeries))
+        every { userLibraryRepository.getWatchHistory() } returns flowOf(history)
+
+        viewModel.setFavoritesFilter(FavoritesFilter.WATCHED)
+        viewModel.showFavorites()
+        testScheduler.advanceUntilIdle()
+
+        assertThat(viewModel.uiState.value).isEqualTo(SearchUiState.Empty)
+    }
+
+    @Test
+    fun `showFavorites classifies Rings of Power solely by canonical IMDb episode IDs`() = runTest {
+        val series = TmdbTvSummary(
+            id = 84773,
+            imdbId = "tt7631058",
+            name = "The Lord of the Rings: The Rings of Power",
+            numberOfEpisodes = 2,
+            seasons = listOf(
+                TmdbTvSeason(id = 1, seasonNumber = 1, episodeCount = 2, airDate = "2022-09-01")
+            )
+        )
+        val history = (1..2).map { episode ->
+            PlaybackProgress(
+                mediaId = "tt7631058_s1_e$episode",
+                title = "Unrelated display title $episode",
+                positionMs = 960L,
+                durationMs = 1000L,
+                isEpisode = true
+            )
+        }
+        every { repository.getFavoriteMovies() } returns flowOf(emptyList())
+        every { userLibraryRepository.getFavoriteTvSeries() } returns flowOf(listOf(series))
+        every { userLibraryRepository.getWatchHistory() } returns flowOf(history)
+
+        val vm = SearchViewModel(
+            repository,
+            tmdbRepository,
+            userLibraryRepository,
+            preferenceManager,
+            movieCatalogRepository,
+            mainDispatcherRule.testDispatcher
+        )
+        vm.setFavoritesFilter(FavoritesFilter.WATCHED)
+        vm.showFavorites()
+        testScheduler.advanceUntilIdle()
+
+        val state = vm.uiState.value as SearchUiState.Success
+        assertThat(state.favoriteSeries.map { it.id }).containsExactly(84773)
     }
 
     @Test
@@ -1035,13 +1222,12 @@ class SearchViewModelTest {
 
     @Test
     fun `retry should re-execute movie search when search fails`() = runTest {
-        coEvery { repository.searchMovies("matrix", 1, null) } throws RuntimeException("Network down")
+        coEvery { movieCatalogRepository.searchMovies("matrix", 1) } throws RuntimeException("Network down")
         viewModel.search("matrix")
         assertThat(viewModel.uiState.value).isInstanceOf(SearchUiState.Error::class.java)
 
         val matrixMovie = Movie(id = 10, title = "The Matrix")
-        coEvery { repository.searchMovies("matrix", 1, null) } returns
-            MovieDetails(data = Data(movies = listOf(matrixMovie)))
+        coEvery { movieCatalogRepository.searchMovies("matrix", 1) } returns MovieCatalogPage(listOf(matrixMovie), false)
 
         viewModel.retry()
         testScheduler.advanceUntilIdle()
@@ -1140,6 +1326,61 @@ class SearchViewModelTest {
         coVerify(exactly = 1) { tmdbRepository.getTvProgressSummary(401, false) }
         coVerify(exactly = 0) { tmdbRepository.getTvProgressSummary(402, any()) }
         coVerify(exactly = 0) { tmdbRepository.getTvDetails(any()) }
+    }
+
+    @Test
+    fun `showFavorites resolves missing favorite IMDb through TMDB ID before matching canonical episode history`() = runTest {
+        val favorite = TmdbTvSummary(
+            id = 403,
+            name = "Saved Favorite",
+            numberOfEpisodes = 2,
+            seasons = null
+        )
+        val progressSummary = TmdbTvSummary(
+            id = 403,
+            imdbId = "tt0000999",
+            numberOfEpisodes = 2,
+            seasons = listOf(
+                TmdbTvSeason(id = 1, seasonNumber = 1, episodeCount = 2, airDate = "2024-01-01")
+            )
+        )
+        val history = (1..2).map { episode ->
+            PlaybackProgress(
+                mediaId = MediaIdHelper.forEpisode("tt0000403", 1, episode),
+                title = "Unrelated display title $episode",
+                positionMs = 950L,
+                durationMs = 1000L,
+                isEpisode = true
+            )
+        }
+
+        every { repository.getFavoriteMovies() } returns flowOf(emptyList())
+        every { userLibraryRepository.getFavoriteTvSeries() } returns flowOf(listOf(favorite))
+        every { userLibraryRepository.getWatchHistory() } returns flowOf(history)
+        coEvery { tmdbRepository.getTvProgressSummary(403, true) } returns progressSummary
+        coEvery { tmdbRepository.getTvImdbId(403) } returns "0000403"
+
+        val vm = SearchViewModel(
+            repository,
+            tmdbRepository,
+            userLibraryRepository,
+            preferenceManager,
+            movieCatalogRepository,
+            mainDispatcherRule.testDispatcher
+        )
+        vm.setFavoritesFilter(FavoritesFilter.WATCHED)
+        vm.showFavorites()
+        testScheduler.advanceUntilIdle()
+
+        val state = vm.uiState.value as SearchUiState.Success
+        assertThat(state.favoriteSeries.map { it.id }).containsExactly(403)
+        assertThat(state.favoriteSeries.single().effectiveImdbId).isEqualTo("tt0000403")
+        coVerify(exactly = 1) { tmdbRepository.getTvProgressSummary(403, true) }
+        coVerify(exactly = 1) { tmdbRepository.getTvImdbId(403) }
+
+        vm.setFavoritesFilter(FavoritesFilter.IN_PROGRESS)
+        testScheduler.advanceUntilIdle()
+        assertThat(vm.uiState.value).isEqualTo(SearchUiState.Empty)
     }
 
     @Test

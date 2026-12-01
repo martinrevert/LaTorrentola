@@ -3,6 +3,8 @@ package com.martinrevert.latorrentola.network
 import android.util.Log
 import com.martinrevert.latorrentola.utils.AppLogger
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.firestore.CollectionReference
+import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.SetOptions
@@ -66,8 +68,10 @@ class UserLibraryRepository @Inject constructor(
         private const val FULL_LIBRARY_SYNC_COOLDOWN_MS = 15L * 60L * 1000L
         internal const val WATCH_HISTORY_DELTA_COOLDOWN_MS = 30_000L
         private const val WATCH_HISTORY_CLOCK_SKEW_BUFFER_MS = 5_000L
+        private const val WATCH_HISTORY_BACKFILL_PAGE_SIZE = 100L
         internal const val COLLECTION_KEY_LIBRARY = "library"
         internal const val COLLECTION_KEY_WATCH_HISTORY_DELTA = "watch_history_delta"
+        internal const val COLLECTION_KEY_WATCH_HISTORY_BACKFILL = "watch_history_backfill_v1"
     }
 
     /** Serializes concurrent watch-history delta sync triggers to avoid duplicate Firestore queries. */
@@ -1155,8 +1159,12 @@ class UserLibraryRepository @Inject constructor(
             val lastSync = metadataDao.getLastSyncTimestamp(uid, COLLECTION_KEY_LIBRARY) ?: 0L
             val isLocalEmpty = (favoriteDao?.getFavoriteMovies(uid)?.isEmpty() ?: true) &&
                 (watchHistoryDao.getAll(uid).isEmpty())
+            val isWatchHistoryBackfillPending =
+                metadataDao.getLastSyncTimestamp(uid, COLLECTION_KEY_WATCH_HISTORY_BACKFILL) == null
             val withinCooldown = lastSync > 0L && (now - lastSync) < FULL_LIBRARY_SYNC_COOLDOWN_MS
-            if (!forceFull && withinCooldown && (!isLocalEmpty || completedFullSyncUserIds.contains(uid))) {
+            if (!forceFull && withinCooldown && (!isLocalEmpty || completedFullSyncUserIds.contains(uid)) &&
+                !isWatchHistoryBackfillPending
+            ) {
                 // Library sync throttled (15 min), but still allow cheap watch-history delta sync (30 s cooldown)
                 shouldRunWatchHistoryDelta = true
                 return@withLock
@@ -1249,33 +1257,15 @@ class UserLibraryRepository @Inject constructor(
             }
             if (dlEpisodes.isNotEmpty()) downloadRecordDao?.upsertEpisodes(dlEpisodes)
 
-            // 4. Sync Watch History
-            val historySnapshot = firestore.collection("users")
-                .document(uid)
-                .collection("watch_history")
-                .orderBy("timestamp", Query.Direction.DESCENDING)
-                .limit(if (forceFull || isLocalEmpty) 500 else 100)
-                .get()
-                .await()
-
-            for (doc in historySnapshot.documents) {
-                val progress = parsePlaybackProgress(doc)
-                if (progress != null) {
-                    val local = watchHistoryDao.get(uid, progress.mediaId)
-                    if (local == null || progress.timestamp > local.timestamp) {
-                        watchHistoryDao.upsert(
-                            WatchHistoryEntity(
-                                userId = uid,
-                                mediaId = progress.mediaId,
-                                title = progress.title,
-                                positionMs = progress.positionMs,
-                                durationMs = progress.durationMs,
-                                timestamp = progress.timestamp,
-                                isEpisode = progress.isEpisode
-                            )
-                        )
-                    }
-                }
+            // 4. Backfill the complete history once; subsequent updates use the lightweight delta sync.
+            if (isWatchHistoryBackfillPending) {
+                syncWatchHistoryBackfill(
+                    uid = uid,
+                    historyCollection = firestore.collection("users")
+                        .document(uid)
+                        .collection("watch_history"),
+                    metadataDao = metadataDao
+                )
             }
 
             // 5. Sync Remote Settings (One-time fetch of settings/config)
@@ -1318,6 +1308,52 @@ class UserLibraryRepository @Inject constructor(
         if (shouldRunWatchHistoryDelta) {
             syncWatchHistoryDelta(force = false)
         }
+    }
+
+    private suspend fun syncWatchHistoryBackfill(
+        uid: String,
+        historyCollection: CollectionReference,
+        metadataDao: SyncMetadataDao
+    ) {
+        val orderedQuery = historyCollection.orderBy("timestamp", Query.Direction.DESCENDING)
+        var lastDocument: DocumentSnapshot? = null
+        var syncedCount = 0
+
+        do {
+            var pageQuery = orderedQuery
+            lastDocument?.let { pageQuery = pageQuery.startAfter(it) }
+            val documents = pageQuery.limit(WATCH_HISTORY_BACKFILL_PAGE_SIZE).get().await().documents
+
+            for (doc in documents) {
+                val progress = parsePlaybackProgress(doc) ?: continue
+                val local = watchHistoryDao.get(uid, progress.mediaId)
+                if (local == null || progress.timestamp > local.timestamp) {
+                    watchHistoryDao.upsert(
+                        WatchHistoryEntity(
+                            userId = uid,
+                            mediaId = progress.mediaId,
+                            title = progress.title,
+                            positionMs = progress.positionMs,
+                            durationMs = progress.durationMs,
+                            timestamp = progress.timestamp,
+                            isEpisode = progress.isEpisode
+                        )
+                    )
+                }
+            }
+
+            syncedCount += documents.size
+            lastDocument = documents.lastOrNull()
+        } while (documents.size == WATCH_HISTORY_BACKFILL_PAGE_SIZE.toInt())
+
+        metadataDao.setLastSyncTimestamp(
+            SyncMetadataEntity(
+                userId = uid,
+                collectionKey = COLLECTION_KEY_WATCH_HISTORY_BACKFILL,
+                lastSyncTimestamp = System.currentTimeMillis()
+            )
+        )
+        Log.i("UserLibraryRepository", "Backfilled $syncedCount watch-history documents for $uid")
     }
 
     /**

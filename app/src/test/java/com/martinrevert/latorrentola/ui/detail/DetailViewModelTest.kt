@@ -3,6 +3,8 @@ package com.martinrevert.latorrentola.ui.detail
 import app.cash.turbine.test
 import com.google.common.truth.Truth.assertThat
 import com.martinrevert.latorrentola.database.TorrentDownloadDao
+import com.martinrevert.latorrentola.model.TMDB.TmdbMovieDetails
+import com.martinrevert.latorrentola.model.TMDB.TmdbMovieGenre
 import com.martinrevert.latorrentola.model.TMDB.TmdbTvSummary
 import com.martinrevert.latorrentola.model.YTS.Data
 import com.martinrevert.latorrentola.model.YTS.Movie
@@ -25,6 +27,7 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.Before
 import org.junit.Rule
@@ -141,6 +144,45 @@ class DetailViewModelTest {
             assertThat(map).containsKey("100")
             assertThat(map["100"]?.positionMs).isEqualTo(500)
             cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    @Test
+    fun `opening TMDB movie preserves existing canonical watch history without writing progress`() = runTest {
+        val imdbId = "tt1234567"
+        val progress = PlaybackProgress(mediaId = imdbId, title = "Existing movie", positionMs = 500)
+        coEvery { tmdbRepository.getMovieDetails(42) } returns TmdbMovieDetails(
+            id = 42,
+            genres = listOf(
+                TmdbMovieGenre(id = 18, name = "Drama"),
+                TmdbMovieGenre(id = 53, name = "Thriller")
+            )
+        )
+        every { userLibraryRepository.getWatchHistory() } returns flowOf(listOf(progress))
+        viewModel = DetailViewModel(
+            repository,
+            torrentioRepository,
+            userLibraryRepository,
+            tmdbRepository,
+            omdbRepository,
+            voiceManager,
+            translationManager,
+            preferenceManager,
+            torrentDownloadDao
+        )
+
+        assertThat(viewModel.watchHistoryMap.first { imdbId in it }).containsKey(imdbId)
+        viewModel.setMovie(Movie(id = -42, tmdbId = 42, imdbCode = imdbId, title = "TMDB movie"))
+
+        val success = viewModel.uiState.value as DetailUiState.Success
+        assertThat(success.movie.imdbCode).isEqualTo(imdbId)
+        assertThat(success.movie.genres).containsExactly("Drama", "Thriller").inOrder()
+        assertThat(viewModel.watchHistoryMap.value[imdbId]).isEqualTo(progress)
+        coVerify(exactly = 0) {
+            userLibraryRepository.savePlaybackProgress(progress, syncRemote = true)
+        }
+        coVerify(exactly = 0) {
+            userLibraryRepository.savePlaybackProgress(progress, syncRemote = false)
         }
     }
 
@@ -327,5 +369,19 @@ class DetailViewModelTest {
         assertThat(viewModel.uiState.value).isInstanceOf(DetailUiState.Success::class.java)
         val success = viewModel.uiState.value as DetailUiState.Success
         assertThat(success.movie.title).isEqualTo("Inception")
+    }
+
+    @Test
+    fun `setMovieById with negative ID redirects to fetchAndOpenMovieByTmdbId`() = runTest {
+        val tmdbDetails = TmdbMovieDetails(id = 1058694, title = "TMDB Movie Title")
+        coEvery { tmdbRepository.getMovieDetails(1058694) } returns tmdbDetails
+
+        viewModel.setMovieById(-1058694)
+
+        val state = viewModel.uiState.value
+        assertThat(state).isInstanceOf(DetailUiState.Success::class.java)
+        val success = state as DetailUiState.Success
+        assertThat(success.movie.tmdbId).isEqualTo(1058694)
+        assertThat(success.movie.title).isEqualTo("TMDB Movie Title")
     }
 }

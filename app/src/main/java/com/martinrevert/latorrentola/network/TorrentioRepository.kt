@@ -41,15 +41,32 @@ class TorrentioRepository @Inject constructor(
         val cleanId = formatImdbId(imdbId)
 
         return@withContext try {
-            val response = torrentioService.getMovieStreams(cleanId)
-            response.streams
-                .filter { !it.infoHash.isNullOrBlank() }
-                .map { stream -> mapStreamToRelease(stream) }
+            fetchMovieTorrents(cleanId)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             AppLogger.e(TAG, "Error fetching Torrentio movie streams for $cleanId: ${e.message}", e)
             emptyList()
         }
+    }
+
+    /** Retrieves movie streams and propagates transport errors for catalog availability decisions. */
+    suspend fun getMovieTorrentsStrict(imdbId: String): List<TorrentRelease> = withContext(Dispatchers.IO) {
+        if (imdbId.isBlank()) return@withContext emptyList()
+        fetchMovieTorrents(formatImdbId(imdbId))
+    }
+
+    private suspend fun fetchMovieTorrents(cleanId: String): List<TorrentRelease> {
+        val response = torrentioService.getMovieStreams(cleanId)
+        return response.streams
+            .filter { !it.infoHash.isNullOrBlank() }
+            .filter {
+                TorrentioMetadataParser.isOfficialMovieRelease(
+                    it.name,
+                    it.title,
+                    it.behaviorHints?.filename
+                )
+            }
+            .map(::mapStreamToRelease)
     }
 
     /**

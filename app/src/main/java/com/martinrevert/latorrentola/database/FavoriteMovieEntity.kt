@@ -37,7 +37,7 @@ data class FavoriteMovieEntity(
         if (!movieJson.isNullOrBlank()) {
             try {
                 val parsed = Gson().fromJson(movieJson, Movie::class.java)
-                if (parsed != null && parsed.id > 0) {
+                if (parsed != null && parsed.id != 0) {
                     return if (parsed.imdbCode.isNullOrBlank() && imdbId.isNotBlank()) {
                         parsed.copy(imdbCode = imdbId)
                     } else {

@@ -8,6 +8,7 @@ import androidx.compose.foundation.focusable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.horizontalScroll
 import com.martinrevert.latorrentola.utils.MediaIdHelper
+import com.martinrevert.latorrentola.utils.TvSeriesProgressCalculator
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -49,7 +50,6 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -70,6 +70,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.session.MediaController
 import coil3.compose.AsyncImage
 import com.martinrevert.latorrentola.R
@@ -128,12 +129,15 @@ fun TvEpisodeDetailScreen(
     onBackClick: () -> Unit,
     themeMode: Int? = null
 ) {
-    val uiState by viewModel.uiState.collectAsState()
-    val torrentHandlingMode by viewModel.torrentHandlingMode.collectAsState()
-    val watchHistoryMap by viewModel.watchHistoryMap.collectAsState()
-    val allDownloads by viewModel.allDownloads.collectAsState()
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val torrentHandlingMode by viewModel.torrentHandlingMode.collectAsStateWithLifecycle()
+    val watchHistoryMap by viewModel.watchHistoryMap.collectAsStateWithLifecycle()
+    val episodeProgressIndex = remember(watchHistoryMap) {
+        TvSeriesProgressCalculator.buildEpisodeProgressIndex(watchHistoryMap.values)
+    }
+    val allDownloads by viewModel.allDownloads.collectAsStateWithLifecycle()
     val mediaController by MediaControllerHelper.rememberMediaController()
-    val activeBuffer by TorrentDownloadService.activeBufferState.collectAsState()
+    val activeBuffer by TorrentDownloadService.activeBufferState.collectAsStateWithLifecycle()
     var torrentToDelete by remember { mutableStateOf<Pair<String, String>?>(null) }
     val context = LocalContext.current
     val effectiveThemeMode = remember(context, themeMode) {
@@ -312,13 +316,12 @@ fun TvEpisodeDetailScreen(
 
                 is TvEpisodeDetailUiState.Success -> {
                     var showOptionDialog by remember { mutableStateOf(false) }
-                    val mediaId = MediaIdHelper.forEpisode(
+                    val progress = TvSeriesProgressCalculator.findEpisodeProgress(
                         imdbId = state.imdbId,
-                        seriesId = seriesId,
                         seasonNumber = seasonNumber,
-                        episodeNumber = episodeNumber
+                        episodeNumber = episodeNumber,
+                        index = episodeProgressIndex
                     )
-                    val progress = watchHistoryMap[mediaId]
                     val progressPercent = progress?.let { if (it.isCompleted) 100 else it.progressPercent }
 
                     EpisodeDetailContent(

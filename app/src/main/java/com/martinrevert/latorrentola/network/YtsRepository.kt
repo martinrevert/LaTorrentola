@@ -187,8 +187,8 @@ class YtsRepository @Inject constructor(
     }
 
     /** Checks whether [movieId] is in the user's favorites. */
-    suspend fun isFavorite(movieId: Int): Boolean {
-        return userLibraryRepository.isFavorite(movieId)
+    suspend fun isFavorite(movieId: Int, imdbCode: String? = null): Boolean {
+        return userLibraryRepository.isFavorite(movieId, imdbCode)
     }
 
     /** Adds [movie] to the user's favorites. */

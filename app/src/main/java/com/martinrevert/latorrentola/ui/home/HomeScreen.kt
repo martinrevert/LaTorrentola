@@ -3,6 +3,7 @@
 package com.martinrevert.latorrentola.ui.home
 
 import android.content.res.Configuration
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
@@ -25,8 +26,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.tv.material3.Text
 import coil3.compose.AsyncImage
@@ -384,11 +387,6 @@ private fun HomeScreenContent(
                                     onOttClick = { onOttClick(false) },
                                     firstFocusRequester = homeControlsFocusRequester
                                 )
-                                QualityChips(
-                                    options = qualityOptions,
-                                    selectedQuality = selectedQuality ?: "All",
-                                    onQualityClick = onQualityClick
-                                )
                             }
                         }
                     ) {
@@ -452,11 +450,6 @@ private fun HomeScreenContent(
                                 onAllGenresClick = { showGenreSheet = true },
                                 onOttClick = { onOttClick(false) },
                                 firstFocusRequester = homeControlsFocusRequester
-                            )
-                            QualityChips(
-                                options = qualityOptions,
-                                selectedQuality = selectedQuality ?: "All",
-                                onQualityClick = onQualityClick
                             )
                         }
                     }
@@ -783,31 +776,51 @@ private fun HomeTopAppBar(
                     contentDescription = stringResource(R.string.actor_search_desc)
                 )
             }
+            val favoriteCountText = favoritesCount.toString()
+            val favoriteBadgeWidth = maxOf(40, favoriteCountText.length * 8 + 12).dp
             IconButton(
                 onClick = onFavoritesClick,
-                modifier = Modifier
+                modifier = (if (favoritesCount > 0) {
+                    Modifier.width(48.dp + favoriteBadgeWidth - 16.dp)
+                } else {
+                    Modifier.width(48.dp)
+                })
+                    .height(48.dp)
                     .focusHighlight(shape = CircleShape)
                     .focusProperties { down = focusDownRequester }
             ) {
-                BadgedBox(
-                    badge = {
-                        if (favoritesCount > 0) {
-                            Badge(
-                                containerColor = MaterialTheme.colorScheme.errorContainer,
-                                contentColor = MaterialTheme.colorScheme.onErrorContainer
-                            ) {
-                                Text(
-                                    text = if (favoritesCount > 99) "99+" else favoritesCount.toString(),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onErrorContainer,
-                                    maxLines = 1,
-                                    modifier = Modifier.padding(horizontal = 2.dp)
-                                )
-                            }
+                Box(modifier = Modifier.fillMaxSize()) {
+                    Icon(
+                        Icons.Default.Favorite,
+                        contentDescription = stringResource(R.string.favorites_desc),
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .padding(start = 12.dp)
+                    )
+                    if (favoritesCount > 0) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .offset(y = (-2).dp)
+                                .width(favoriteBadgeWidth)
+                                .height(20.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.errorContainer),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            androidx.compose.material3.Text(
+                                text = favoriteCountText,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 9.sp,
+                                    lineHeight = 11.sp
+                                ),
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                                softWrap = false
+                            )
                         }
                     }
-                ) {
-                    Icon(Icons.Default.Favorite, contentDescription = stringResource(R.string.favorites_desc))
                 }
             }
             IconButton(

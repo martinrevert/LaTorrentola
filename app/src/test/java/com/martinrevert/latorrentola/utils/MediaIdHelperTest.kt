@@ -95,6 +95,15 @@ class MediaIdHelperTest {
     }
 
     @Test
+    fun `legacy numeric episode IDs are not parsed as IMDb identity`() {
+        listOf("tmdb_111803_s01_e02", "media_111803_s01_e02", "tv_111803_s01_e02")
+            .forEach { storedId ->
+                assertFalse(MediaIdHelper.isCanonicalEpisodeId(storedId))
+                assertNull(MediaIdHelper.parseCanonicalEpisode(storedId))
+            }
+    }
+
+    @Test
     fun `normalizeImdbId handles raw digits and prefixes`() {
         assertEquals("tt0111161", MediaIdHelper.normalizeImdbId("0111161"))
         assertEquals("tt0111161", MediaIdHelper.normalizeImdbId("tt0111161"))

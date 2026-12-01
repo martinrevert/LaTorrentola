@@ -15,6 +15,13 @@ object TorrentioMetadataParser {
     private val SIZE_REGEX = Regex("""💾\s*([^⚙️\n\r]+)""")
     private val PROVIDER_REGEX = Regex("""⚙️\s*([^\n\r]+)""")
     private val SIZE_UNITS_REGEX = Regex("""([\d.]+)\s*([KMGTP]?B)""", RegexOption.IGNORE_CASE)
+    private val RELEASE_SEPARATOR_REGEX = Regex("""[._-]+""")
+    private val CAM_RELEASE_REGEX = Regex(
+        """\b(?:TS|CAM|CAMRIP|CAM RIP|HDCAM|HD CAM|HDTS|HD TS|TELESYNC|TELECINE|WORKPRINT|SCR|SCREENER)\b"""
+    )
+    private val OFFICIAL_MOVIE_SOURCE_REGEX = Regex(
+        """\b(?:WEB|WEBRIP|WEB RIP|WEBDL|WEB DL|BLURAY|BLU RAY|BDRIP|BRRIP)\b"""
+    )
 
     // Season pack and multi-episode markers
     private val SEASON_PACK_REGEX = Regex(
@@ -37,6 +44,17 @@ object TorrentioMetadataParser {
         val combined = "${title.orEmpty()} ${filename.orEmpty()}"
         if (combined.isBlank()) return false
         return SEASON_PACK_REGEX.containsMatchIn(combined)
+    }
+
+    /** True only for movie releases with a web or Blu-ray source, excluding camera recordings. */
+    fun isOfficialMovieRelease(vararg releaseDetails: String?): Boolean {
+        val normalized = releaseDetails
+            .filterNotNull()
+            .joinToString(" ")
+            .uppercase(Locale.US)
+            .replace(RELEASE_SEPARATOR_REGEX, " ")
+        return !CAM_RELEASE_REGEX.containsMatchIn(normalized) &&
+            OFFICIAL_MOVIE_SOURCE_REGEX.containsMatchIn(normalized)
     }
 
     /**

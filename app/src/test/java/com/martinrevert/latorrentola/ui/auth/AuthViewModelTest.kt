@@ -7,6 +7,7 @@ import com.google.common.truth.Truth.assertThat
 import com.google.firebase.auth.FirebaseUser
 import com.martinrevert.latorrentola.database.SavedAccountEntity
 import com.martinrevert.latorrentola.network.AuthRepository
+import com.martinrevert.latorrentola.network.MovieCatalogRepository
 import com.martinrevert.latorrentola.network.UserLibraryRepository
 import com.martinrevert.latorrentola.rules.MainDispatcherRule
 import com.martinrevert.latorrentola.utils.PreferenceManager
@@ -211,15 +212,14 @@ class AuthViewModelTest {
     }
 
     @Test
-    fun `prefetchHomeCatalog triggers YtsRepository prefetchHomeFirstPage with user minimum rating`() {
-        val ytsRepository: com.martinrevert.latorrentola.network.YtsRepository = mockk(relaxed = true)
-        every { preferenceManager.getMinimumRating() } returns 7.5f
+    fun `prefetchHomeCatalog warms the TMDB-first movie catalog`() {
+        val movieCatalogRepository: MovieCatalogRepository = mockk(relaxed = true)
 
-        val testViewModel = AuthViewModel(authRepository, userLibraryRepository, preferenceManager, ytsRepository)
+        val testViewModel = AuthViewModel(authRepository, userLibraryRepository, preferenceManager, movieCatalogRepository)
         testViewModel.prefetchHomeCatalog()
 
         io.mockk.verify(exactly = 1) {
-            ytsRepository.prefetchHomeFirstPage(quality = null, minimumRating = 7.5f)
+            movieCatalogRepository.prefetchHomeFirstPage()
         }
     }
 }

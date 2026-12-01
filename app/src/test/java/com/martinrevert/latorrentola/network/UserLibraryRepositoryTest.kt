@@ -620,6 +620,64 @@ class UserLibraryRepositoryTest {
     }
 
     @Test
+    fun `syncFromCloud backfills every watch history page when bootstrap marker is missing`() = runTest {
+        val pageOne = (1..100).map(::episodeDocument)
+        val pageTwo = listOf(episodeDocument(101))
+        val (syncMetadataDao, orderedHistoryQuery) =
+            configureCloudSyncForWatchHistoryBackfill(pageOne, pageTwo)
+        repository = UserLibraryRepository(
+            firestore = firestore,
+            auth = auth,
+            watchHistoryDao = watchHistoryDao,
+            syncMetadataDao = syncMetadataDao
+        )
+
+        repository.syncFromCloud(forceFull = false)
+
+        io.mockk.coVerify(exactly = 101) {
+            watchHistoryDao.upsert(match {
+                it.userId == "user_123" && it.mediaId.startsWith("tt1234567_s1_e")
+            })
+        }
+        io.mockk.coVerify(exactly = 1) {
+            syncMetadataDao.setLastSyncTimestamp(match {
+                it.userId == "user_123" &&
+                    it.collectionKey == UserLibraryRepository.COLLECTION_KEY_WATCH_HISTORY_BACKFILL
+            })
+        }
+        verify(exactly = 1) { orderedHistoryQuery.startAfter(pageOne.last()) }
+    }
+
+    @Test
+    fun `syncFromCloud leaves watch history backfill pending when a later page fails`() = runTest {
+        val pageOne = (1..100).map(::episodeDocument)
+        val (syncMetadataDao) = configureCloudSyncForWatchHistoryBackfill(
+            pageOne = pageOne,
+            pageTwo = emptyList(),
+            failOnSecondPage = true
+        )
+        repository = UserLibraryRepository(
+            firestore = firestore,
+            auth = auth,
+            watchHistoryDao = watchHistoryDao,
+            syncMetadataDao = syncMetadataDao
+        )
+
+        repository.syncFromCloud(forceFull = false)
+
+        io.mockk.coVerify(exactly = 0) {
+            syncMetadataDao.setLastSyncTimestamp(match {
+                it.collectionKey == UserLibraryRepository.COLLECTION_KEY_WATCH_HISTORY_BACKFILL
+            })
+        }
+        io.mockk.coVerify(exactly = 0) {
+            syncMetadataDao.setLastSyncTimestamp(match {
+                it.collectionKey == UserLibraryRepository.COLLECTION_KEY_LIBRARY
+            })
+        }
+    }
+
+    @Test
     fun `syncWatchHistoryDelta queries only newer documents and upserts into Room`() = runTest {
         val syncMetadataDao: com.martinrevert.latorrentola.database.SyncMetadataDao = mockk(relaxed = true)
         val mockUser = mockk<com.google.firebase.auth.FirebaseUser>()
@@ -907,7 +965,99 @@ class UserLibraryRepositoryTest {
         verify(exactly = 1) { tvDownloadsCol.get() }
         verify(exactly = 1) { limitedHistoryQuery.get() }
     }
+
+    private fun episodeDocument(episodeNumber: Int): DocumentSnapshot {
+        val document = mockk<DocumentSnapshot>()
+        val mediaId = "tt1234567_s1_e$episodeNumber"
+        every { document.id } returns mediaId
+        every { document.exists() } returns true
+        every { document.toObject(PlaybackProgress::class.java) } returns PlaybackProgress(
+            mediaId = mediaId,
+            title = "Episode $episodeNumber",
+            positionMs = 1000L,
+            durationMs = 1000L,
+            timestamp = 2_000L - episodeNumber,
+            isEpisode = true
+        )
+        return document
+    }
+
+    private fun configureCloudSyncForWatchHistoryBackfill(
+        pageOne: List<DocumentSnapshot>,
+        pageTwo: List<DocumentSnapshot>,
+        failOnSecondPage: Boolean = false
+    ): Pair<SyncMetadataDao, Query> {
+        val syncMetadataDao: SyncMetadataDao = mockk(relaxed = true)
+        val recentSync = System.currentTimeMillis()
+        val metadata = mutableMapOf<Pair<String, String>, Long>(
+            ("user_123" to UserLibraryRepository.COLLECTION_KEY_LIBRARY) to recentSync,
+            ("user_123" to UserLibraryRepository.COLLECTION_KEY_WATCH_HISTORY_DELTA) to recentSync
+        )
+        coEvery { syncMetadataDao.getLastSyncTimestamp(any(), any()) } answers {
+            metadata[firstArg<String>() to secondArg<String>()]
+        }
+        coEvery { syncMetadataDao.setLastSyncTimestamp(any()) } answers {
+            val saved = firstArg<SyncMetadataEntity>()
+            metadata[saved.userId to saved.collectionKey] = saved.lastSyncTimestamp
+        }
+
+        val currentUser: FirebaseUser = mockk()
+        every { currentUser.uid } returns "user_123"
+        every { auth.currentUser } returns currentUser
+        coEvery { watchHistoryDao.getAll("user_123") } returns listOf(
+            WatchHistoryEntity(
+                userId = "user_123",
+                mediaId = "tt7654321",
+                title = "Existing movie",
+                positionMs = 100L,
+                durationMs = 1000L,
+                timestamp = recentSync,
+                isEpisode = false
+            )
+        )
+
+        val usersCollection: CollectionReference = mockk()
+        val userDocument: DocumentReference = mockk()
+        val favoritesCollection: CollectionReference = mockk()
+        val favoritesQuery: Query = mockk()
+        val downloadsCollection: CollectionReference = mockk()
+        val tvDownloadsCollection: CollectionReference = mockk()
+        val historyCollection: CollectionReference = mockk()
+        val orderedHistoryQuery: Query = mockk()
+        val firstPageQuery: Query = mockk()
+        val cursorQuery: Query = mockk()
+        val secondPageQuery: Query = mockk()
+        val settingsCollection: CollectionReference = mockk()
+        val settingsDocument: DocumentReference = mockk()
+        val emptySnapshot = mockk<QuerySnapshot> { every { documents } returns emptyList() }
+        val firstPageSnapshot = mockk<QuerySnapshot> { every { documents } returns pageOne }
+        val secondPageSnapshot = mockk<QuerySnapshot> { every { documents } returns pageTwo }
+        val emptySettings = mockk<DocumentSnapshot> { every { exists() } returns false }
+
+        every { firestore.collection("users") } returns usersCollection
+        every { usersCollection.document("user_123") } returns userDocument
+        every { userDocument.collection("favorites") } returns favoritesCollection
+        every { favoritesCollection.whereGreaterThan("updatedAt", recentSync) } returns favoritesQuery
+        every { favoritesQuery.get() } returns Tasks.forResult(emptySnapshot)
+        every { userDocument.collection("downloads") } returns downloadsCollection
+        every { downloadsCollection.get() } returns Tasks.forResult(emptySnapshot)
+        every { userDocument.collection("tv_downloads") } returns tvDownloadsCollection
+        every { tvDownloadsCollection.get() } returns Tasks.forResult(emptySnapshot)
+        every { userDocument.collection("watch_history") } returns historyCollection
+        every { historyCollection.orderBy("timestamp", Query.Direction.DESCENDING) } returns orderedHistoryQuery
+        every { orderedHistoryQuery.limit(100L) } returns firstPageQuery
+        every { firstPageQuery.get() } returns Tasks.forResult(firstPageSnapshot)
+        every { orderedHistoryQuery.startAfter(pageOne.last()) } returns cursorQuery
+        every { cursorQuery.limit(100L) } returns secondPageQuery
+        every { secondPageQuery.get() } returns if (failOnSecondPage) {
+            Tasks.forException(IllegalStateException("page unavailable"))
+        } else {
+            Tasks.forResult(secondPageSnapshot)
+        }
+        every { userDocument.collection("settings") } returns settingsCollection
+        every { settingsCollection.document("config") } returns settingsDocument
+        every { settingsDocument.get() } returns Tasks.forResult(emptySettings)
+
+        return syncMetadataDao to orderedHistoryQuery
+    }
 }
-
-
-

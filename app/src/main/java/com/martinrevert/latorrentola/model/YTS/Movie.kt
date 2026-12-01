@@ -88,5 +88,8 @@ data class Movie(
     @SerializedName("cast")
     val cast: List<Cast>? = null,
     @SerializedName("date_uploaded_unix")
-    val dateUploadedUnix: Long? = null
+    val dateUploadedUnix: Long? = null,
+    @SerializedName("tmdb_id")
+    @kotlinx.serialization.SerialName("tmdb_id")
+    val tmdbId: Int? = null
 )

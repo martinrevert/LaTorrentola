@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import com.google.firebase.auth.FirebaseUser
 import com.martinrevert.latorrentola.R
 import com.martinrevert.latorrentola.network.AuthRepository
+import com.martinrevert.latorrentola.network.MovieCatalogRepository
 import com.martinrevert.latorrentola.utils.UiText
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
@@ -34,7 +35,7 @@ class AuthViewModel @Inject constructor(
     private val authRepository: AuthRepository,
     private val userLibraryRepository: com.martinrevert.latorrentola.network.UserLibraryRepository,
     private val preferenceManager: com.martinrevert.latorrentola.utils.PreferenceManager,
-    private val ytsRepository: com.martinrevert.latorrentola.network.YtsRepository? = null
+    private val movieCatalogRepository: MovieCatalogRepository? = null
 ) : ViewModel() {
 
     /** Mutable backing state for authentication progress and outcomes. */
@@ -65,13 +66,11 @@ class AuthViewModel @Inject constructor(
     }
 
     /**
-     * Speculatively warms page 1 of the YTS Home movie catalog while the user is on the Login /
-     * Profile Selector screen so Home opens without waiting on a cold network roundtrip.
+     * Speculatively warms page 1 of the TMDB-first Home movie catalog while the user is on the
+     * Login / Profile Selector screen so Home opens without waiting on a cold network roundtrip.
      */
     fun prefetchHomeCatalog() {
-        ytsRepository?.prefetchHomeFirstPage(
-            minimumRating = preferenceManager.getMinimumRating()
-        )
+        movieCatalogRepository?.prefetchHomeFirstPage()
     }
 
     /** Signs in with Google, syncs the user's library and settings, and publishes the outcome. */

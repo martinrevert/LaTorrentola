@@ -13,6 +13,7 @@ import com.martinrevert.latorrentola.model.YTS.Movie
 import com.martinrevert.latorrentola.model.user.PlaybackProgress
 import com.martinrevert.latorrentola.network.TmdbRepository
 import com.martinrevert.latorrentola.network.TmdbTvFeed
+import com.martinrevert.latorrentola.network.MovieCatalogRepository
 import com.martinrevert.latorrentola.network.UserLibraryRepository
 import com.martinrevert.latorrentola.network.YtsRepository
 import com.martinrevert.latorrentola.utils.AppLogger
@@ -65,7 +66,8 @@ class SearchViewModel @Inject constructor(
     private val ytsRepository: YtsRepository,
     private val tmdbRepository: TmdbRepository,
     private val userLibraryRepository: UserLibraryRepository,
-    private val preferenceManager: PreferenceManager
+    private val preferenceManager: PreferenceManager,
+    private val movieCatalogRepository: MovieCatalogRepository
 ) : ViewModel() {
 
     private var defaultDispatcher: CoroutineDispatcher = Dispatchers.Default
@@ -74,9 +76,33 @@ class SearchViewModel @Inject constructor(
         ytsRepository: YtsRepository,
         tmdbRepository: TmdbRepository,
         userLibraryRepository: UserLibraryRepository,
+        preferenceManager: PreferenceManager
+    ) : this(
+        ytsRepository,
+        tmdbRepository,
+        userLibraryRepository,
+        preferenceManager,
+        MovieCatalogRepository(tmdbRepository, ytsRepository, null)
+    )
+
+    constructor(
+        ytsRepository: YtsRepository,
+        tmdbRepository: TmdbRepository,
+        userLibraryRepository: UserLibraryRepository,
         preferenceManager: PreferenceManager,
         dispatcher: CoroutineDispatcher
     ) : this(ytsRepository, tmdbRepository, userLibraryRepository, preferenceManager) {
+        this.defaultDispatcher = dispatcher
+    }
+
+    constructor(
+        ytsRepository: YtsRepository,
+        tmdbRepository: TmdbRepository,
+        userLibraryRepository: UserLibraryRepository,
+        preferenceManager: PreferenceManager,
+        movieCatalogRepository: MovieCatalogRepository,
+        dispatcher: CoroutineDispatcher
+    ) : this(ytsRepository, tmdbRepository, userLibraryRepository, preferenceManager, movieCatalogRepository) {
         this.defaultDispatcher = dispatcher
     }
 
@@ -929,10 +955,8 @@ class SearchViewModel @Inject constructor(
     }
 
     /**
-     * Returns `true` only when [series] could potentially have non-zero watch progress under
-     * [progressIndex] and therefore requires TMDB season metadata to classify progress accurately.
-     * Skips TMDB enrichment entirely when no episodes exist in watch history or when a series with
-     * a known canonical IMDb ID has zero watched episodes.
+     * Returns `true` when the history may belong to [series], or when the series lacks its
+     * canonical IMDb ID and must be resolved from its TMDB series ID before history can be matched.
      */
     private fun shouldEnrichSeriesForProgress(
         series: TmdbTvSummary,
@@ -941,7 +965,7 @@ class SearchViewModel @Inject constructor(
         if (progressIndex.isEmpty) return false
         val normImdb = MediaIdHelper.normalizeImdbId(series.effectiveImdbId)
         if (normImdb == null) return true
-        return progressIndex.findEpisodesForSeries(normImdb, series.name.orEmpty()).isNotEmpty()
+        return progressIndex.findEpisodesForSeries(normImdb).isNotEmpty()
     }
 
     private fun mergeProgressSummary(base: TmdbTvSummary, cached: TmdbTvSummary): TmdbTvSummary =
@@ -953,7 +977,8 @@ class SearchViewModel @Inject constructor(
             numberOfEpisodes = cached.numberOfEpisodes?.takeIf { it > 0 } ?: base.numberOfEpisodes,
             status = cached.status?.takeIf { it.isNotBlank() } ?: base.status,
             inProduction = cached.inProduction ?: base.inProduction,
-            imdbId = base.effectiveImdbId ?: cached.effectiveImdbId
+            imdbId = MediaIdHelper.normalizeImdbId(base.effectiveImdbId)
+                ?: MediaIdHelper.normalizeImdbId(cached.effectiveImdbId)
         )
 
     private fun triggerWatchHistoryDeltaSync(force: Boolean) {
@@ -1027,7 +1052,9 @@ class SearchViewModel @Inject constructor(
                 seriesDetailsCacheFlow,
                 activeTvWatchingFetchesFlow
             ) { watchHistory, favorites, detailsCache, activeFetches ->
-                val episodeProgress = watchHistory.filter { it.isEpisode || MediaIdHelper.isCanonicalEpisodeId(it.mediaId) }
+                val episodeProgress = watchHistory.filter {
+                    MediaIdHelper.parseCanonicalEpisode(it.mediaId) != null
+                }
                 if (episodeProgress.isEmpty()) {
                     return@combine emptyList<TmdbTvSummary>() to false
                 }
@@ -1038,8 +1065,8 @@ class SearchViewModel @Inject constructor(
 
                 val imdbLastWatched = mutableMapOf<String, Long>()
                 episodeProgress.forEach { progress ->
-                    val parsed = MediaIdHelper.parseCanonicalEpisode(progress.mediaId)
-                    val imdbId = parsed?.imdbId ?: MediaIdHelper.normalizeImdbId(progress.mediaId)
+                    val imdbId = MediaIdHelper.parseCanonicalEpisode(progress.mediaId)?.imdbId
+                        ?.let(MediaIdHelper::normalizeImdbId)
                     if (imdbId != null) {
                         val currentMax = imdbLastWatched[imdbId] ?: 0L
                         if (progress.timestamp > currentMax) {
@@ -1103,7 +1130,9 @@ class SearchViewModel @Inject constructor(
                                                             found
                                                         }
                                                     } else found
-                                                    val canonicalImdbId = fullDetails.effectiveImdbId ?: found.effectiveImdbId ?: imdbId
+                                                    val canonicalImdbId = MediaIdHelper.normalizeImdbId(imdbId)
+                                                        ?: MediaIdHelper.normalizeImdbId(fullDetails.effectiveImdbId)
+                                                        ?: MediaIdHelper.normalizeImdbId(found.effectiveImdbId)
                                                     fetched[fullDetails.id] = fullDetails.copy(imdbId = canonicalImdbId)
                                                 }
                                             } catch (e: CancellationException) {
@@ -1371,12 +1400,18 @@ class SearchViewModel @Inject constructor(
                 val watchMap = MediaIdHelper.buildWatchHistoryMap(watchHistory)
                 val progressIndex = TvSeriesProgressCalculator.buildEpisodeProgressIndex(watchHistory)
 
-                val candidateSeries = series.filter {
-                    it.seasons.isNullOrEmpty() &&
-                        !detailsCache.containsKey(it.id) &&
-                        tmdbRepository.getCachedTvProgressSummary(it.id) == null &&
-                        shouldEnrichSeriesForProgress(it, progressIndex)
+                val candidateSeries = series.filter { favorite ->
+                    val cachedSummary = detailsCache[favorite.id]
+                        ?: tmdbRepository.getCachedTvProgressSummary(favorite.id)
+                    val hasCanonicalImdbId =
+                        MediaIdHelper.normalizeImdbId(favorite.effectiveImdbId) != null ||
+                            MediaIdHelper.normalizeImdbId(cachedSummary?.effectiveImdbId) != null
+                    favorite.seasons.isNullOrEmpty() &&
+                        shouldEnrichSeriesForProgress(favorite, progressIndex) &&
+                        (!hasCanonicalImdbId ||
+                            (!detailsCache.containsKey(favorite.id) && cachedSummary == null))
                 }
+                val candidateSeriesById = candidateSeries.associateBy { it.id }
 
                 // Offline-first hydration from Room `tv_progress_cache` before touching network.
                 val persistedMap = if (candidateSeries.isNotEmpty()) {
@@ -1386,17 +1421,26 @@ class SearchViewModel @Inject constructor(
                 }
 
                 val staleIds = persistedMap.filter { (_, persisted) ->
-                    persisted.isStale && shouldEnrichSeriesForProgress(persisted.summary, progressIndex)
+                    persisted.isStale &&
+                        MediaIdHelper.normalizeImdbId(persisted.summary.effectiveImdbId) != null &&
+                        shouldEnrichSeriesForProgress(persisted.summary, progressIndex)
                 }.keys.toList()
                 if (staleIds.isNotEmpty()) {
                     scheduleSilentStaleRefresh(staleIds)
                 }
 
                 val missingSeriesIds = candidateSeries
-                    .filter {
-                        !persistedMap.containsKey(it.id) &&
-                            !attemptedSeriesDetailIds.contains(it.id) &&
-                            !failedSeriesDetailIds.contains(it.id)
+                    .filter { favorite ->
+                        val persistedSummary = persistedMap[favorite.id]?.summary
+                        val cachedSummary = detailsCache[favorite.id]
+                            ?: tmdbRepository.getCachedTvProgressSummary(favorite.id)
+                            ?: persistedSummary
+                        val isMissingCanonicalImdbId =
+                            MediaIdHelper.normalizeImdbId(favorite.effectiveImdbId) == null &&
+                                MediaIdHelper.normalizeImdbId(cachedSummary?.effectiveImdbId) == null
+                        (!persistedMap.containsKey(favorite.id) || isMissingCanonicalImdbId) &&
+                            !attemptedSeriesDetailIds.contains(favorite.id) &&
+                            !failedSeriesDetailIds.contains(favorite.id)
                     }
                     .map { it.id }
 
@@ -1411,8 +1455,28 @@ class SearchViewModel @Inject constructor(
                                     async {
                                         tmdbEnrichmentSemaphore.withPermit {
                                             try {
-                                                val details = tmdbRepository.getTvProgressSummary(seriesId)
-                                                fetched[seriesId] = if (details.id == seriesId) details else details.copy(id = seriesId)
+                                                val favorite = candidateSeriesById.getValue(seriesId)
+                                                val needsCanonicalImdbId =
+                                                    MediaIdHelper.normalizeImdbId(favorite.effectiveImdbId) == null &&
+                                                        MediaIdHelper.normalizeImdbId(detailsCache[seriesId]?.effectiveImdbId) == null &&
+                                                        MediaIdHelper.normalizeImdbId(persistedMap[seriesId]?.summary?.effectiveImdbId) == null
+                                                val details = tmdbRepository.getTvProgressSummary(
+                                                    seriesId = seriesId,
+                                                    forceRefresh = needsCanonicalImdbId
+                                                )
+                                                val resolvedImdbId = if (needsCanonicalImdbId) {
+                                                    tmdbRepository.getTvImdbId(seriesId)
+                                                        ?.let(MediaIdHelper::normalizeImdbId)
+                                                } else {
+                                                    null
+                                                }
+                                                val canonicalImdbId = MediaIdHelper.normalizeImdbId(favorite.effectiveImdbId)
+                                                    ?: resolvedImdbId
+                                                    ?: MediaIdHelper.normalizeImdbId(details.effectiveImdbId)
+                                                fetched[seriesId] = details.copy(
+                                                    id = seriesId,
+                                                    imdbId = canonicalImdbId ?: details.effectiveImdbId
+                                                )
                                             } catch (e: Exception) {
                                                 if (e is CancellationException) throw e
                                                 AppLogger.w("SearchViewModel", "Failed enriching series $seriesId: ${e.message}")
@@ -1645,7 +1709,8 @@ class SearchViewModel @Inject constructor(
                         sortedMovies,
                         excludedLangs,
                         _selectedQuality.value,
-                        preferenceManager.getMinimumRating()
+                        preferenceManager.getMinimumRating(),
+                        requireOfficialMovieRelease = true
                     ).distinctBy { it.id }
                     allResults.clear()
                     seenMovieIds.clear()
@@ -1952,36 +2017,42 @@ class SearchViewModel @Inject constructor(
                     canLoadMore &&
                     (addedInBatch == 0 || (lastPageWasFull && addedInBatch < targetBatchSize && pagesFetchedInBatch < MAX_PAGES_PER_BATCH))
                 ) {
-                    val result = when {
-                        query != null -> ytsRepository.searchMovies(query, currentPage, apiQuality)
-                        genre != null -> ytsRepository.searchByGenre(genre, currentPage, apiQuality)
-                        else -> null
-                    }
+                    val catalogPage = query?.let { movieCatalogRepository.searchMovies(it, currentPage) }
+                    val ytsResult = if (query == null && genre != null) {
+                        ytsRepository.searchByGenre(genre, currentPage, apiQuality)
+                    } else null
                     if (generation != requestGeneration) return@launch
 
-                    val moviesFromApi = result?.data?.movies
+                    val moviesFromApi = catalogPage?.movies ?: ytsResult?.data?.movies
 
                     if (moviesFromApi.isNullOrEmpty()) {
-                        canLoadMore = false
-                        break
+                        canLoadMore = catalogPage?.hasMore ?: false
+                        if (!canLoadMore) break
+                        pagesFetchedInBatch++
+                        currentPage++
+                        continue
                     }
 
-                    lastPageWasFull = moviesFromApi.size >= YTS_PAGE_SIZE
+                    lastPageWasFull = catalogPage?.hasMore ?: (moviesFromApi.size >= YTS_PAGE_SIZE)
+                    canLoadMore = lastPageWasFull
                     pagesFetchedInBatch++
                     currentPage++
 
-                    // Filter movies based on user settings
-                    val excludedLangs = preferenceManager.getFilteredLanguages()
-                    val filteredMovies = MovieFilter.filterMovies(
-                        moviesFromApi,
-                        excludedLangs,
-                        _selectedQuality.value,
-                        minimumRating = if (query == null) {
-                            preferenceManager.getMinimumRating()
-                        } else {
-                            null
-                        }
-                    )
+                    val filteredMovies = if (query != null) {
+                        MovieFilter.filterMovies(
+                            moviesFromApi,
+                            preferenceManager.getFilteredLanguages(),
+                            selectedQuality = null
+                        )
+                    } else {
+                        MovieFilter.filterMovies(
+                            moviesFromApi,
+                            preferenceManager.getFilteredLanguages(),
+                            _selectedQuality.value,
+                            minimumRating = preferenceManager.getMinimumRating(),
+                            requireOfficialMovieRelease = true
+                        )
+                    }
 
                     for (movie in filteredMovies) {
                         if (seenMovieIds.add(movie.id)) {

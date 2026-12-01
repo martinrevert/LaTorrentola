@@ -10,24 +10,6 @@ import kotlin.math.roundToInt
  * Season 0 specials are strictly excluded from series-level completion percentages.
  */
 object TvSeriesProgressCalculator {
-
-    /**
-     * Checks if [title] matches [seriesName] exactly or with standard episode delimiters
-     * (e.g. "Series - S01E01", "Series.S01E01", "Series S01E01").
-     * Prevents false positives where a movie or spin-off starts with the same word.
-     */
-    fun isEpisodeTitleMatchingSeries(title: String, seriesName: String): Boolean {
-        if (title.isBlank() || seriesName.isBlank()) return false
-        val cleanTitle = title.trim()
-        val cleanSeries = seriesName.trim()
-        if (cleanTitle.equals(cleanSeries, ignoreCase = true)) return true
-        if (cleanTitle.startsWith(cleanSeries, ignoreCase = true) && cleanTitle.length > cleanSeries.length) {
-            val delimiter = cleanTitle[cleanSeries.length]
-            return delimiter == ' ' || delimiter == '-' || delimiter == '.' || delimiter == '_'
-        }
-        return false
-    }
-
     /**
      * Computes the total number of regular (season >= 1) episodes that have aired or are available,
      * ignoring upcoming unreleased seasons that do not have torrents or episodes yet.
@@ -131,13 +113,9 @@ object TvSeriesProgressCalculator {
 
         for (progress in watchHistory) {
             if (!seenMediaIds.add(progress.mediaId)) continue
-            val isEp = progress.isEpisode || MediaIdHelper.isCanonicalEpisodeId(progress.mediaId)
-            if (!isEp) continue
-
             val parsed = MediaIdHelper.parseCanonicalEpisode(progress.mediaId) ?: continue
             val pair = Pair(parsed, progress)
             allEpisodes.add(pair)
-
             val normImdb = MediaIdHelper.normalizeImdbId(parsed.imdbId) ?: parsed.imdbId.lowercase()
             byImdb.getOrPut(normImdb) { ArrayList() }.add(pair)
         }
@@ -157,21 +135,9 @@ object TvSeriesProgressCalculator {
         series: TmdbTvSummary,
         index: TvSeriesProgressIndex
     ): Int? {
-        val seriesId = series.id
-        var imdbId = series.effectiveImdbId
-        val seriesName = series.name?.trim().orEmpty()
-
-        if (imdbId.isNullOrBlank() && seriesName.isNotBlank() && !index.isEmpty) {
-            val candidate = index.inferImdbIdForSeries(seriesName)
-            if (!candidate.isNullOrBlank()) {
-                imdbId = candidate
-            }
-        }
-
-        if ((seriesId <= 0 && imdbId.isNullOrBlank() && seriesName.isBlank()) || index.isEmpty) return null
-
-        val normImdbId = MediaIdHelper.normalizeImdbId(imdbId) ?: imdbId?.trim()?.lowercase()
-        val episodes = index.findEpisodesForSeries(normImdbId, seriesName)
+        val normImdbId = MediaIdHelper.normalizeImdbId(series.effectiveImdbId) ?: return null
+        if (index.isEmpty) return null
+        val episodes = index.findEpisodesForSeries(normImdbId)
         if (episodes.isEmpty()) return null
 
         val episodeEntries = mutableMapOf<Pair<Int, Int>, Float>()
@@ -220,7 +186,7 @@ object TvSeriesProgressCalculator {
      * Season 0 specials are excluded.
      *
      * @param series TMDB TV summary metadata.
-     * @param watchHistoryMap Active watch progress map keyed by canonical media ID or title.
+     * @param watchHistoryMap Active watch progress map containing canonical IMDb episode IDs.
      * @return Overall progress percentage in range `1..100`, or `null` if unwatched.
      */
     fun calculateProgressPercent(
@@ -300,6 +266,38 @@ object TvSeriesProgressCalculator {
         val pct = calculateProgressPercent(series, watchHistoryMap)
         return pct == null || pct == 0
     }
+
+    /**
+     * Finds an episode's saved progress only through the canonical IMDb series identifier.
+     */
+    fun findEpisodeProgress(
+        imdbId: String?,
+        seasonNumber: Int,
+        episodeNumber: Int,
+        index: TvSeriesProgressIndex
+    ): PlaybackProgress? {
+        val normImdbId = MediaIdHelper.normalizeImdbId(imdbId) ?: return null
+        return index.findEpisodesForSeries(normImdbId)
+            .asSequence()
+            .filter { (episode, _) ->
+                episode.seasonNumber == seasonNumber && episode.episodeNumber == episodeNumber
+            }
+            .map { it.second }
+            .maxByOrNull { it.progressPercent }
+    }
+
+    fun findEpisodeProgress(
+        series: TmdbTvSummary,
+        seasonNumber: Int,
+        episodeNumber: Int,
+        index: TvSeriesProgressIndex
+    ): PlaybackProgress? = findEpisodeProgress(
+        imdbId = series.effectiveImdbId,
+        seasonNumber = seasonNumber,
+        episodeNumber = episodeNumber,
+        index = index
+    )
+
 }
 
 /**
@@ -310,32 +308,9 @@ class TvSeriesProgressIndex(
     private val allEpisodes: List<Pair<EpisodeComponents, PlaybackProgress>>
 ) {
     fun findEpisodesForSeries(
-        normImdbId: String?,
-        seriesName: String
-    ): List<Pair<EpisodeComponents, PlaybackProgress>> {
-        if (!normImdbId.isNullOrBlank()) {
-            val byId = byImdb[normImdbId]
-            if (!byId.isNullOrEmpty()) {
-                return byId
-            }
-        }
-        if (seriesName.isNotBlank()) {
-            return allEpisodes.filter { (_, progress) ->
-                TvSeriesProgressCalculator.isEpisodeTitleMatchingSeries(progress.title, seriesName)
-            }
-        }
-        return emptyList()
-    }
-
-    fun inferImdbIdForSeries(seriesName: String): String? {
-        if (seriesName.isBlank()) return null
-        for ((parsed, progress) in allEpisodes) {
-            if (TvSeriesProgressCalculator.isEpisodeTitleMatchingSeries(progress.title, seriesName)) {
-                if (parsed.imdbId.isNotBlank()) return parsed.imdbId
-            }
-        }
-        return null
-    }
+        normImdbId: String?
+    ): List<Pair<EpisodeComponents, PlaybackProgress>> =
+        normImdbId?.let(byImdb::get).orEmpty()
 
     val isEmpty: Boolean get() = allEpisodes.isEmpty()
 }
