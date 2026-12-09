@@ -268,6 +268,11 @@ base {
     archivesName.set("${safeBranch}-LaTorrentola-v3.0.$gitVersionCount")
 }
 
+def kotlinMetadataJvm = "${libs.kotlin.metadata.jvm.get().module}:${libs.kotlin.metadata.jvm.get().version}"
+configurations.configureEach {
+    resolutionStrategy.force(kotlinMetadataJvm)
+}
+
 dependencies {
     implementation libs.androidx.compose.ui.text.google.fonts
     implementation libs.androidx.core.ktx

@@ -224,13 +224,13 @@ graph TD
 
 ## 2. Tech Stack & Toolchain
 
-* **Language**: [Kotlin 2.4+](https://kotlinlang.org/) utilizing the Kotlin K2 compiler with strong skipping mode enabled for Jetpack Compose.
-* **Target SDKs**: `minSdk = 29` (Android 10, required for high-performance JNI, scoped storage, and libtorrent4j), `targetSdk = 37`, `compileSdk = 37.1` (Android 17 Cinnamon Bun minor API 1, required by Jetpack Compose BOM `2026.11.01`).
+* **Language**: [Kotlin 2.5+](https://kotlinlang.org/) utilizing the Kotlin K2 compiler with strong skipping mode enabled for Jetpack Compose.
+* **Target SDKs**: `minSdk = 29` (Android 10, required for high-performance JNI, scoped storage, and libtorrent4j), `targetSdk = 37`, `compileSdk = 37.1` (Android 17 Cinnamon Bun minor API 1, required by Jetpack Compose BOM `2026.12.00`).
 * **UI Framework**:
-  * **Handheld / Foldables / Tablets**: Jetpack Compose BOM `2026.11.01` with pure Material 3 1.5 (`androidx.compose.material3`, zero Material 2 dependencies).
+  * **Handheld / Foldables / Tablets**: Jetpack Compose BOM `2026.12.00` with pure Material 3 1.5 (`androidx.compose.material3`, zero Material 2 dependencies).
   * **Android TV & Google TV**: Jetpack Compose for TV (`androidx.tv.material3`, `androidx.tv.foundation`).
-  * **Visual Polish**: [Haze 2.1](https://github.com/chrisbanes/haze) (`haze` + `haze-glass`) hardware-accelerated Clear Liquid Glass (`GlassStyle.clear`) on individual handheld ExoPlayer controls and `RenderEffect` backdrop blur behind modal bottom sheets on Android 12+ (API 31+), paired with clean Material 3 Top App Bars and strict Android TV GPU sandboxing.
-* **Dependency Injection**: [Hilt](https://developer.android.com/training/dependency-injection/hilt-android) with `@HiltViewModel` lifecycle scoping.
+  * **Visual Polish**: [Haze 2.2](https://github.com/chrisbanes/haze) (`haze` + `haze-glass`) hardware-accelerated Clear Liquid Glass (`GlassStyle.clear`) on individual handheld ExoPlayer controls and `RenderEffect` backdrop blur behind modal bottom sheets on Android 12+ (API 31+), paired with clean Material 3 Top App Bars and strict Android TV GPU sandboxing.
+* **Dependency Injection**: [Hilt 2.61](https://developer.android.com/training/dependency-injection/hilt-android) with `@HiltViewModel` lifecycle scoping and `kotlin-metadata-jvm` aligned to `version.ref = "kotlin"` across `:app` configurations so `hiltJavaCompile*` matches the active Kotlin compiler metadata version.
 * **Navigation**: [AndroidX Navigation 3](https://developer.android.com/jetpack/androidx/releases/navigation) Compose-first backstack with polymorphic `@Serializable` `Route` contracts.
 * **Media & Audio Subsystem**:
   * [Media3 ExoPlayer 1.5+](https://developer.android.com/media/media3/exoplayer) with custom `LoadControl`, `RenderersFactory`, and `RemoteMediaDataSource`.

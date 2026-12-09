@@ -789,6 +789,12 @@ To eliminate runaway cloud billing, prevent broken season completion counters, a
      - *Mandatory Architectural Contract*: `HomeViewModel.favoritesCount` MUST report the exact combined movie and TV-series favorite total. The Home toolbar badge MUST render the numeric count without a 99 cap, use a centered container whose width grows with the number of digits, and avoid clipping the text. Add a unit test with more than 99 combined favorites.
      - **PROHIBITION: NEVER cap or substitute the favorites badge value at 99, and NEVER cap the combined favorite count in the ViewModel.**
 
+44. **Kotlin Metadata JVM Alignment for Hilt Javac Processing Mandate (STRICT)**:
+   - **The Hilt `kotlin-metadata-jvm` Version Lag Compile-Failure Trap**:
+     - *Root Cause / Failure Trap*: Upgrading `kotlin` in `gradle/libs.versions.toml` (e.g., to `2.5.0`) ahead of Hilt's transitive dependency graph (`hilt = "2.61"`) causes `:app:hiltJavaCompileDebug` (and release variants) to fail with `IllegalArgumentException: Provided Metadata instance has version X, while maximum supported version is Y. To support newer versions, update the kotlin-metadata-jvm library`, because Dagger/Hilt's unshaded `kotlin.metadata.jvm` reader on the annotation processor classpath lags behind the compiled Kotlin class metadata version.
+     - *Mandatory Architectural Contract*: `gradle/libs.versions.toml` MUST declare `kotlin-metadata-jvm = { group = "org.jetbrains.kotlin", name = "kotlin-metadata-jvm", version.ref = "kotlin" }`, and `app/build.gradle` MUST force it across `configurations.configureEach` via `resolutionStrategy.force(...)` so Hilt's `hiltJavaCompile*` tasks always resolve the active Kotlin compiler's `kotlin-metadata-jvm` version.
+     - **PROHIBITION: NEVER upgrade Kotlin in `gradle/libs.versions.toml` without keeping `libs.kotlin.metadata.jvm` pinned to `version.ref = "kotlin"` and enforced across `:app` configurations when Hilt's transitive dependency lags behind.**
+
 ---
 
 ## 🧠 8. EXECUTION CHECKLIST
@@ -856,3 +862,4 @@ Before marking a task complete, verify:
 61. [ ] Did I verify that movie discovery and torrent lists only count hash-backed WEB/WEBRip/Blu-ray releases, exclude TS/CAM and unknown sources, preserve explicit search results without releases, and leave Favorites/Downloads/History intact?
 62. [ ] Did I verify that `TmdbMovieDetails` deserializes genre names and that TMDB-first/IMDb-based movie detail paths carry them to localized genre chips beneath the logo in handheld and TV layouts?
 63. [ ] Did I verify that the Home favorites count combines movies and series without a 99 cap, displays three-digit values without clipping, and has test coverage above 99?
+64. [ ] Did I verify that `kotlin-metadata-jvm` in `gradle/libs.versions.toml` matches `version.ref = "kotlin"` and is enforced across `:app` configurations in `app/build.gradle` so Hilt's `hiltJavaCompile*` tasks can read Kotlin class metadata without version-mismatch failures?
