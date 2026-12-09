@@ -236,5 +236,43 @@ class RemoteStorageManagerTest {
             )
         }
     }
+
+    @Test
+    fun `getActiveStreamProgress returns latest alive server, stops superseded servers, and prunes dead ones`() = runTest {
+        assertThat(manager.getActiveStreamProgress()).isNull()
+
+        val config = RemoteServerConfig(
+            id = "nas-1",
+            name = "NAS",
+            type = RemoteServerType.SMB,
+            host = "192.168.1.10",
+            shareOrExport = "media"
+        )
+        val item1 = RemoteFileItem("a/movie1.mp4", "movie1.mp4", isDirectory = false, sizeBytes = 1000L, serverConfigId = "nas-1")
+        val item2 = RemoteFileItem("b/movie2.mkv", "movie2.mkv", isDirectory = false, sizeBytes = 2500L, serverConfigId = "nas-1")
+
+        val server1 = manager.startRemoteStreamServer(config, item1)
+        try {
+            assertThat(server1.isAlive()).isTrue()
+            assertThat(manager.getActiveStreamProgress()).isEqualTo(0L to 1000L)
+
+            val server2 = manager.startRemoteStreamServer(config, item2)
+            assertThat(server1.isAlive()).isFalse()
+            assertThat(server2.isAlive()).isTrue()
+            assertThat(manager.getActiveStreamProgress()).isEqualTo(0L to 2500L)
+
+            manager.stopStreamServer(server2.accessToken)
+            assertThat(server2.isAlive()).isFalse()
+            assertThat(manager.getActiveStreamProgress()).isNull()
+
+            val server3 = manager.startRemoteStreamServer(config, item1)
+            assertThat(server3.isAlive()).isTrue()
+            manager.stopAllStreamServers()
+            assertThat(server3.isAlive()).isFalse()
+            assertThat(manager.getActiveStreamProgress()).isNull()
+        } finally {
+            manager.stopAllStreamServers()
+        }
+    }
 }
 

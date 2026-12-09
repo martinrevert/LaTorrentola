@@ -12,6 +12,8 @@ import java.net.NetworkInterface
 import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+import com.martinrevert.latorrentola.service.streaming.StreamingPiecePlanner
 import com.martinrevert.latorrentola.utils.mediaMimeType
 
 /**
@@ -29,6 +31,16 @@ class VerifiedTorrentHttpServer(
     private val awaitRangeVerified: ((Long, Long, Long) -> Boolean)? = null,
     private val isRangeVerified: (Long, Long) -> Boolean
 ) : NanoHTTPD("0.0.0.0", 0) {
+
+    private val nextStreamGeneration = AtomicLong(0L)
+    private val activeStreamGeneration = AtomicLong(0L)
+    private val _lastServedByteOffset = AtomicLong(0L)
+
+    /** Total expected byte length of the served media file. */
+    val mediaLengthBytes: Long get() = expectedLength
+
+    /** Highest verified byte offset (exclusive) delivered to the active sequential HTTP stream. */
+    val lastServedByteOffset: Long get() = _lastServedByteOffset.get().coerceIn(0L, maxOf(0L, expectedLength))
 
     /**
      * Starts listening for local-player and Cast receiver media requests.
@@ -238,7 +250,48 @@ class VerifiedTorrentHttpServer(
             TAG,
             "Streaming GET $uri -> range $start-$end / $expectedLength (MIME: $httpMimeType, file: ${activeFile.name})"
         )
-        val body = VerifiedRangeInputStream(activeFile, start, end, ::awaitVerified, isRangeVerified)
+        val tailProbeBytes = StreamingPiecePlanner.calculateTailBytes(
+            expectedLength,
+            activeFile.extension.equals("mkv", ignoreCase = true)
+        )
+        val currentWatermark = _lastServedByteOffset.get()
+        val isSequentialContinuation = currentWatermark > 0L &&
+            start in maxOf(0L, currentWatermark - SEQUENTIAL_CONTINUATION_TOLERANCE_BYTES)..(currentWatermark + SEQUENTIAL_CONTINUATION_TOLERANCE_BYTES)
+        val isNearTail = expectedLength > tailProbeBytes && start > 0L && start >= expectedLength - tailProbeBytes
+        val isTailProbe = isNearTail && !isSequentialContinuation
+        val isLargeMedia = expectedLength > MIN_TRACKED_STREAM_BYTES * 2
+        val isTinyProbe = isLargeMedia &&
+            !isSequentialContinuation &&
+            length < MIN_TRACKED_STREAM_BYTES &&
+            end < expectedLength - 1L
+        var promoted = false
+        val onOffsetAdvanced: ((Long) -> Unit)? = if (!isTailProbe && !isTinyProbe) {
+            val candidateGen = nextStreamGeneration.incrementAndGet()
+            val promotionThresholdBytes = if (!isLargeMedia || isSequentialContinuation) {
+                1L
+            } else {
+                MIN_STREAM_PROMOTION_BYTES
+            }
+            { nextOffset ->
+                if (!promoted && (nextOffset - start) >= promotionThresholdBytes) {
+                    promoted = true
+                    activeStreamGeneration.accumulateAndGet(candidateGen, ::maxOf)
+                }
+                if (promoted && activeStreamGeneration.get() == candidateGen) {
+                    _lastServedByteOffset.set(nextOffset)
+                }
+            }
+        } else {
+            null
+        }
+        val body = VerifiedRangeInputStream(
+            file = activeFile,
+            start = start,
+            end = end,
+            waitForRangeVerified = ::awaitVerified,
+            isRangeImmediatelyVerified = isRangeVerified,
+            onOffsetAdvanced = onOffsetAdvanced
+        )
         val response = newFixedLengthResponse(status, httpMimeType, body, length)
         response.addHeader("Accept-Ranges", "bytes")
         response.addHeader("Content-Length", length.toString())
@@ -357,7 +410,8 @@ class VerifiedTorrentHttpServer(
         private val start: Long,
         private val end: Long,
         private val waitForRangeVerified: (Long, Long) -> Boolean,
-        private val isRangeImmediatelyVerified: (Long, Long) -> Boolean
+        private val isRangeImmediatelyVerified: (Long, Long) -> Boolean,
+        private val onOffsetAdvanced: ((Long) -> Unit)? = null
     ) : InputStream() {
         private var currentOffset = start
         private var verifiedThrough = start - 1L
@@ -406,6 +460,7 @@ class VerifiedTorrentHttpServer(
             if (value >= 0) {
                 currentOffset++
                 rafPosition = currentOffset
+                onOffsetAdvanced?.invoke(currentOffset)
             } else {
                 rafPosition = -1L
             }
@@ -442,6 +497,7 @@ class VerifiedTorrentHttpServer(
             if (count > 0) {
                 currentOffset += count
                 rafPosition = currentOffset
+                onOffsetAdvanced?.invoke(currentOffset)
             } else {
                 rafPosition = -1L
             }
@@ -495,6 +551,15 @@ class VerifiedTorrentHttpServer(
 
         /** Maximum opportunistic byte interval verified in a single pass before re-checking. */
         const val VERIFIED_CHUNK_BYTES = 1024L * 1024L
+
+        /** Minimum finite range length to treat as an active sequential stream rather than a header probe. */
+        const val MIN_TRACKED_STREAM_BYTES = 512L * 1024L
+
+        /** Minimum bytes read before a non-continuation stream replaces the active tracking generation. */
+        const val MIN_STREAM_PROMOTION_BYTES = MIN_TRACKED_STREAM_BYTES
+
+        /** Tolerance window around the active watermark to recognize sequential chunk continuations. */
+        const val SEQUENTIAL_CONTINUATION_TOLERANCE_BYTES = 256L * 1024L
 
         fun getLanIpAddress(): String? {
             return try {

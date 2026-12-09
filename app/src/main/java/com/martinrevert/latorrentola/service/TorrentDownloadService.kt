@@ -6,6 +6,7 @@ import android.content.Intent
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
+import androidx.annotation.VisibleForTesting
 import com.martinrevert.latorrentola.utils.AppLogger
 import com.martinrevert.latorrentola.R
 import com.martinrevert.latorrentola.database.TorrentDownloadDao
@@ -281,8 +282,13 @@ class TorrentDownloadService : Service() {
         }
         if (intent?.action == ACTION_STOP_STREAM) {
             val infoHash = intent.getStringExtra(EXTRA_INFO_HASH).orEmpty()
-            streamServers.remove(infoHash)?.stop()
+            val normalizedHash = infoHash.lowercase(Locale.ROOT)
+            (streamServers.remove(normalizedHash) ?: streamServers.remove(infoHash))?.stop()
+            readyPlayerIntents.remove(normalizedHash)
             readyPlayerIntents.remove(infoHash)
+            if (!activeInfoHash.equals(infoHash, ignoreCase = true)) {
+                _streamProgressSources.remove(normalizedHash)
+            }
             if (!workerStarted && streamServers.isEmpty()) {
                 stopSelf(startId)
             }
@@ -412,6 +418,7 @@ class TorrentDownloadService : Service() {
                         Log.w(TAG, "Error stopping playback during delete", e)
                     }
                     streamServers.remove(requestedHash)?.stop()
+                    _streamProgressSources.remove(requestedHash.lowercase(Locale.ROOT))
                     readyPlayerIntents.remove(requestedHash)
                     openWhenReadyHashes.remove(requestedHash)
                     if (active) {
@@ -679,6 +686,7 @@ class TorrentDownloadService : Service() {
             }
             updateDownloadState(oldActiveHash, STATE_PAUSED)
             streamServers.remove(oldActiveHash)?.stop()
+            _streamProgressSources.remove(oldActiveHash.lowercase(Locale.ROOT))
             readyPlayerIntents.remove(oldActiveHash)
             openWhenReadyHashes.remove(oldActiveHash)
         }
@@ -691,6 +699,7 @@ class TorrentDownloadService : Service() {
         for (pending in queuedToPause) {
             updateDownloadState(pending.infoHash, STATE_PAUSED)
             streamServers.remove(pending.infoHash)?.stop()
+            _streamProgressSources.remove(pending.infoHash.lowercase(Locale.ROOT))
             readyPlayerIntents.remove(pending.infoHash)
             openWhenReadyHashes.remove(pending.infoHash)
         }
@@ -919,6 +928,7 @@ class TorrentDownloadService : Service() {
             } catch (e: IllegalArgumentException) {
                 AppLogger.e(TAG, "Invalid torrent download request", e)
                 streamServers.remove(request.infoHash)?.stop()
+                _streamProgressSources.remove(request.infoHash.lowercase(Locale.ROOT))
                 readyPlayerIntents.remove(request.infoHash)
                 openWhenReadyHashes.remove(request.infoHash)
                 updateDownloadState(request.infoHash, STATE_FAILED)
@@ -937,6 +947,7 @@ class TorrentDownloadService : Service() {
             } catch (e: IllegalStateException) {
                 AppLogger.e(TAG, "Torrent download could not be completed", e)
                 streamServers.remove(request.infoHash)?.stop()
+                _streamProgressSources.remove(request.infoHash.lowercase(Locale.ROOT))
                 readyPlayerIntents.remove(request.infoHash)
                 openWhenReadyHashes.remove(request.infoHash)
                 updateDownloadState(request.infoHash, STATE_FAILED)
@@ -955,6 +966,7 @@ class TorrentDownloadService : Service() {
             } catch (e: SecurityException) {
                 AppLogger.e(TAG, "Torrent download was blocked by the platform", e)
                 streamServers.remove(request.infoHash)?.stop()
+                _streamProgressSources.remove(request.infoHash.lowercase(Locale.ROOT))
                 readyPlayerIntents.remove(request.infoHash)
                 openWhenReadyHashes.remove(request.infoHash)
                 updateDownloadState(request.infoHash, STATE_FAILED)
@@ -1119,6 +1131,14 @@ class TorrentDownloadService : Service() {
                                             }
                                         }
                                         pieceTracker = tracker
+                                        _streamProgressSources[infoHash.lowercase(Locale.ROOT)] = ActiveTorrentStreamSource(
+                                            tracker = tracker,
+                                            fileOffset = target.fileOffset,
+                                            fileLength = target.length,
+                                            pieceLength = target.pieceLength,
+                                            firstPiece = target.firstPiece,
+                                            lastPiece = target.lastPiece
+                                        )
 
                                         val isMkv = target.file.extension.equals("mkv", ignoreCase = true)
                                         val planner = StreamingPiecePlanner(
@@ -1659,6 +1679,7 @@ class TorrentDownloadService : Service() {
                 }
             }
         } finally {
+            _streamProgressSources.remove(infoHash.lowercase(Locale.ROOT))
             try { manager.removeListener(alertListener) } catch (_: Exception) {}
         }
     }
@@ -1941,6 +1962,7 @@ class TorrentDownloadService : Service() {
     /** Stops owned coroutines and closes the native session when the service is destroyed. */
     override fun onDestroy() {
         releaseLocks()
+        _streamProgressSources.clear()
         serviceScope.cancel()
         Thread { runBlockingStopSession() }.start()
         super.onDestroy()
@@ -2043,14 +2065,105 @@ class TorrentDownloadService : Service() {
         /** Minimum verified startup buffer before playback may be offered (8 MB minimum). */
         const val STARTUP_BUFFER_BYTES = 8L * 1024L * 1024L
 
+        private data class ActiveTorrentStreamSource(
+            val tracker: VerifiedPieceTracker,
+            val fileOffset: Long,
+            val fileLength: Long,
+            val pieceLength: Int,
+            val firstPiece: Int,
+            val lastPiece: Int
+        )
+
         private val _readyPlayerIntents = ConcurrentHashMap<String, Intent>()
         private val _streamServers = ConcurrentHashMap<String, VerifiedTorrentHttpServer>()
+        private val _streamProgressSources = ConcurrentHashMap<String, ActiveTorrentStreamSource>()
         private val _openWhenReadyHashes = ConcurrentHashMap.newKeySet<String>()
         @Volatile
         private var _sessionManager: SessionManager? = null
         private val _sessionLock = Any()
 
         fun getReadyPlayerIntent(infoHash: String): Intent? = _readyPlayerIntents[infoHash]
+
+        /**
+         * Returns a live, non-blocking snapshot of the contiguous verified torrent frontier and active
+         * HTTP byte delivery offset for [infoHash], or `null` if not actively tracked in memory.
+         */
+        fun queryStreamProgressSnapshot(
+            infoHash: String,
+            estimatedAnchorFraction: Float
+        ): com.martinrevert.latorrentola.ui.player.TorrentStreamProgressSnapshot? {
+            if (infoHash.isBlank()) return null
+            val normalizedHash = infoHash.lowercase(Locale.ROOT)
+            val source = _streamProgressSources[normalizedHash] ?: return null
+            val server = _streamServers[normalizedHash] ?: _streamServers[infoHash]
+            val servedByte = server?.takeIf { it.isAlive() }?.lastServedByteOffset ?: 0L
+            val anchorByte = if (servedByte > 0L) {
+                servedByte.coerceIn(0L, source.fileLength)
+            } else {
+                (estimatedAnchorFraction.coerceIn(0f, 1f).toDouble() * source.fileLength.toDouble())
+                    .toLong()
+                    .coerceIn(0L, source.fileLength)
+            }
+            val contiguousEnd = source.tracker.contiguousVerifiedEndByte(
+                fromByteInFile = anchorByte,
+                fileLength = source.fileLength,
+                firstPiece = source.firstPiece,
+                lastPiece = source.lastPiece,
+                fileOffset = source.fileOffset,
+                pieceLength = source.pieceLength
+            )
+            return com.martinrevert.latorrentola.ui.player.TorrentStreamProgressSnapshot(
+                fileLength = source.fileLength,
+                contiguousVerifiedEndByte = contiguousEnd,
+                lastServedByteOffset = servedByte,
+                isCompleted = source.tracker.isAllVerified
+            )
+        }
+
+        /**
+         * Returns `(lastServedByteOffset, mediaLengthBytes)` for an active HTTP stream server
+         * serving [infoHash] (including completed torrents), or `null` if no server is alive.
+         */
+        fun queryActiveServerProgress(infoHash: String): Pair<Long, Long>? {
+            if (infoHash.isBlank()) return null
+            val normalizedHash = infoHash.lowercase(Locale.ROOT)
+            val server = (_streamServers[normalizedHash] ?: _streamServers[infoHash])
+                ?.takeIf { it.isAlive() && it.mediaLengthBytes > 0L }
+                ?: return null
+            return server.lastServedByteOffset to server.mediaLengthBytes
+        }
+
+        @VisibleForTesting
+        internal fun registerTestStreamServer(infoHash: String, server: VerifiedTorrentHttpServer) {
+            _streamServers[infoHash.lowercase(Locale.ROOT)] = server
+        }
+
+        @VisibleForTesting
+        internal fun registerTestStreamSource(
+            infoHash: String,
+            tracker: VerifiedPieceTracker,
+            fileOffset: Long,
+            fileLength: Long,
+            pieceLength: Int,
+            firstPiece: Int,
+            lastPiece: Int
+        ) {
+            _streamProgressSources[infoHash.lowercase(Locale.ROOT)] = ActiveTorrentStreamSource(
+                tracker = tracker,
+                fileOffset = fileOffset,
+                fileLength = fileLength,
+                pieceLength = pieceLength,
+                firstPiece = firstPiece,
+                lastPiece = lastPiece
+            )
+        }
+
+        @VisibleForTesting
+        internal fun clearTestStreamTracking() {
+            _streamProgressSources.clear()
+            _streamServers.values.forEach { runCatching { it.stop() } }
+            _streamServers.clear()
+        }
 
         private val _readyStreamEvents = MutableSharedFlow<Intent>(replay = 0, extraBufferCapacity = 10)
         val readyStreamEvents: SharedFlow<Intent> = _readyStreamEvents.asSharedFlow()
@@ -2075,6 +2188,7 @@ class TorrentDownloadService : Service() {
             _readyPlayerIntents.remove(infoHash)
             _openWhenReadyHashes.remove(infoHash)
             _streamServers.remove(infoHash)?.stop()
+            _streamProgressSources.remove(infoHash.lowercase(Locale.ROOT))
 
             try {
                 PlaybackService.stopPlayback(context, exceptInfoHash = null)

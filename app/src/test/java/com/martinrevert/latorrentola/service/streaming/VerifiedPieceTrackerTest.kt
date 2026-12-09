@@ -156,4 +156,74 @@ class VerifiedPieceTrackerTest {
         assertThat(tracker.isPieceVerified(1)).isTrue()
         assertThat(tracker.isPieceVerified(2)).isTrue()
     }
+
+    @Test
+    fun `contiguousVerifiedEndByte stops at first missing piece and ignores scattered rarest-first pieces`() {
+        val pieceLen = 1_000_000
+        val fileLen = 10_000_000L
+        val tracker = VerifiedPieceTracker(totalPieces = 10, fileOffset = 0L, pieceLength = pieceLen)
+        // Pieces 0..3 contiguous, gap at 4, scattered rarest-first pieces at 7, 8, 9
+        tracker.markPiecesVerified(listOf(0, 1, 2, 3, 7, 8, 9))
+
+        val contiguousEnd = tracker.contiguousVerifiedEndByte(
+            fromByteInFile = 1_500_000L, // inside piece 1
+            fileLength = fileLen,
+            firstPiece = 0,
+            lastPiece = 9
+        )
+
+        assertThat(contiguousEnd).isEqualTo(4_000_000L)
+    }
+
+    @Test
+    fun `contiguousVerifiedEndByte respects multi-file fileOffset and mid-file seek`() {
+        val pieceLen = 1_000_000
+        val fileOffset = 500_000L
+        val fileLen = 4_000_000L // spans absolute bytes 500_000..4_499_999 (pieces 0..4)
+        val tracker = VerifiedPieceTracker(totalPieces = 6, fileOffset = fileOffset, pieceLength = pieceLen)
+
+        // Pieces 0, 1, 2 verified; piece 3 missing; piece 4 verified
+        tracker.markPiecesVerified(listOf(0, 1, 2, 4))
+
+        val endFromStart = tracker.contiguousVerifiedEndByte(
+            fromByteInFile = 0L,
+            fileLength = fileLen,
+            firstPiece = 0,
+            lastPiece = 4
+        )
+        // Piece 3 starts at absolute 3_000_000 -> 2_500_000 into this file
+        assertThat(endFromStart).isEqualTo(2_500_000L)
+
+        // Seeking into unverified piece 3 returns fromByteInFile (0 bytes contiguous ahead)
+        val endAtMissing = tracker.contiguousVerifiedEndByte(
+            fromByteInFile = 2_700_000L,
+            fileLength = fileLen,
+            firstPiece = 0,
+            lastPiece = 4
+        )
+        assertThat(endAtMissing).isEqualTo(2_700_000L)
+
+        // Seeking into verified piece 4 reaches EOF
+        val endAtTail = tracker.contiguousVerifiedEndByte(
+            fromByteInFile = 3_600_000L,
+            fileLength = fileLen,
+            firstPiece = 0,
+            lastPiece = 4
+        )
+        assertThat(endAtTail).isEqualTo(fileLen)
+    }
+
+    @Test
+    fun `contiguousVerifiedEndByte returns full fileLength when all verified`() {
+        val tracker = VerifiedPieceTracker(totalPieces = 5, fileOffset = 0L, pieceLength = 1_000_000)
+        tracker.setAllVerified()
+
+        val end = tracker.contiguousVerifiedEndByte(
+            fromByteInFile = 123_456L,
+            fileLength = 4_500_000L,
+            firstPiece = 0,
+            lastPiece = 4
+        )
+        assertThat(end).isEqualTo(4_500_000L)
+    }
 }

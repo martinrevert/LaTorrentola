@@ -674,6 +674,9 @@ class PlaybackService : MediaSessionService() {
             release()
             mediaSession = null
         }
+        try {
+            remoteStorageManager.stopAllStreamServers()
+        } catch (_: Exception) {}
         super.onDestroy()
     }
 
@@ -841,6 +844,9 @@ class PlaybackService : MediaSessionService() {
                 saveCurrentProgress(mediaSession?.player)
                 mediaSession?.player?.stop()
                 mediaSession?.player?.clearMediaItems()
+                try {
+                    remoteStorageManager.stopAllStreamServers()
+                } catch (_: Exception) {}
             }
             return START_NOT_STICKY
         }

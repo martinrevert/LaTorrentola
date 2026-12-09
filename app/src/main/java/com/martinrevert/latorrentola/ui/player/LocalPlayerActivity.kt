@@ -288,6 +288,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import java.io.File
 import java.io.IOException
 import java.util.Locale
@@ -308,10 +309,14 @@ data class PlaybackTrackOption(
 )
 
 private object SubtitleServerRegistry {
-    private val servers = java.util.Collections.synchronizedSet(mutableSetOf<VerifiedTorrentHttpServer>())
+    private val servers = java.util.Collections.synchronizedSet(linkedSetOf<VerifiedTorrentHttpServer>())
 
     fun retain(server: VerifiedTorrentHttpServer) {
         servers.add(server)
+    }
+
+    fun latestAlive(): VerifiedTorrentHttpServer? = synchronized(servers) {
+        servers.lastOrNull { it.isAlive() }
     }
 
     fun stopAll() {
@@ -427,8 +432,10 @@ class LocalPlayerActivity : FragmentActivity() {
 
     private var localStreamUrl = ""
     private var castStreamUrl = ""
+    private var activeRemoteServerToken: String? = null
     private var mediaTitle by mutableStateOf("")
-    private var torrentInfoHash = ""
+    private var torrentInfoHash by mutableStateOf("")
+    private var isPartialTorrentStream by mutableStateOf(false)
 
     private var currentSeriesId by mutableIntStateOf(0)
     private var currentSeasonNumber by mutableIntStateOf(0)
@@ -779,6 +786,28 @@ class LocalPlayerActivity : FragmentActivity() {
                             }
                         }
 
+                        val activeTorrentBuffer by TorrentDownloadService.activeBufferState.collectAsStateWithLifecycle()
+                        var isTorrentCompleted by remember(torrentInfoHash, isPartialTorrentStream) {
+                            mutableStateOf(torrentInfoHash.isNotBlank() && !isPartialTorrentStream)
+                        }
+                        LaunchedEffect(torrentInfoHash, isPartialTorrentStream, activeTorrentBuffer?.infoHash, activeTorrentBuffer?.state) {
+                            if (torrentInfoHash.isBlank()) {
+                                isTorrentCompleted = false
+                            } else if (!isPartialTorrentStream) {
+                                isTorrentCompleted = true
+                            } else if (
+                                activeTorrentBuffer?.infoHash.equals(torrentInfoHash, ignoreCase = true) &&
+                                activeTorrentBuffer?.state == TorrentDownloadService.STATE_COMPLETED
+                            ) {
+                                isTorrentCompleted = true
+                            } else {
+                                val dbState = withContext(Dispatchers.IO) {
+                                    try { torrentDownloadDao.get(torrentInfoHash)?.state } catch (_: Exception) { null }
+                                }
+                                isTorrentCompleted = dbState == TorrentDownloadService.STATE_COMPLETED
+                            }
+                        }
+
                         if (isCasting) {
                             RemoteCastCanvas(
                                 controller = controller,
@@ -800,6 +829,21 @@ class LocalPlayerActivity : FragmentActivity() {
                                 showStats = showStatsForNerds,
                                 onToggleStats = { showStatsForNerds = !showStatsForNerds },
                                 onBack = { finish() },
+                                torrentInfoHash = torrentInfoHash,
+                                isTorrentCompleted = isTorrentCompleted,
+                                castStreamProgressProvider = {
+                                    if (torrentInfoHash.isNotBlank()) {
+                                        TorrentDownloadService.queryActiveServerProgress(torrentInfoHash)
+                                            ?: SubtitleServerRegistry.latestAlive()
+                                                ?.takeIf { it.mediaLengthBytes > 0L }
+                                                ?.let { it.lastServedByteOffset to it.mediaLengthBytes }
+                                    } else {
+                                        remoteStorageManager.getActiveStreamProgress()
+                                            ?: SubtitleServerRegistry.latestAlive()
+                                                ?.takeIf { it.mediaLengthBytes > 0L }
+                                                ?.let { it.lastServedByteOffset to it.mediaLengthBytes }
+                                    }
+                                },
                                 modifier = Modifier.fillMaxSize()
                             )
                         } else {
@@ -888,7 +932,9 @@ class LocalPlayerActivity : FragmentActivity() {
                                 ),
                                 hazeState = playerHazeState,
                                 showMoreOptionsSheet = showMoreOptionsSheet,
-                                onShowMoreOptionsSheetChange = { showMoreOptionsSheet = it }
+                                onShowMoreOptionsSheetChange = { showMoreOptionsSheet = it },
+                                torrentInfoHash = torrentInfoHash,
+                                isTorrentCompleted = isTorrentCompleted
                             )
                         }
 
@@ -1307,6 +1353,7 @@ class LocalPlayerActivity : FragmentActivity() {
             localStreamUrl.startsWith("http://localhost", ignoreCase = true)
         val isPartialStream = intent.getBooleanExtra(EXTRA_PARTIAL_TORRENT_STREAM, false) ||
             (isLoopbackStream && file != null)
+        isPartialTorrentStream = isPartialStream
         val mediaUri = if (isPartialStream && localStreamUrl.isNotBlank()) {
             Uri.parse(localStreamUrl)
         } else if (file != null && file.isFile && file.canRead() && !isPartialStream) {
@@ -1322,6 +1369,7 @@ class LocalPlayerActivity : FragmentActivity() {
         var remoteFileItemToStart: com.martinrevert.latorrentola.service.storage.remote.RemoteFileItem? = null
         if (castStreamUrl.isBlank() && file != null && file.isFile && file.canRead() && !isPartialStream) {
             try {
+                SubtitleServerRegistry.stopAll()
                 val server = VerifiedTorrentHttpServer(file, file.length()) { _, _ -> true }
                 server.startServer()
                 SubtitleServerRegistry.retain(server)
@@ -1548,6 +1596,7 @@ class LocalPlayerActivity : FragmentActivity() {
                         val server = withContext(Dispatchers.IO) {
                             remoteStorageManager.startRemoteStreamServer(remoteServerConfigToStart, remoteFileItemToStart)
                         }
+                        activeRemoteServerToken = server.accessToken
                         val lanUrl = server.lanUrl()
                         if (lanUrl.isNotBlank()) {
                             castStreamUrl = lanUrl
@@ -3814,6 +3863,15 @@ class LocalPlayerActivity : FragmentActivity() {
                 castContext?.sessionManager?.removeSessionManagerListener(listener, CastSession::class.java)
             } catch (_: Throwable) {}
         }
+        val isCastingActive = mediaController?.deviceInfo?.playbackType == DeviceInfo.PLAYBACK_TYPE_REMOTE ||
+            safeGetCastContext(this)?.sessionManager?.currentCastSession != null
+        if (!isChangingConfigurations && !isCastingActive) {
+            activeRemoteServerToken?.let { token ->
+                remoteStorageManager.stopStreamServer(token)
+            }
+            activeRemoteServerToken = null
+            SubtitleServerRegistry.stopAll()
+        }
         MediaControllerHelper.releaseFuture(controllerFuture)
         controllerFuture = null
         mediaController = null
@@ -4530,7 +4588,9 @@ fun PlayerControlsOverlay(
     videoAspectRatio: Float = PlayerPortraitLayout.DEFAULT_ASPECT_RATIO,
     hazeState: HazeState? = null,
     showMoreOptionsSheet: Boolean = false,
-    onShowMoreOptionsSheetChange: (Boolean) -> Unit = {}
+    onShowMoreOptionsSheetChange: (Boolean) -> Unit = {},
+    torrentInfoHash: String = "",
+    isTorrentCompleted: Boolean = false
 ) {
     var controlsVisible by remember { mutableStateOf(true) }
     var lastInteractionTime by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -4643,6 +4703,10 @@ fun PlayerControlsOverlay(
 
     var isPlaying by remember(controller) { mutableStateOf(controller.isPlaying) }
     var currentPosition by remember(controller) { mutableLongStateOf(controller.currentPosition) }
+    var bufferedPosition by remember(controller) { mutableLongStateOf(controller.bufferedPosition) }
+    var torrentSnapshot by remember(controller, torrentInfoHash) {
+        mutableStateOf<TorrentStreamProgressSnapshot?>(null)
+    }
     var pendingSeekTargetMs by remember(controller) { mutableStateOf<Long?>(null) }
     var pendingSeekDeadlineMs by remember(controller) { mutableLongStateOf(0L) }
     var duration by remember(controller) { mutableLongStateOf(controller.duration) }
@@ -4665,6 +4729,7 @@ fun PlayerControlsOverlay(
             }
             override fun onPlaybackStateChanged(state: Int) {
                 duration = controller.duration
+                bufferedPosition = controller.bufferedPosition
             }
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 currentMediaId = mediaItem?.mediaId
@@ -4675,13 +4740,14 @@ fun PlayerControlsOverlay(
                 reason: Int
             ) {
                 pendingSeekTargetMs = null
+                bufferedPosition = controller.bufferedPosition
             }
         }
         controller.addListener(listener)
         onDispose { controller.removeListener(listener) }
     }
 
-    LaunchedEffect(controller, isPlaying) {
+    LaunchedEffect(controller, isPlaying, torrentInfoHash, isTorrentCompleted) {
         while (true) {
             val reportedPos = controller.currentPosition
             val pending = pendingSeekTargetMs
@@ -4692,7 +4758,20 @@ fun PlayerControlsOverlay(
                 pendingSeekTargetMs = null
                 currentPosition = reportedPos
             }
-            duration = controller.duration
+            val dur = controller.duration
+            duration = dur
+            val bufPos = controller.bufferedPosition
+            bufferedPosition = bufPos
+            torrentSnapshot = if (torrentInfoHash.isNotBlank() && !isTorrentCompleted) {
+                val estAnchor = if (dur > 0L) {
+                    (maxOf(currentPosition, bufPos).coerceAtLeast(0L).toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+                } else {
+                    0f
+                }
+                TorrentDownloadService.queryStreamProgressSnapshot(torrentInfoHash, estAnchor)
+            } else {
+                null
+            }
             delay(250.milliseconds)
         }
     }
@@ -5249,8 +5328,21 @@ fun PlayerControlsOverlay(
                         }
                     }
 
+                    val timelineProgress = PlaybackBufferProgressCalculator.calculate(
+                        currentPositionMs = currentPosition.coerceAtLeast(0L),
+                        bufferedPositionMs = bufferedPosition.coerceAtLeast(0L),
+                        durationMs = dur,
+                        isCasting = false,
+                        isTorrentMedia = torrentInfoHash.isNotBlank(),
+                        isTorrentCompleted = isTorrentCompleted,
+                        torrentSnapshot = torrentSnapshot
+                    )
+
                     WatchProgressSlider(
                         value = displayFraction.coerceIn(0f, 1f),
+                        playerBufferFraction = timelineProgress.playerBufferFraction,
+                        torrentDownloadedFraction = timelineProgress.torrentDownloadedFraction,
+                        onDarkOverlay = true,
                         onValueChange = { fraction ->
                             if (!isTv && dur > 0L) {
                                 isScrubbing = true
@@ -5570,7 +5662,10 @@ fun RemoteCastCanvas(
     showStats: Boolean,
     onToggleStats: () -> Unit,
     onBack: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    torrentInfoHash: String = "",
+    isTorrentCompleted: Boolean = false,
+    castStreamProgressProvider: (() -> Pair<Long, Long>?)? = null
 ) {
     val context = LocalContext.current
     val mediaRouter = remember { MediaRouter.getInstance(context) }
@@ -5603,9 +5698,16 @@ fun RemoteCastCanvas(
 
     var isPlaying by remember { mutableStateOf(initialIsPlaying) }
     var currentPosition by remember { mutableLongStateOf(initialPosition) }
+    var bufferedPosition by remember { mutableLongStateOf(controller.bufferedPosition.coerceAtLeast(0L)) }
     var duration by remember { mutableLongStateOf(initialDuration) }
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubFraction by remember { mutableFloatStateOf(0f) }
+    var torrentSnapshot by remember(controller, torrentInfoHash) {
+        mutableStateOf<TorrentStreamProgressSnapshot?>(null)
+    }
+    var castHttpProgress by remember(controller, torrentInfoHash) {
+        mutableStateOf<Pair<Long, Long>?>(null)
+    }
 
     DisposableEffect(controller, context) {
         val playerListener = object : Player.Listener {
@@ -5690,7 +5792,7 @@ fun RemoteCastCanvas(
         }
     }
 
-    LaunchedEffect(controller, isScrubbing) {
+    LaunchedEffect(controller, isScrubbing, torrentInfoHash, isTorrentCompleted) {
         while (!isScrubbing) {
             val rmc = safeGetCastContext(context)?.sessionManager?.currentCastSession?.remoteMediaClient
 
@@ -5718,6 +5820,19 @@ fun RemoteCastCanvas(
                 currentPosition = controller.currentPosition.coerceAtLeast(0L)
                 duration = controller.duration.coerceAtLeast(0L)
             }
+            bufferedPosition = controller.bufferedPosition.coerceAtLeast(0L)
+            val durNow = duration.coerceAtLeast(0L)
+            torrentSnapshot = if (torrentInfoHash.isNotBlank() && !isTorrentCompleted) {
+                val estAnchor = if (durNow > 0L) {
+                    (currentPosition.coerceAtLeast(0L).toFloat() / durNow.toFloat()).coerceIn(0f, 1f)
+                } else {
+                    0f
+                }
+                TorrentDownloadService.queryStreamProgressSnapshot(torrentInfoHash, estAnchor)
+            } else {
+                null
+            }
+            castHttpProgress = castStreamProgressProvider?.invoke()
             delay(250.milliseconds)
         }
     }
@@ -6044,6 +6159,17 @@ fun RemoteCastCanvas(
                         val dur = duration.coerceAtLeast(0L)
                         val pos = if (isScrubbing) (scrubFraction * dur).toLong() else currentPosition.coerceAtLeast(0L)
                         val sliderProgress = if (dur > 0L) (pos.toFloat() / dur.toFloat()).coerceIn(0f, 1f) else 0f
+                        val castTimelineProgress = PlaybackBufferProgressCalculator.calculate(
+                            currentPositionMs = currentPosition.coerceAtLeast(0L),
+                            bufferedPositionMs = bufferedPosition.coerceAtLeast(0L),
+                            durationMs = dur,
+                            isCasting = true,
+                            isTorrentMedia = torrentInfoHash.isNotBlank(),
+                            isTorrentCompleted = isTorrentCompleted,
+                            torrentSnapshot = torrentSnapshot,
+                            castServedByteOffset = castHttpProgress?.first ?: 0L,
+                            castMediaLengthBytes = castHttpProgress?.second ?: 0L
+                        )
 
                         Column(
                             modifier = Modifier
@@ -6052,6 +6178,9 @@ fun RemoteCastCanvas(
                         ) {
                             WatchProgressSlider(
                                 value = sliderProgress,
+                                playerBufferFraction = castTimelineProgress.playerBufferFraction,
+                                torrentDownloadedFraction = castTimelineProgress.torrentDownloadedFraction,
+                                onDarkOverlay = false,
                                 onValueChange = { fraction ->
                                     if (dur > 0L) {
                                         isScrubbing = true
@@ -6258,6 +6387,17 @@ fun RemoteCastCanvas(
                 val dur = duration.coerceAtLeast(0L)
                 val pos = if (isScrubbing) (scrubFraction * dur).toLong() else currentPosition.coerceAtLeast(0L)
                 val sliderProgress = if (dur > 0L) (pos.toFloat() / dur.toFloat()).coerceIn(0f, 1f) else 0f
+                val castTimelineProgress = PlaybackBufferProgressCalculator.calculate(
+                    currentPositionMs = currentPosition.coerceAtLeast(0L),
+                    bufferedPositionMs = bufferedPosition.coerceAtLeast(0L),
+                    durationMs = dur,
+                    isCasting = true,
+                    isTorrentMedia = torrentInfoHash.isNotBlank(),
+                    isTorrentCompleted = isTorrentCompleted,
+                    torrentSnapshot = torrentSnapshot,
+                    castServedByteOffset = castHttpProgress?.first ?: 0L,
+                    castMediaLengthBytes = castHttpProgress?.second ?: 0L
+                )
 
                 Column(
                     modifier = Modifier
@@ -6266,6 +6406,9 @@ fun RemoteCastCanvas(
                 ) {
                     WatchProgressSlider(
                         value = sliderProgress,
+                        playerBufferFraction = castTimelineProgress.playerBufferFraction,
+                        torrentDownloadedFraction = castTimelineProgress.torrentDownloadedFraction,
+                        onDarkOverlay = false,
                         onValueChange = { fraction ->
                             if (dur > 0L) {
                                 isScrubbing = true

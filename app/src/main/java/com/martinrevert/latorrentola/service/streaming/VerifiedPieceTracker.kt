@@ -217,6 +217,45 @@ class VerifiedPieceTracker(
         }
     }
 
+    /**
+     * Returns the highest byte offset (exclusive, in `[0L..fileLength]`) within the target media file
+     * that is contiguously verified starting from [fromByteInFile].
+     *
+     * Runs in O(1) amortized time using [BitSet.nextClearBit] without any JNI calls.
+     */
+    fun contiguousVerifiedEndByte(
+        fromByteInFile: Long,
+        fileLength: Long,
+        firstPiece: Int,
+        lastPiece: Int,
+        fileOffset: Long = this.fileOffset,
+        pieceLength: Int = this.pieceLength
+    ): Long {
+        if (fileLength <= 0L) return 0L
+        if (isAllVerified) return fileLength
+        if (pieceLength <= 0 || totalPieces <= 0) return 0L
+
+        val safeFrom = fromByteInFile.coerceIn(0L, fileLength)
+        if (safeFrom >= fileLength) return fileLength
+
+        val safeFirst = firstPiece.coerceIn(0, totalPieces - 1)
+        val safeLast = lastPiece.coerceIn(safeFirst, totalPieces - 1)
+        val startPiece = ((fileOffset + safeFrom) / pieceLength).toInt().coerceIn(safeFirst, safeLast)
+
+        val firstMissingPiece = lock.withLock {
+            verifiedBitSet.nextClearBit(startPiece)
+        }
+
+        if (firstMissingPiece > safeLast) {
+            return fileLength
+        }
+        if (firstMissingPiece <= startPiece) {
+            return safeFrom
+        }
+        val contiguousEndAbsolute = firstMissingPiece.toLong() * pieceLength.toLong()
+        return (contiguousEndAbsolute - fileOffset).coerceIn(safeFrom, fileLength)
+    }
+
     fun verifiedPieceCount(): Int {
         if (isAllVerified) return totalPieces
         return lock.withLock { verifiedBitSet.cardinality() }

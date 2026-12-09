@@ -158,4 +158,88 @@ class VerifiedTorrentHttpServerTest {
         assertThat(VerifiedTorrentHttpServer.VERIFIED_CHUNK_BYTES)
             .isGreaterThan(VerifiedTorrentHttpServer.MIN_VERIFIED_READ_BYTES)
     }
+
+    @Test
+    fun `lastServedByteOffset tracks sequential delivery, ignores tail probes, and resets on backward seek`() {
+        // Create a 3 MB file so tail probes (last 2 MB for MP4) and sequential ranges are distinct
+        val totalSize = 3_000_000
+        val dummyFile = tempFolder.newFile("stream_movie.mp4")
+        dummyFile.writeBytes(ByteArray(totalSize) { (it % 127).toByte() })
+
+        val server = VerifiedTorrentHttpServer(
+            mediaFile = dummyFile,
+            expectedLength = totalSize.toLong(),
+            isRangeVerified = { _, _ -> true }
+        )
+        server.startServer()
+        try {
+            assertThat(server.mediaLengthBytes).isEqualTo(totalSize.toLong())
+            assertThat(server.lastServedByteOffset).isEqualTo(0L)
+
+            // 1. Sequential range read: bytes 0..799_999 (800 KB, >= 512 KB tracked threshold)
+            val conn1 = java.net.URL(server.localUrl()).openConnection() as java.net.HttpURLConnection
+            conn1.setRequestProperty("Range", "bytes=0-799999")
+            conn1.connect()
+            assertThat(conn1.responseCode).isEqualTo(206)
+            assertThat(conn1.inputStream.readBytes().size).isEqualTo(800_000)
+            assertThat(server.lastServedByteOffset).isEqualTo(800_000L)
+
+            // 2. Tail metadata probe near EOF: bytes 2_800_000..2_999_999 must NOT jump watermark to EOF
+            val connTail = java.net.URL(server.localUrl()).openConnection() as java.net.HttpURLConnection
+            connTail.setRequestProperty("Range", "bytes=2800000-2999999")
+            connTail.connect()
+            assertThat(connTail.responseCode).isEqualTo(206)
+            assertThat(connTail.inputStream.readBytes().size).isEqualTo(200_000)
+            assertThat(server.lastServedByteOffset).isEqualTo(800_000L)
+
+            // 3. Backward seek: bytes 100_000..699_999 resets watermark to 700_000
+            val connSeek = java.net.URL(server.localUrl()).openConnection() as java.net.HttpURLConnection
+            connSeek.setRequestProperty("Range", "bytes=100000-699999")
+            connSeek.connect()
+            assertThat(connSeek.responseCode).isEqualTo(206)
+            assertThat(connSeek.inputStream.readBytes().size).isEqualTo(600_000)
+            assertThat(server.lastServedByteOffset).isEqualTo(700_000L)
+
+            // 4. HEAD request and short open-ended probe (8 KB) must NOT reset or hijack watermark
+            val connHead = java.net.URL(server.localUrl()).openConnection() as java.net.HttpURLConnection
+            connHead.requestMethod = "HEAD"
+            connHead.connect()
+            assertThat(connHead.responseCode).isEqualTo(200)
+            assertThat(server.lastServedByteOffset).isEqualTo(700_000L)
+
+            val connShortProbe = java.net.URL(server.localUrl()).openConnection() as java.net.HttpURLConnection
+            connShortProbe.setRequestProperty("Range", "bytes=0-")
+            connShortProbe.connect()
+            assertThat(connShortProbe.responseCode).isEqualTo(206)
+            connShortProbe.inputStream.use { input ->
+                val buf = ByteArray(8 * 1024)
+                input.read(buf)
+            }
+            assertThat(server.lastServedByteOffset).isEqualTo(700_000L)
+
+            // 5. Sequential continuation through the tail advances all the way to EOF (3_000_000)
+            val connCont1 = java.net.URL(server.localUrl()).openConnection() as java.net.HttpURLConnection
+            connCont1.setRequestProperty("Range", "bytes=700000-1999999")
+            connCont1.connect()
+            assertThat(connCont1.responseCode).isEqualTo(206)
+            assertThat(connCont1.inputStream.readBytes().size).isEqualTo(1_300_000)
+            assertThat(server.lastServedByteOffset).isEqualTo(2_000_000L)
+
+            val connCont2 = java.net.URL(server.localUrl()).openConnection() as java.net.HttpURLConnection
+            connCont2.setRequestProperty("Range", "bytes=2000000-2999999")
+            connCont2.connect()
+            assertThat(connCont2.responseCode).isEqualTo(206)
+            assertThat(connCont2.inputStream.readBytes().size).isEqualTo(1_000_000)
+            assertThat(server.lastServedByteOffset).isEqualTo(totalSize.toLong())
+        } finally {
+            server.stop()
+        }
+    }
+
+    @Test
+    fun `lastServedByteOffset clamps safely when expectedLength is negative`() {
+        val dummyFile = tempFolder.newFile("unknown_len.mkv")
+        val server = VerifiedTorrentHttpServer(dummyFile, -1L) { _, _ -> true }
+        assertThat(server.lastServedByteOffset).isEqualTo(0L)
+    }
 }

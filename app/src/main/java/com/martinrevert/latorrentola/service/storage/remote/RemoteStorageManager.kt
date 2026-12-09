@@ -11,6 +11,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -26,8 +27,14 @@ class RemoteStorageManager @Inject constructor(
     private val serverRepository: RemoteServerRepository,
     private val smbCredentialStore: SmbCredentialStore
 ) {
-    /** Active streaming proxy servers keyed by playback session ID or URL. */
-    private val activeServers = ConcurrentHashMap<String, RemoteMediaHttpServer>()
+    private data class TrackedStreamServer(
+        val server: RemoteMediaHttpServer,
+        val sequence: Long
+    )
+
+    /** Active streaming proxy servers keyed by playback session access token. */
+    private val activeServers = ConcurrentHashMap<String, TrackedStreamServer>()
+    private val serverSequence = AtomicLong(0L)
 
     /** Returns the underlying storage client matching the server protocol. */
     fun getClient(type: RemoteServerType): RemoteStorageClient = when (type) {
@@ -112,15 +119,70 @@ class RemoteStorageManager @Inject constructor(
             getSubtitleVtt = getSubtitleVtt
         )
         server.startServer()
-        activeServers[server.accessToken] = server
+        val sequence = serverSequence.incrementAndGet()
+        stopSupersededServers(exceptToken = server.accessToken)
+        activeServers[server.accessToken] = TrackedStreamServer(server, sequence)
         server
+    }
+
+    private fun stopSupersededServers(exceptToken: String) {
+        val iterator = activeServers.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (entry.key != exceptToken) {
+                iterator.remove()
+                try {
+                    entry.value.server.stop()
+                } catch (_: Exception) {}
+            }
+        }
     }
 
     /**
      * Stops an active streaming server.
      */
     fun stopStreamServer(accessToken: String) {
-        activeServers.remove(accessToken)?.stop()
+        activeServers.remove(accessToken)?.server?.stop()
+    }
+
+    /**
+     * Stops all active remote HTTP streaming servers.
+     */
+    fun stopAllStreamServers() {
+        val iterator = activeServers.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            iterator.remove()
+            try {
+                entry.value.server.stop()
+            } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * Returns `(lastServedByteOffset, mediaLengthBytes)` for the most recently started alive remote
+     * HTTP proxy server (used to display Cast receiver buffer progress on SMB/NFS streams), or `null`
+     * if none is alive. Dead servers are pruned automatically.
+     */
+    fun getActiveStreamProgress(): Pair<Long, Long>? {
+        var latest: TrackedStreamServer? = null
+        val iterator = activeServers.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            val tracked = entry.value
+            if (!tracked.server.isAlive()) {
+                iterator.remove()
+                continue
+            }
+            if (tracked.server.mediaLengthBytes > 0L) {
+                val currentLatest = latest
+                if (currentLatest == null || tracked.sequence > currentLatest.sequence) {
+                    latest = tracked
+                }
+            }
+        }
+        val alive = latest?.server ?: return null
+        return alive.lastServedByteOffset to alive.mediaLengthBytes
     }
 
     private val serverCache = ConcurrentHashMap<String, RemoteServerConfig>()
