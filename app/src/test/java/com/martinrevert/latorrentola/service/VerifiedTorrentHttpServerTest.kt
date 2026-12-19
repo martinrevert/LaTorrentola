@@ -2,14 +2,23 @@ package com.martinrevert.latorrentola.service
 
 import android.util.Log
 import com.google.common.truth.Truth.assertThat
+import com.martinrevert.latorrentola.utils.AppLogger
+import fi.iki.elonen.NanoHTTPD
 import io.mockk.every
+import io.mockk.mockk
+import io.mockk.mockkObject
 import io.mockk.mockkStatic
+import io.mockk.unmockkObject
 import io.mockk.unmockkStatic
+import io.mockk.verify
 import org.junit.After
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 
 class VerifiedTorrentHttpServerTest {
 
@@ -241,5 +250,268 @@ class VerifiedTorrentHttpServerTest {
         val dummyFile = tempFolder.newFile("unknown_len.mkv")
         val server = VerifiedTorrentHttpServer(dummyFile, -1L) { _, _ -> true }
         assertThat(server.lastServedByteOffset).isEqualTo(0L)
+    }
+
+    @Test
+    fun `isMediaFileAvailable reflects disk state and server stop`() {
+        val mediaFile = tempFolder.newFile("episode.mkv")
+        val server = VerifiedTorrentHttpServer(mediaFile, 2048L) { _, _ -> true }
+
+        // Empty 0-byte file is not ready
+        assertThat(server.isMediaFileAvailable()).isFalse()
+
+        // Non-empty file is ready
+        mediaFile.writeBytes(ByteArray(2048) { 1 })
+        assertThat(server.isMediaFileAvailable()).isTrue()
+
+        // Stopping server marks it unavailable even while file exists
+        server.stop()
+        assertThat(server.isMediaFileAvailable()).isFalse()
+
+        // Restarting makes it available again until file is deleted
+        server.startServer()
+        try {
+            assertThat(server.isMediaFileAvailable()).isTrue()
+            assertThat(mediaFile.delete()).isTrue()
+            assertThat(server.isMediaFileAvailable()).isFalse()
+        } finally {
+            server.stop()
+        }
+    }
+
+    @Test
+    fun `serve returns 404 without AppLogger error when media file was deleted from disk`() {
+        val deletedFile = java.io.File(tempFolder.root, "deleted_episode.mkv")
+        val server = VerifiedTorrentHttpServer(
+            mediaFile = deletedFile,
+            expectedLength = 10_000L,
+            accessToken = "deadbeef",
+            isRangeVerified = { _, _ -> true }
+        )
+        mockkObject(AppLogger)
+        every { AppLogger.w(any(), any(), any()) } returns Unit
+        every { AppLogger.e(any(), any(), any()) } returns Unit
+
+        server.startServer()
+        try {
+            val conn = java.net.URL(server.localUrl()).openConnection() as java.net.HttpURLConnection
+            conn.connect()
+            assertThat(conn.responseCode).isEqualTo(404)
+            verify(exactly = 0) { AppLogger.e(any(), any(), any()) }
+            verify(atLeast = 1) { AppLogger.w(VerifiedTorrentHttpServer.TAG, match { it.contains("missing on disk") }, null) }
+        } finally {
+            server.stop()
+            unmockkObject(AppLogger)
+        }
+    }
+
+    @Test
+    fun `serve returns 503 without AppLogger error when media file has 0 bytes on disk`() {
+        val emptyFile = tempFolder.newFile("unflushed_episode.mkv")
+        val server = VerifiedTorrentHttpServer(
+            mediaFile = emptyFile,
+            expectedLength = 10_000L,
+            accessToken = "cafebabe",
+            isRangeVerified = { _, _ -> true }
+        )
+        mockkObject(AppLogger)
+        every { AppLogger.w(any(), any(), any()) } returns Unit
+        every { AppLogger.e(any(), any(), any()) } returns Unit
+
+        server.startServer()
+        try {
+            val conn = java.net.URL(server.localUrl()).openConnection() as java.net.HttpURLConnection
+            conn.connect()
+            assertThat(conn.responseCode).isEqualTo(503)
+            verify(exactly = 0) { AppLogger.e(any(), any(), any()) }
+            verify(atLeast = 1) { AppLogger.w(VerifiedTorrentHttpServer.TAG, match { it.contains("File not ready on disk") }, null) }
+        } finally {
+            server.stop()
+            unmockkObject(AppLogger)
+        }
+    }
+
+    @Test
+    fun `serve returns 503 immediately without AppLogger error when server is stopped`() {
+        val deletedFile = java.io.File(tempFolder.root, "stopping_episode.mkv")
+        val server = VerifiedTorrentHttpServer(
+            mediaFile = deletedFile,
+            expectedLength = 10_000L,
+            accessToken = "12345678",
+            isRangeVerified = { _, _ -> true }
+        )
+        server.stop()
+
+        val session = mockk<NanoHTTPD.IHTTPSession>(relaxed = true)
+        every { session.method } returns NanoHTTPD.Method.GET
+        every { session.uri } returns "/12345678/stopping_episode.mkv"
+        every { session.headers } returns emptyMap()
+
+        mockkObject(AppLogger)
+        every { AppLogger.w(any(), any(), any()) } returns Unit
+        every { AppLogger.e(any(), any(), any()) } returns Unit
+
+        try {
+            val startMs = System.currentTimeMillis()
+            val response = server.serve(session)
+            val elapsedMs = System.currentTimeMillis() - startMs
+
+            assertThat(response.status).isEqualTo(NanoHTTPD.Response.Status.SERVICE_UNAVAILABLE)
+            assertThat(elapsedMs).isLessThan(500L)
+            verify(exactly = 0) { AppLogger.e(any(), any(), any()) }
+            verify(exactly = 0) { AppLogger.w(any(), any(), any()) }
+        } finally {
+            unmockkObject(AppLogger)
+        }
+    }
+
+    private fun mockSession(
+        method: NanoHTTPD.Method,
+        uri: String,
+        headers: Map<String, String> = emptyMap()
+    ): NanoHTTPD.IHTTPSession {
+        val session = mockk<NanoHTTPD.IHTTPSession>(relaxed = true)
+        every { session.method } returns method
+        every { session.uri } returns uri
+        every { session.headers } returns headers
+        return session
+    }
+
+    @Test
+    fun `serve returns 503 for HEAD request when server is stopped`() {
+        val file = File(tempFolder.root, "head_stopped.mkv")
+        val server = VerifiedTorrentHttpServer(
+            mediaFile = file,
+            expectedLength = 10_000L,
+            accessToken = "headtoken",
+            isRangeVerified = { _, _ -> true }
+        )
+        server.stop()
+
+        val response = server.serve(mockSession(NanoHTTPD.Method.HEAD, "/headtoken/head_stopped.mkv"))
+
+        assertThat(response.status).isEqualTo(NanoHTTPD.Response.Status.SERVICE_UNAVAILABLE)
+    }
+
+    @Test
+    fun `serve aborts disk readiness wait promptly when running server is stopped`() {
+        val file = File(tempFolder.root, "never_created.mkv")
+        val server = VerifiedTorrentHttpServer(
+            mediaFile = file,
+            expectedLength = 10_000L,
+            accessToken = "stoptoken",
+            isRangeVerified = { _, _ -> true }
+        )
+        server.startServer()
+        val session = mockSession(NanoHTTPD.Method.GET, "/stoptoken/never_created.mkv")
+        var status: NanoHTTPD.Response.IStatus? = null
+        var elapsedMs = Long.MAX_VALUE
+        val worker = Thread {
+            val startMs = System.currentTimeMillis()
+            status = server.serve(session).status
+            elapsedMs = System.currentTimeMillis() - startMs
+        }
+        try {
+            worker.start()
+            Thread.sleep(250)
+            server.stop()
+            worker.join(5_000)
+            assertThat(worker.isAlive).isFalse()
+            assertThat(status).isEqualTo(NanoHTTPD.Response.Status.SERVICE_UNAVAILABLE)
+            assertThat(elapsedMs).isLessThan(1_500L)
+        } finally {
+            server.stop()
+        }
+    }
+
+    @Test
+    fun `serve exits disk readiness wait on interrupt and restores interrupt flag`() {
+        val file = File(tempFolder.root, "interrupted.mkv")
+        val server = VerifiedTorrentHttpServer(
+            mediaFile = file,
+            expectedLength = 10_000L,
+            accessToken = "inttoken",
+            isRangeVerified = { _, _ -> true }
+        )
+        server.startServer()
+        val session = mockSession(NanoHTTPD.Method.GET, "/inttoken/interrupted.mkv")
+        var interruptedAfterServe = false
+        var elapsedMs = Long.MAX_VALUE
+        val worker = Thread {
+            val startMs = System.currentTimeMillis()
+            server.serve(session)
+            elapsedMs = System.currentTimeMillis() - startMs
+            interruptedAfterServe = Thread.currentThread().isInterrupted
+        }
+        try {
+            worker.start()
+            Thread.sleep(250)
+            worker.interrupt()
+            worker.join(5_000)
+            assertThat(worker.isAlive).isFalse()
+            assertThat(interruptedAfterServe).isTrue()
+            assertThat(elapsedMs).isLessThan(1_500L)
+        } finally {
+            server.stop()
+        }
+    }
+
+    @Test
+    fun `in-flight range read waiting on unverified pieces aborts promptly when server stops`() {
+        val file = tempFolder.newFile("unverified.mkv")
+        file.writeBytes(ByteArray(4_000_000) { 1 })
+        val server = VerifiedTorrentHttpServer(
+            mediaFile = file,
+            expectedLength = file.length(),
+            accessToken = "waittoken",
+            isRangeVerified = { _, _ -> false }
+        )
+        server.startServer()
+        val session = mockSession(NanoHTTPD.Method.GET, "/waittoken/unverified.mkv")
+        var failure: Throwable? = null
+        var elapsedMs = Long.MAX_VALUE
+        val worker = Thread {
+            val startMs = System.currentTimeMillis()
+            try {
+                server.serve(session).data.use { it.read(ByteArray(1024)) }
+            } catch (t: Throwable) {
+                failure = t
+            }
+            elapsedMs = System.currentTimeMillis() - startMs
+        }
+        try {
+            worker.start()
+            Thread.sleep(300)
+            server.stop()
+            worker.join(10_000)
+            assertThat(worker.isAlive).isFalse()
+            assertThat(failure).isInstanceOf(java.io.IOException::class.java)
+            assertThat(elapsedMs).isLessThan(5_000L)
+        } finally {
+            server.stop()
+        }
+    }
+
+    @Test
+    fun `serve does not stall on files smaller than the disk readiness threshold`() {
+        val file = tempFolder.newFile("tiny.mkv")
+        file.writeBytes(ByteArray(100) { 7 })
+        val server = VerifiedTorrentHttpServer(
+            mediaFile = file,
+            expectedLength = 100L,
+            accessToken = "tinytoken",
+            isRangeVerified = { _, _ -> true }
+        )
+        server.startServer()
+        try {
+            val startMs = System.currentTimeMillis()
+            val conn = URL(server.localUrl()).openConnection() as HttpURLConnection
+            conn.connect()
+            assertThat(conn.responseCode).isEqualTo(200)
+            assertThat(conn.inputStream.readBytes().size).isEqualTo(100)
+            assertThat(System.currentTimeMillis() - startMs).isLessThan(1_500L)
+        } finally {
+            server.stop()
+        }
     }
 }

@@ -283,7 +283,7 @@ class TorrentDownloadService : Service() {
         if (intent?.action == ACTION_STOP_STREAM) {
             val infoHash = intent.getStringExtra(EXTRA_INFO_HASH).orEmpty()
             val normalizedHash = infoHash.lowercase(Locale.ROOT)
-            (streamServers.remove(normalizedHash) ?: streamServers.remove(infoHash))?.stop()
+            removeAndStopStreamServer(infoHash)
             readyPlayerIntents.remove(normalizedHash)
             readyPlayerIntents.remove(infoHash)
             if (!activeInfoHash.equals(infoHash, ignoreCase = true)) {
@@ -417,10 +417,13 @@ class TorrentDownloadService : Service() {
                     } catch (e: Exception) {
                         Log.w(TAG, "Error stopping playback during delete", e)
                     }
-                    streamServers.remove(requestedHash)?.stop()
-                    _streamProgressSources.remove(requestedHash.lowercase(Locale.ROOT))
+                    val normalizedRequestedHash = requestedHash.lowercase(Locale.ROOT)
+                    removeAndStopStreamServer(requestedHash)
+                    _streamProgressSources.remove(normalizedRequestedHash)
                     readyPlayerIntents.remove(requestedHash)
+                    readyPlayerIntents.remove(normalizedRequestedHash)
                     openWhenReadyHashes.remove(requestedHash)
+                    openWhenReadyHashes.remove(normalizedRequestedHash)
                     if (active) {
                         synchronized(sessionLock) {
                             sessionManager?.let { manager ->
@@ -782,9 +785,12 @@ class TorrentDownloadService : Service() {
      * @param infoHash Stable local torrent job identifier.
      */
     private suspend fun openReadyPlayer(infoHash: String, castWhenReady: Boolean? = null) {
-        val readyIntent = readyPlayerIntents[infoHash]
-        val server = streamServers[infoHash]
-        if (readyIntent != null && server != null && server.isAlive()) {
+        val normalizedHash = infoHash.lowercase(Locale.ROOT)
+        val readyIntent = readyPlayerIntents[normalizedHash] ?: readyPlayerIntents[infoHash]
+        val server = streamServers[normalizedHash] ?: streamServers[infoHash]
+        val isServerAlive = server?.isAlive() == true
+        val isMediaAvailable = server?.isMediaFileAvailable() == true
+        if (readyIntent != null && isServerAlive && isMediaAvailable) {
             if (castWhenReady != null) {
                 readyIntent.putExtra(LocalPlayerActivity.EXTRA_CAST_ENABLED, castWhenReady)
             }
@@ -799,11 +805,15 @@ class TorrentDownloadService : Service() {
             return
         }
 
-        if (server == null || !server.isAlive()) {
+        if (!isServerAlive || !isMediaAvailable) {
             if (server != null) {
-                Log.w(TAG, "Cached stream server for $infoHash is dead (isAlive=false), cleaning up for restart")
-                streamServers.remove(infoHash)?.stop()
+                Log.w(
+                    TAG,
+                    "Cached stream server for $infoHash is stale (isAlive=$isServerAlive, mediaAvailable=$isMediaAvailable), cleaning up for restart"
+                )
+                removeAndStopStreamServer(infoHash)
             }
+            readyPlayerIntents.remove(normalizedHash)
             readyPlayerIntents.remove(infoHash)
         }
 
@@ -1390,7 +1400,7 @@ class TorrentDownloadService : Service() {
                     )
 
                     val currentServer = streamServers[infoHash]
-                    val serverNeedsRestart = readyNotified && (currentServer == null || !currentServer.isAlive())
+                    val serverNeedsRestart = readyNotified && (currentServer == null || !currentServer.isAlive() || !currentServer.isMediaFileAvailable())
                     val isReady = (!readyNotified || serverNeedsRestart) && target != null && tracker != null && run {
                         val startupBytes = piecePlanner?.startupBufferBytes ?: StreamingPiecePlanner.calculateStartupBufferBytes(target.length)
                         val startupEnd = minOf(target.length - 1, startupBytes - 1)
@@ -1417,7 +1427,8 @@ class TorrentDownloadService : Service() {
                         } else {
                             true
                         }
-                        headVerified && tailVerified && resumeVerified
+                        val fileReadyOnDisk = target.file.isFile && target.file.length() > 0L
+                        headVerified && tailVerified && resumeVerified && fileReadyOnDisk
                     }
 
                     if (isReady) {
@@ -2175,6 +2186,16 @@ class TorrentDownloadService : Service() {
             _activeBufferState.value = state
         }
 
+        private fun removeAndStopStreamServer(infoHash: String) {
+            val normalizedHash = infoHash.lowercase(Locale.ROOT)
+            val removedNormalized = _streamServers.remove(normalizedHash)
+            val removedRaw = if (normalizedHash != infoHash) _streamServers.remove(infoHash) else null
+            removedNormalized?.stop()
+            if (removedRaw !== removedNormalized) {
+                removedRaw?.stop()
+            }
+        }
+
         /**
          * Synchronously stops active playback/servers and deletes all files for [infoHash] on [Dispatchers.IO],
          * ensuring disk blocks are reclaimed by the OS before checking storage for the next episode.
@@ -2185,10 +2206,13 @@ class TorrentDownloadService : Service() {
             dao: TorrentDownloadDao
         ) = withContext(Dispatchers.IO) {
             if (infoHash.isBlank()) return@withContext
+            val normalizedHash = infoHash.lowercase(Locale.ROOT)
             _readyPlayerIntents.remove(infoHash)
+            _readyPlayerIntents.remove(normalizedHash)
             _openWhenReadyHashes.remove(infoHash)
-            _streamServers.remove(infoHash)?.stop()
-            _streamProgressSources.remove(infoHash.lowercase(Locale.ROOT))
+            _openWhenReadyHashes.remove(normalizedHash)
+            removeAndStopStreamServer(infoHash)
+            _streamProgressSources.remove(normalizedHash)
 
             try {
                 PlaybackService.stopPlayback(context, exceptInfoHash = null)

@@ -418,6 +418,7 @@ The application features a high-throughput, hybrid sequential + rarest-first in-
 4. **`VerifiedTorrentHttpServer` (Embedded NanoHTTPD)**:
    * Serves HTTP byte-range requests (`206 Partial Content`) only after every overlapping torrent piece passes its cryptographic SHA-1 hash check.
    * Unblocks socket reads as soon as `MIN_VERIFIED_READ_BYTES` (256 KB) is verified, opportunistically extending the verified read horizon up to `VERIFIED_CHUNK_BYTES` (1 MB) when pieces are already verified in memory, and tracks the `RandomAccessFile` file pointer (`rafPosition`) to eliminate redundant `lseek64` syscalls during sequential streaming.
+   * Tracks explicit shutdown state (`stopped: AtomicBoolean`) and exposes `isMediaFileAvailable()` so `TorrentDownloadService` gates stream readiness (`isReady`) and server reuse (`openReadyPlayer`) on actual disk presence (`isFile && length > 0`), while in-flight requests during teardown/deletion abort immediately (`503 SERVICE_UNAVAILABLE` or `404 NOT_FOUND` via `AppLogger.w`) without fabricating synthetic Crashlytics non-fatal exceptions.
 5. **`PublicTrackersRepository`**: Dynamically fetches and caches live public tracker lists (`udp://`, `http://`, and `https://`) from GitHub (`ngosang/trackerslist`) to maximize peer discovery alongside DHT, PEX, and LSD.
 
 ### 5.4 High-Performance Network Storage (SMB & NFS)

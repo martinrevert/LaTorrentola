@@ -12,6 +12,7 @@ import java.net.NetworkInterface
 import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import com.martinrevert.latorrentola.service.streaming.StreamingPiecePlanner
 import com.martinrevert.latorrentola.utils.mediaMimeType
@@ -32,6 +33,7 @@ class VerifiedTorrentHttpServer(
     private val isRangeVerified: (Long, Long) -> Boolean
 ) : NanoHTTPD("0.0.0.0", 0) {
 
+    private val stopped = AtomicBoolean(false)
     private val nextStreamGeneration = AtomicLong(0L)
     private val activeStreamGeneration = AtomicLong(0L)
     private val _lastServedByteOffset = AtomicLong(0L)
@@ -43,13 +45,25 @@ class VerifiedTorrentHttpServer(
     val lastServedByteOffset: Long get() = _lastServedByteOffset.get().coerceIn(0L, maxOf(0L, expectedLength))
 
     /**
+     * Returns `true` when the server has not been stopped and its backing media file still exists
+     * on disk with non-zero length.
+     */
+    fun isMediaFileAvailable(): Boolean = !stopped.get() && mediaFile.isFile && mediaFile.length() > 0L
+
+    /**
      * Starts listening for local-player and Cast receiver media requests.
      *
      * @return TCP port selected for this server.
      */
     fun startServer(): Int {
+        stopped.set(false)
         start(SOCKET_READ_TIMEOUT, false)
         return listeningPort
+    }
+
+    override fun stop() {
+        stopped.set(true)
+        super.stop()
     }
 
     /** Returns the localhost URL for the embedded Media3 player. */
@@ -206,6 +220,15 @@ class VerifiedTorrentHttpServer(
         val isRangeRequest = session.headers.containsKey("range")
         val status = if (isRangeRequest) Response.Status.PARTIAL_CONTENT else Response.Status.OK
 
+        if (stopped.get() || !isAlive) {
+            Log.d(TAG, "Ignoring media request for $uri because server is stopping")
+            return newFixedLengthResponse(
+                Response.Status.SERVICE_UNAVAILABLE,
+                MIME_PLAINTEXT,
+                "Stream server stopping"
+            ).apply { addCorsHeaders(this, session) }
+        }
+
         if (session.method == Method.HEAD) {
             Log.d(TAG, "HEAD request for $uri -> $httpMimeType length=$length range=$start-$end")
             return newFixedLengthResponse(status, httpMimeType, null, length).apply {
@@ -226,21 +249,42 @@ class VerifiedTorrentHttpServer(
         }
 
         // Check if file is ready on disk. If file exists and has data, skip wait loop completely.
-        if (!activeFile.isFile || activeFile.length() < 1000L) {
+        val minReadyBytes = minOf(1000L, expectedLength)
+        if (!activeFile.isFile || activeFile.length() < minReadyBytes) {
             var fileWaitAttempts = 0
-            while ((!activeFile.isFile || activeFile.length() < 1000L) && fileWaitAttempts < 20) {
+            while (!stopped.get() && isAlive && (!activeFile.isFile || activeFile.length() < minReadyBytes) && fileWaitAttempts < 20) {
                 try {
                     Thread.sleep(100)
                 } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
                 }
                 fileWaitAttempts++
             }
         }
 
-        if (!activeFile.isFile || activeFile.length() == 0L) {
-            AppLogger.e(TAG, "File not ready on disk for $uri")
+        if (stopped.get() || !isAlive) {
+            Log.d(TAG, "Aborting media request for $uri because server stopped while waiting for disk readiness")
             return newFixedLengthResponse(
-                Response.Status.INTERNAL_ERROR,
+                Response.Status.SERVICE_UNAVAILABLE,
+                MIME_PLAINTEXT,
+                "Stream server stopping"
+            ).apply { addCorsHeaders(this, session) }
+        }
+
+        if (!activeFile.isFile) {
+            AppLogger.w(TAG, "Media file missing on disk for $uri (path=${activeFile.name})")
+            return newFixedLengthResponse(
+                Response.Status.NOT_FOUND,
+                MIME_PLAINTEXT,
+                "Media file not found on disk"
+            ).apply { addCorsHeaders(this, session) }
+        }
+
+        if (activeFile.length() == 0L) {
+            AppLogger.w(TAG, "File not ready on disk for $uri (length=0)")
+            return newFixedLengthResponse(
+                Response.Status.SERVICE_UNAVAILABLE,
                 MIME_PLAINTEXT,
                 "File not ready on disk"
             ).apply { addCorsHeaders(this, session) }
@@ -335,12 +379,14 @@ class VerifiedTorrentHttpServer(
      * @return Whether all pieces covering the interval verified before timeout.
      */
     private fun awaitVerified(start: Long, end: Long): Boolean {
+        if (stopped.get() || !isAlive) return false
         onRangeRequested?.invoke(start, end)
         if (awaitRangeVerified != null) {
             return awaitRangeVerified.invoke(start, end, RANGE_WAIT_TIMEOUT_MS)
         }
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(RANGE_WAIT_TIMEOUT_MS)
         while (System.nanoTime() < deadline) {
+            if (stopped.get() || !isAlive) return false
             if (isRangeVerified(start, end)) return true
             try {
                 Thread.sleep(50)
