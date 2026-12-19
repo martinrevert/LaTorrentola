@@ -13,6 +13,9 @@ object Constants {
     /** Base URL for the app's Firebase Cloud Messaging backend supplied by the build configuration. */
     val FCM_BASE_URL: String = BuildConfig.FCM_BASE_URL.ifBlank { "https://localhost/" }
 
+    /** Whether a real FCM notification backend URL was supplied via build configuration. */
+    val IS_FCM_BACKEND_CONFIGURED: Boolean = BuildConfig.FCM_BASE_URL.isNotBlank()
+
     /** Base URL for The Movie Database API. */
     const val TMDB_BASE_URL = "https://api.themoviedb.org/3/"
 
