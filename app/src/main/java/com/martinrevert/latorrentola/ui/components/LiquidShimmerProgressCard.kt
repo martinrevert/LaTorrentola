@@ -302,8 +302,6 @@ fun MovieTorrentShimmerCard(
         else -> 0f
     }
     val downloadSpeed = if (isActive) activeBuffer?.downloadSpeedBytes ?: 0L else 0L
-    val seeds = if (isActive && (activeBuffer?.numSeeds ?: 0) > 0) activeBuffer?.numSeeds ?: torrent.seeds ?: 0 else torrent.seeds ?: 0
-    val peers = if (isActive && (activeBuffer?.numPeers ?: 0) > 0) activeBuffer?.numPeers ?: torrent.peers ?: 0 else torrent.peers ?: 0
 
     val codecLabel = listOfNotNull(
         torrent.videoCodec?.uppercase()?.takeIf { it.isNotBlank() },
@@ -365,7 +363,7 @@ fun MovieTorrentShimmerCard(
                     overflow = TextOverflow.Ellipsis
                 )
 
-                // Status line: size, seeds/peers or live transfer progress
+                // Status line: size, seeds or live transfer progress
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -387,7 +385,7 @@ fun MovieTorrentShimmerCard(
                         )
                     } else {
                         Text(
-                            text = stringResource(R.string.tv_torrent_peers_info, seeds, peers),
+                            text = stringResource(R.string.torrent_seeds_count, torrent.seeds ?: 0),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.primary
                         )
@@ -442,8 +440,6 @@ fun EpisodeTorrentShimmerCard(
         else -> 0f
     }
     val downloadSpeed = if (isActive) activeBuffer?.downloadSpeedBytes ?: 0L else 0L
-    val seeds = if (isActive && (activeBuffer?.numSeeds ?: 0) > 0) activeBuffer?.numSeeds ?: torrent.seeds else torrent.seeds
-    val peers = if (isActive && (activeBuffer?.numPeers ?: 0) > 0) activeBuffer?.numPeers ?: torrent.peers else torrent.peers
 
     LiquidShimmerProgressSurface(
         progress = readyProgress,
@@ -497,7 +493,7 @@ fun EpisodeTorrentShimmerCard(
                         )
                     } else {
                         Text(
-                            text = stringResource(R.string.tv_torrent_peers_info, seeds, peers),
+                            text = stringResource(R.string.torrent_seeds_count, torrent.seeds),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.primary
                         )
@@ -569,7 +565,6 @@ fun TorrentReleaseShimmerCard(
     val readyProgress = if (isFullyDownloaded) 1.0f else visualState.readyProgress
     val downloadSpeed = visualState.downloadSpeedBytes
     val seeds = visualState.seeds
-    val peers = visualState.peers
 
     val isConstrainedWidth = LocalConfiguration.current.screenWidthDp < 360
 
@@ -710,7 +705,7 @@ fun TorrentReleaseShimmerCard(
                     else -> {}
                 }
 
-                // Size and Seeds/Peers or Live Transfer (Adaptive FlowRow)
+                // Size and Seeds or Live Transfer (Adaptive FlowRow)
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -736,13 +731,8 @@ fun TorrentReleaseShimmerCard(
                             softWrap = false
                         )
                     } else {
-                        val peersText = if (peers > 0) {
-                            stringResource(R.string.tv_torrent_peers_info, seeds, peers)
-                        } else {
-                            stringResource(R.string.torrent_seeds_count, seeds)
-                        }
                         Text(
-                            text = peersText,
+                            text = stringResource(R.string.torrent_seeds_count, seeds),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.primary,
                             maxLines = 1,
@@ -805,8 +795,6 @@ fun NextEpisodeTorrentShimmerCard(
 
     val readyProgress = if (isActive) activeBuffer?.readyProgress ?: 0f else 0f
     val downloadSpeed = if (isActive) activeBuffer?.downloadSpeedBytes ?: 0L else 0L
-    val seeds = if (isActive && (activeBuffer?.numSeeds ?: 0) > 0) activeBuffer?.numSeeds ?: torrent.seeds else torrent.seeds
-    val peers = if (isActive && (activeBuffer?.numPeers ?: 0) > 0) activeBuffer?.numPeers ?: torrent.peers else torrent.peers
 
     val isConstrainedWidth = LocalConfiguration.current.screenWidthDp < 360
 
@@ -869,7 +857,7 @@ fun NextEpisodeTorrentShimmerCard(
                         )
                     } else {
                         Text(
-                            text = stringResource(R.string.tv_torrent_peers_info, seeds, peers),
+                            text = stringResource(R.string.torrent_seeds_count, torrent.seeds),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.primary,
                             maxLines = 1,
