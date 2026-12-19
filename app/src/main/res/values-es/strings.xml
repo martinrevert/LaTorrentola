@@ -266,6 +266,8 @@
     <string name="delete_torrent_dialog_message">¿Deseas borrar el archivo descargado y sus subtítulos para liberar espacio en el dispositivo?</string>
     <string name="delete_torrent_dialog_confirm">Borrar</string>
     <string name="delete_torrent_dialog_keep">Conservar</string>
+    <string name="delete_torrent_dialog_confirm_keep_favorite">Borrar y mantener en favoritos</string>
+    <string name="delete_torrent_dialog_confirm_remove_favorite">Borrar y quitar de favoritos</string>
 
     <!-- Insufficient Storage Dialog -->
     <string name="insufficient_storage_dialog_title">Espacio de almacenamiento insuficiente</string>

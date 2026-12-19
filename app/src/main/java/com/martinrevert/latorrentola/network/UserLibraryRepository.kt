@@ -366,11 +366,14 @@ class UserLibraryRepository @Inject constructor(
     }
 
     /** Removes [movie] from the user's favorites in Room and Firestore. */
-    suspend fun removeFavorite(movie: Movie) {
+    suspend fun removeFavorite(movie: Movie) = removeFavoriteMovieById(movie.id, movie.imdbCode)
+
+    /** Removes a favorite movie by numeric [movieId] and/or [imdbCode] from Room and Firestore. */
+    suspend fun removeFavoriteMovieById(movieId: Int, imdbCode: String?) {
         val uid = currentUserId
-        val normalizedImdb = MediaIdHelper.normalizeImdbId(movie.imdbCode).orEmpty()
+        val normalizedImdb = MediaIdHelper.normalizeImdbId(imdbCode).orEmpty()
         try {
-            favoriteDao?.deleteMovie(uid, movie.id)
+            if (movieId > 0) favoriteDao?.deleteMovie(uid, movieId)
             if (normalizedImdb.isNotBlank()) {
                 favoriteDao?.deleteMovieByImdbId(uid, normalizedImdb)
             }
@@ -380,7 +383,7 @@ class UserLibraryRepository @Inject constructor(
         }
 
         val remoteUid = userId ?: return
-        val targetDocId = normalizedImdb.ifBlank { movie.id.toString() }
+        val targetDocId = normalizedImdb.ifBlank { movieId.toString() }
         try {
             firestore.collection("users")
                 .document(remoteUid)
@@ -516,11 +519,15 @@ class UserLibraryRepository @Inject constructor(
     }
 
     /** Removes [series] from the user's TV favorites in Room and Firestore. */
-    suspend fun removeFavoriteTvSeries(series: TmdbTvSummary) {
+    suspend fun removeFavoriteTvSeries(series: TmdbTvSummary) =
+        removeFavoriteTvSeriesById(series.id, series.effectiveImdbId)
+
+    /** Removes a favorite TV series by TMDB [seriesId] and/or [imdbId] from Room and Firestore. */
+    suspend fun removeFavoriteTvSeriesById(seriesId: Int, imdbId: String?) {
         val uid = currentUserId
-        val normalizedImdb = series.effectiveImdbId.orEmpty()
+        val normalizedImdb = MediaIdHelper.normalizeImdbId(imdbId).orEmpty()
         try {
-            favoriteDao?.deleteTvSeries(uid, series.id)
+            if (seriesId > 0) favoriteDao?.deleteTvSeries(uid, seriesId)
             if (normalizedImdb.isNotBlank()) {
                 favoriteDao?.deleteTvSeriesByImdbId(uid, normalizedImdb)
             }
@@ -530,7 +537,7 @@ class UserLibraryRepository @Inject constructor(
         }
 
         val remoteUid = userId ?: return
-        val targetDocId = normalizedImdb.ifBlank { "tv_${series.id}" }
+        val targetDocId = normalizedImdb.ifBlank { "tv_$seriesId" }
         try {
             firestore.collection("users")
                 .document(remoteUid)

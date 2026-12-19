@@ -65,8 +65,13 @@ fun DeleteTorrentDownloadsDialog(
     onConfirmDelete: () -> Unit,
     onKeep: () -> Unit,
     onDismiss: () -> Unit = onKeep,
-    themeMode: Int? = null
+    themeMode: Int? = null,
+    onConfirmDeleteAndUnfavorite: (() -> Unit)? = null
 ) {
+    val deleteLabel = stringResource(
+        if (onConfirmDeleteAndUnfavorite != null) R.string.delete_torrent_dialog_confirm_keep_favorite
+        else R.string.delete_torrent_dialog_confirm
+    )
     val context = LocalContext.current
     val isTv = remember(context) { context.isTvDevice() }
     val configuration = LocalConfiguration.current
@@ -147,7 +152,13 @@ fun DeleteTorrentDownloadsDialog(
                                 onClick = onConfirmDelete,
                                 modifier = Modifier.focusRequester(deleteButtonFocusRequester)
                             ) {
-                                androidx.tv.material3.Text(text = stringResource(R.string.delete_torrent_dialog_confirm))
+                                androidx.tv.material3.Text(text = deleteLabel)
+                            }
+
+                            if (onConfirmDeleteAndUnfavorite != null) {
+                                androidx.tv.material3.Button(onClick = onConfirmDeleteAndUnfavorite) {
+                                    androidx.tv.material3.Text(text = stringResource(R.string.delete_torrent_dialog_confirm_remove_favorite))
+                                }
                             }
 
                             androidx.tv.material3.OutlinedButton(
@@ -178,10 +189,25 @@ fun DeleteTorrentDownloadsDialog(
                                 )
                             ) {
                                 Text(
-                                    text = stringResource(R.string.delete_torrent_dialog_confirm),
+                                    text = deleteLabel,
                                     maxLines = 1,
                                     softWrap = false
                                 )
+                            }
+                            if (onConfirmDeleteAndUnfavorite != null) {
+                                androidx.compose.material3.Button(
+                                    onClick = onConfirmDeleteAndUnfavorite,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = MaterialTheme.colorScheme.error,
+                                        contentColor = MaterialTheme.colorScheme.onError
+                                    )
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.delete_torrent_dialog_confirm_remove_favorite),
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
                             }
                         }
                     }

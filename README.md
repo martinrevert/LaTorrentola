@@ -160,3 +160,7 @@ All technical specifications regarding Clean Architecture, MVI/MVVM patterns, Je
 ---
 
 Enjoy the ultimate movie and TV series experience with **La Torrentola**! 🎬✨
+
+
+### End-of-playback favorite cleanup
+When a downloaded favorite movie finishes you can choose *Delete, keep in favorites* or *Delete and remove from favorites*. For series the removal option appears only after the last episode of a series TMDB lists as ended.

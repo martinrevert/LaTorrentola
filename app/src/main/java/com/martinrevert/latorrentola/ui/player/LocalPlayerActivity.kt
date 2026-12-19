@@ -256,6 +256,7 @@ import com.martinrevert.latorrentola.service.TorrentDownloadService
 import com.martinrevert.latorrentola.service.VerifiedTorrentHttpServer
 import com.martinrevert.latorrentola.service.streaming.Ac3TranscodingAudioSink
 import com.martinrevert.latorrentola.ui.components.DeleteTorrentDownloadsDialog
+import com.martinrevert.latorrentola.utils.PlaybackEndFavoritePolicy
 import com.martinrevert.latorrentola.ui.components.InsufficientStorageDialog
 import com.martinrevert.latorrentola.ui.components.NextEpisodeTorrentDialog
 import com.martinrevert.latorrentola.ui.components.PlaybackDecodingError
@@ -456,6 +457,15 @@ class LocalPlayerActivity : FragmentActivity() {
     private var mediaControllerListener: Player.Listener? = null
     private var playbackCompletionListener: Player.Listener? = null
     private var showDeletePromptDialog by mutableStateOf(false)
+
+    /** Favorite identity offered for removal in the end-of-playback delete prompt, or null when not offered. */
+    private data class FavoriteRemovalOffer(
+        val movieId: Int = 0,
+        val seriesId: Int = 0,
+        val imdbId: String? = null
+    )
+
+    private var favoriteRemovalOffer by mutableStateOf<FavoriteRemovalOffer?>(null)
     private var isDeletingMedia by mutableStateOf(false)
     private var insufficientStorageData by mutableStateOf<Pair<Long, Long>?>(null)
     private var playerBottomSheetState by mutableStateOf<PlayerBottomSheetState?>(null)
@@ -1070,12 +1080,12 @@ class LocalPlayerActivity : FragmentActivity() {
                     }
 
                     if (showDeletePromptDialog) {
-                        DeleteTorrentDownloadsDialog(
-                            mediaTitle = mediaTitle,
-                            onConfirmDelete = {
+                        val offer = favoriteRemovalOffer
+                        val confirmDelete: (Boolean) -> Unit = { removeFromFavorites ->
                                 val hashToDelete = torrentInfoHash
                                 isDeletingMedia = true
                                 showDeletePromptDialog = false
+                                favoriteRemovalOffer = null
                                 try {
                                     mediaControllerListener?.let { mediaController?.removeListener(it) }
                                     mediaControllerListener = null
@@ -1087,6 +1097,18 @@ class LocalPlayerActivity : FragmentActivity() {
                                 } catch (_: Exception) {}
                                 lifecycleScope.launch {
                                     try {
+                                        if (removeFromFavorites && offer != null) {
+                                            try {
+                                                if (offer.seriesId > 0) {
+                                                    userLibraryRepository.removeFavoriteTvSeriesById(offer.seriesId, offer.imdbId)
+                                                } else {
+                                                    userLibraryRepository.removeFavoriteMovieById(offer.movieId, offer.imdbId)
+                                                }
+                                            } catch (e: Exception) {
+                                                if (e is CancellationException) throw e
+                                                Log.w(TAG, "Failed removing favorite: ${e.message}")
+                                            }
+                                        }
                                         if (hashToDelete.isNotBlank()) {
                                             TorrentDownloadService.deleteTorrentSynchronously(
                                                 this@LocalPlayerActivity,
@@ -1102,13 +1124,21 @@ class LocalPlayerActivity : FragmentActivity() {
                                     }
                                     proceedAfterPlaybackEnded()
                                 }
-                            },
+                        }
+                        DeleteTorrentDownloadsDialog(
+                            mediaTitle = mediaTitle,
+                            onConfirmDelete = { confirmDelete(false) },
+                            onConfirmDeleteAndUnfavorite = if (offer != null) {
+                                { confirmDelete(true) }
+                            } else null,
                             onKeep = {
                                 showDeletePromptDialog = false
+                                favoriteRemovalOffer = null
                                 proceedAfterPlaybackEnded()
                             },
                             onDismiss = {
                                 showDeletePromptDialog = false
+                                favoriteRemovalOffer = null
                                 proceedAfterPlaybackEnded()
                             }
                         )
@@ -2509,9 +2539,44 @@ class LocalPlayerActivity : FragmentActivity() {
         saveCurrentProgress(mediaController)
         mediaController?.pause()
         if (torrentInfoHash.isNotBlank()) {
-            showDeletePromptDialog = true
+            lifecycleScope.launch {
+                favoriteRemovalOffer = resolveFavoriteRemovalOffer()
+                showDeletePromptDialog = true
+            }
         } else {
             proceedAfterPlaybackEnded()
+        }
+    }
+
+    /**
+     * Movies: offered when the finished movie is a favorite. Series: offered only when the finished
+     * episode is the last one of a series TMDB reports as ended and the series is a favorite.
+     */
+    private suspend fun resolveFavoriteRemovalOffer(): FavoriteRemovalOffer? {
+        return try {
+            val seriesId = currentSeriesId.takeIf { it > 0 } ?: nextEpisodeSeriesId
+            val isTvEpisode = hasNextEpisodeInfo ||
+                (seriesId > 0 && currentSeasonNumber >= 0 && currentEpisodeNumber > 0)
+            if (isTvEpisode) {
+                if (seriesId <= 0) return null
+                val details = tmdbRepository.getTvDetails(seriesId)
+                if (!PlaybackEndFavoritePolicy.isFinalEpisodeOfEndedSeries(
+                        details, currentSeasonNumber, currentEpisodeNumber
+                    )
+                ) return null
+                val imdb = details.effectiveImdbId ?: currentImdbId
+                if (!userLibraryRepository.isTvFavorite(seriesId, imdb)) return null
+                FavoriteRemovalOffer(seriesId = seriesId, imdbId = imdb)
+            } else {
+                val imdb = currentImdbId
+                if (currentMovieId <= 0 && imdb.isNullOrBlank()) return null
+                if (!userLibraryRepository.isFavorite(currentMovieId, imdb)) return null
+                FavoriteRemovalOffer(movieId = currentMovieId, imdbId = imdb)
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Log.w(TAG, "Could not resolve favorite removal offer: ${e.message}")
+            null
         }
     }
 

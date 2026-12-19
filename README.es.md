@@ -160,3 +160,7 @@ Toda la documentación técnica profunda sobre la arquitectura Clean, patrones M
 ---
 
 ¡Disfruta del mejor cine y las mejores series con **La Torrentola**! 🎬✨
+
+
+### Limpieza de favoritos al terminar
+Al terminar una película o episodio descargado por torrent, el aviso de borrado puede ofrecer también quitarlo de favoritos: *Borrar y mantener en favoritos* / *Borrar y quitar de favoritos* (películas favoritas). En series, solo si el último episodio emitido de una serie que TMDB marca como finalizada acaba de reproducirse.

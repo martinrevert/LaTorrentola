@@ -266,6 +266,8 @@
     <string name="delete_torrent_dialog_message">Do you want to delete the downloaded video file and its subtitles to free up space on the device?</string>
     <string name="delete_torrent_dialog_confirm">Delete</string>
     <string name="delete_torrent_dialog_keep">Keep</string>
+    <string name="delete_torrent_dialog_confirm_keep_favorite">Delete, keep in favorites</string>
+    <string name="delete_torrent_dialog_confirm_remove_favorite">Delete and remove from favorites</string>
 
     <!-- Insufficient Storage Dialog -->
     <string name="insufficient_storage_dialog_title">Insufficient storage space</string>

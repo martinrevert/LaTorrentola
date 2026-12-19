@@ -1108,3 +1108,7 @@ Before committing modifications to the codebase, verify:
 * [x] **Zero Speculative Player State Flipping**: Player controls command explicit target states (`shouldPause ? pause() : play()`), and `RemoteCastCanvas` uses `RemoteMediaClient` as single state authority.
 * [x] **R8 & ProGuard Safety**: Serialization is retained via annotations (`@SerializedName`, `@Serializable`), reflection constructors are preserved, and package-wide wildcard keeps (`{ *; }`) are avoided.
 * [x] **Unit Testing Validation**: Run unit tests (`testDebugUnitTest`) to validate all functional changes before marking tasks as complete.
+
+
+### End-of-Playback Favorite Cleanup
+After a torrent-backed movie/episode ends, the delete prompt (LocalPlayerActivity.resolveFavoriteRemovalOffer) may add a second destructive option. Movies in favorites: *Delete, keep in favorites* / *Delete and remove from favorites*. Series: the extra option appears only when TMDB reports the series as ended/canceled and the finished episode is its last aired episode (PlaybackEndFavoritePolicy).
