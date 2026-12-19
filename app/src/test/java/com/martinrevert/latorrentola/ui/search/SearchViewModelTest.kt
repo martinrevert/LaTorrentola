@@ -31,6 +31,7 @@ import io.mockk.mockk
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.advanceUntilIdle
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -89,6 +90,36 @@ class SearchViewModelTest {
     @Test
     fun `initial state should be Idle`() {
         assertThat(viewModel.uiState.value).isEqualTo(SearchUiState.Idle)
+    }
+
+    @Test
+    fun `favorites replace stored localized TMDB posters with English poster paths`() = runTest {
+        every { repository.getFavoriteMovies() } returns flowOf(
+            listOf(
+                Movie(
+                    id = 1,
+                    tmdbId = 101,
+                    title = "Movie",
+                    mediumCoverImage = "https://image.tmdb.org/t/p/w500/movie_es.jpg"
+                )
+            )
+        )
+        every { userLibraryRepository.getFavoriteTvSeries() } returns flowOf(
+            listOf(TmdbTvSummary(id = 202, name = "Series", posterPath = "/series_es.jpg"))
+        )
+        coEvery { tmdbRepository.getEnglishMoviePosterPath(101) } returns "/movie_en.jpg"
+        coEvery { tmdbRepository.getEnglishTvPosterPath(202) } returns "/series_en.jpg"
+        viewModel.setFavoritesFilter(FavoritesFilter.ALL)
+
+        viewModel.showFavorites(force = true)
+        advanceUntilIdle()
+
+        val state = viewModel.uiState.value as SearchUiState.Success
+        assertThat(state.movies.single().mediumCoverImage)
+            .isEqualTo("https://image.tmdb.org/t/p/w500/movie_en.jpg")
+        assertThat(state.favoriteSeries.single().posterPath).isEqualTo("/series_en.jpg")
+        coVerify(exactly = 1) { tmdbRepository.getEnglishMoviePosterPath(101) }
+        coVerify(exactly = 1) { tmdbRepository.getEnglishTvPosterPath(202) }
     }
 
     @Test

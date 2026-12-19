@@ -18,11 +18,14 @@ import com.martinrevert.latorrentola.model.TMDB.combineActingAndDirectingCredits
 import com.martinrevert.latorrentola.model.TMDB.sortedByYearDescending
 import com.martinrevert.latorrentola.utils.MediaIdHelper
 import com.martinrevert.latorrentola.model.YTS.Cast
+import com.martinrevert.latorrentola.utils.AppLogger
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -50,6 +53,12 @@ class TmdbRepository @Inject constructor(
     private val tvGenreDao: TvGenreDao,
     private val tvProgressCacheDao: TvProgressCacheDao? = null
 ) {
+    private companion object {
+        const val TAG = "TmdbRepository"
+        const val ENGLISH_POSTER_FETCH_FAILED =
+            "Unable to fetch English TMDB poster variant; omitting its poster path"
+    }
+
     /** API key injected through the app build configuration. */
     private val apiKey: String
         get() = BuildConfig.TMDB_API_KEY
@@ -84,6 +93,111 @@ class TmdbRepository @Inject constructor(
 
     /** In-memory cache of TMDB TV series trailer YouTube keys keyed by TMDB series ID. */
     private val tvTrailerCache = ConcurrentHashMap<Int, String>()
+
+    /** In-memory English poster paths for refreshing previously saved favorites. */
+    private val englishMoviePosterPathCache = ConcurrentHashMap<Int, String>()
+    private val englishTvPosterPathCache = ConcurrentHashMap<Int, String>()
+
+    private suspend fun <T> withEnglishPosterVariant(
+        request: suspend (language: String) -> T,
+        mergePoster: (localized: T, english: T?) -> T
+    ): T {
+        val currentLanguage = TmdbLanguage.current()
+        if (TmdbLanguage.isEnglish(currentLanguage)) {
+            val response = request(currentLanguage)
+            return mergePoster(response, response)
+        }
+
+        return coroutineScope {
+            val englishResponse = async {
+                try {
+                    request(TmdbLanguage.ENGLISH)
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    AppLogger.w(TAG, ENGLISH_POSTER_FETCH_FAILED, e)
+                    null
+                }
+            }
+            val localizedResponse = request(currentLanguage)
+            mergePoster(localizedResponse, englishResponse.await())
+        }
+    }
+
+    private fun mergeEnglishPosters(
+        localized: TmdbMoviePage,
+        english: TmdbMoviePage?
+    ): TmdbMoviePage {
+        val englishById = english?.results.orEmpty().associateBy { it.id }
+        return localized.copy(
+            results = localized.results?.map { movie ->
+                val posterPath = englishById[movie.id]?.posterPath?.takeIf(String::isNotBlank)
+                if (english != null) cacheEnglishMoviePoster(movie.id, posterPath)
+                movie.copy(posterPath = posterPath)
+            }
+        )
+    }
+
+    private fun mergeEnglishPosters(
+        localized: TmdbTvPage,
+        english: TmdbTvPage?
+    ): TmdbTvPage {
+        val englishById = english?.results.orEmpty().associateBy { it.id }
+        return localized.copy(
+            results = localized.results?.map { series ->
+                val posterPath = englishById[series.id]?.posterPath?.takeIf(String::isNotBlank)
+                if (english != null) cacheEnglishTvPoster(series.id, posterPath)
+                series.copy(posterPath = posterPath)
+            }
+        )
+    }
+
+    private fun mergeEnglishPosters(
+        localized: TmdbTvSummary,
+        english: TmdbTvSummary?
+    ): TmdbTvSummary {
+        val englishSeasons = english?.seasons.orEmpty().associateBy { it.seasonNumber }
+        val englishPosterPath = english?.posterPath?.takeIf(String::isNotBlank)
+        if (english != null) cacheEnglishTvPoster(localized.id, englishPosterPath)
+        return localized.copy(
+            posterPath = englishPosterPath,
+            seasons = localized.seasons?.map { season ->
+                season.copy(
+                    posterPath = englishSeasons[season.seasonNumber]?.posterPath?.takeIf(String::isNotBlank)
+                )
+            }
+        )
+    }
+
+    private fun mergeEnglishPosters(
+        localized: TmdbActorDetail,
+        english: TmdbActorDetail?
+    ): TmdbActorDetail {
+        val englishCast = english?.combinedCredits?.cast.orEmpty()
+            .associateBy { "${it.mediaType ?: "movie"}_${it.id}" }
+        val englishCrew = english?.combinedCredits?.crew.orEmpty()
+            .associateBy { "${it.mediaType ?: "movie"}_${it.id}" }
+        val localizedCredits = localized.combinedCredits ?: return localized
+        return localized.copy(
+            combinedCredits = localizedCredits.copy(
+                cast = localizedCredits.cast?.map { credit ->
+                    val key = "${credit.mediaType ?: "movie"}_${credit.id}"
+                    credit.copy(posterPath = englishCast[key]?.posterPath?.takeIf(String::isNotBlank))
+                },
+                crew = localizedCredits.crew?.map { credit ->
+                    val key = "${credit.mediaType ?: "movie"}_${credit.id}"
+                    credit.copy(posterPath = englishCrew[key]?.posterPath?.takeIf(String::isNotBlank))
+                }
+            )
+        )
+    }
+
+    private fun cacheEnglishMoviePoster(movieId: Int, posterPath: String?) {
+        englishMoviePosterPathCache[movieId] = posterPath.orEmpty()
+    }
+
+    private fun cacheEnglishTvPoster(seriesId: Int, posterPath: String?) {
+        englishTvPosterPathCache[seriesId] = posterPath.orEmpty()
+    }
 
     /**
      * Searches TMDB for people (actors/actresses) matching [query].
@@ -127,6 +241,7 @@ class TmdbRepository @Inject constructor(
 
             getActorDetails(personId)
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             Result.failure(e)
         }
     }
@@ -144,10 +259,16 @@ class TmdbRepository @Inject constructor(
                 return Result.failure(IllegalStateException("TMDB API key not configured"))
             }
 
-            val detail = tmdbService.getPersonDetail(
-                personId = personId,
-                apiKey = apiKey,
-                appendToResponse = "combined_credits"
+            val detail = withEnglishPosterVariant(
+                request = { language ->
+                    tmdbService.getPersonDetail(
+                        personId = personId,
+                        apiKey = apiKey,
+                        appendToResponse = "combined_credits",
+                        language = language
+                    )
+                },
+                mergePoster = ::mergeEnglishPosters
             )
             val combinedCredits = detail.combinedCredits?.combineActingAndDirectingCredits()
             val sortedDetail = if (combinedCredits != null) {
@@ -157,6 +278,7 @@ class TmdbRepository @Inject constructor(
             }
             Result.success(sortedDetail)
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             Result.failure(e)
         }
     }
@@ -192,19 +314,44 @@ class TmdbRepository @Inject constructor(
     suspend fun findMovieByImdbId(imdbId: String): TmdbMovieResult? {
         if (apiKey.isEmpty() || imdbId.isBlank()) return null
         val formattedImdbId = if (imdbId.startsWith("tt")) imdbId else "tt$imdbId"
-        movieResultCache[formattedImdbId]?.let { return it }
+        val cacheKey = "${formattedImdbId}_${TmdbLanguage.current()}"
+        movieResultCache[cacheKey]?.let { return it }
 
         return try {
-            val findResponse = tmdbService.findByExternalId(
-                externalId = formattedImdbId,
-                apiKey = apiKey
+            val findResponse = withEnglishPosterVariant(
+                request = { language ->
+                    tmdbService.findByExternalId(
+                        externalId = formattedImdbId,
+                        apiKey = apiKey,
+                        language = language
+                    )
+                },
+                mergePoster = { localized, english ->
+                    val englishMovies = english?.movieResults.orEmpty().associateBy { it.id }
+                    val englishSeries = english?.tvResults.orEmpty().associateBy { it.id }
+                    localized.copy(
+                        movieResults = localized.movieResults?.map { movie ->
+                            val posterPath = englishMovies[movie.id]?.posterPath?.takeIf(String::isNotBlank)
+                            if (english != null) cacheEnglishMoviePoster(movie.id, posterPath)
+                            movie.copy(posterPath = posterPath)
+                        },
+                        tvResults = localized.tvResults?.map { series ->
+                            val englishSeriesResult = englishSeries[series.id]
+                            if (english != null) {
+                                cacheEnglishTvPoster(series.id, englishSeriesResult?.posterPath)
+                            }
+                            mergeEnglishPosters(series, englishSeriesResult)
+                        }
+                    )
+                }
             )
             val result = findResponse.movieResults?.firstOrNull()
             if (result != null) {
-                movieResultCache[formattedImdbId] = result
+                movieResultCache[cacheKey] = result
             }
             result
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             null
         }
     }
@@ -219,12 +366,7 @@ class TmdbRepository @Inject constructor(
         if (apiKey.isEmpty() || imdbId.isBlank()) return emptyList()
         val formattedImdbId = if (imdbId.startsWith("tt")) imdbId else "tt$imdbId"
         return try {
-            val findResponse = tmdbService.findByExternalId(
-                externalId = formattedImdbId,
-                apiKey = apiKey
-            )
-            val movieResult = findResponse.movieResults?.firstOrNull() ?: return emptyList()
-            movieResultCache[formattedImdbId] = movieResult
+            val movieResult = findMovieByImdbId(formattedImdbId) ?: return emptyList()
             val creditsResponse = tmdbService.getMovieCredits(
                 movieId = movieResult.id,
                 apiKey = apiKey
@@ -237,6 +379,7 @@ class TmdbRepository @Inject constructor(
                 )
             }
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             emptyList()
         }
     }
@@ -251,12 +394,21 @@ class TmdbRepository @Inject constructor(
         if (apiKey.isEmpty() || movieId <= 0) return null
         movieDetailsCache[movieId]?.let { return it }
         return try {
-            val details = tmdbService.getMovieDetails(
-                movieId = movieId,
-                apiKey = apiKey,
-                appendToResponse = "credits,images",
-                includeImageLanguage = TmdbLanguage.imageLanguages(),
-                language = TmdbLanguage.current()
+            val details = withEnglishPosterVariant(
+                request = { language ->
+                    tmdbService.getMovieDetails(
+                        movieId = movieId,
+                        apiKey = apiKey,
+                        appendToResponse = "credits,images",
+                        includeImageLanguage = TmdbLanguage.imageLanguages(),
+                        language = language
+                    )
+                },
+                mergePoster = { localized, english ->
+                    val posterPath = english?.posterPath?.takeIf(String::isNotBlank)
+                    if (english != null) cacheEnglishMoviePoster(movieId, posterPath)
+                    localized.copy(posterPath = posterPath)
+                }
             )
             movieDetailsCache[movieId] = details
             val cacheKey = "${movieId}_${TmdbLanguage.imageLanguages()}"
@@ -264,8 +416,37 @@ class TmdbRepository @Inject constructor(
             movieLogoCache[cacheKey] = resolvedLogo
             details
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             null
         }
+    }
+
+    /** Refreshes a saved favorite's poster from TMDB's English-language movie response. */
+    suspend fun getEnglishMoviePosterPath(movieId: Int): String? {
+        requireConfiguredApiKey()
+        if (movieId <= 0) return null
+        englishMoviePosterPathCache[movieId]?.let { return it.ifEmpty { null } }
+        val posterPath = tmdbService.getMoviePosterMetadata(
+            movieId = movieId,
+            apiKey = apiKey,
+            language = TmdbLanguage.ENGLISH
+        ).posterPath?.takeIf(String::isNotBlank)
+        cacheEnglishMoviePoster(movieId, posterPath)
+        return posterPath
+    }
+
+    /** Refreshes a saved favorite's poster from TMDB's English-language TV response. */
+    suspend fun getEnglishTvPosterPath(seriesId: Int): String? {
+        requireConfiguredApiKey()
+        if (seriesId <= 0) return null
+        englishTvPosterPathCache[seriesId]?.let { return it.ifEmpty { null } }
+        val posterPath = tmdbService.getTvPosterMetadata(
+            seriesId = seriesId,
+            apiKey = apiKey,
+            language = TmdbLanguage.ENGLISH
+        ).posterPath?.takeIf(String::isNotBlank)
+        cacheEnglishTvPoster(seriesId, posterPath)
+        return posterPath
     }
 
     /**
@@ -294,6 +475,7 @@ class TmdbRepository @Inject constructor(
             movieLogoCache[cacheKey] = logoUrl
             logoUrl.ifEmpty { null }
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             null
         }
     }
@@ -322,6 +504,7 @@ class TmdbRepository @Inject constructor(
             val movieResult = findMovieByImdbId(formattedImdbId) ?: return null
             getMovieDetails(movieResult.id)
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             null
         }
     }
@@ -335,12 +518,17 @@ class TmdbRepository @Inject constructor(
      */
     suspend fun getHomeTvFeed(feed: TmdbTvFeed, page: Int): TmdbTvPage {
         requireConfiguredApiKey()
-        return when (feed) {
-            TmdbTvFeed.ON_THE_AIR -> tmdbService.getOnTheAirTv(apiKey = apiKey, page = page)
-            TmdbTvFeed.AIRING_TODAY -> tmdbService.getAiringTodayTv(apiKey = apiKey, page = page)
-            TmdbTvFeed.POPULAR -> tmdbService.getPopularTv(apiKey = apiKey, page = page)
-            TmdbTvFeed.TOP_RATED -> tmdbService.getTopRatedTv(apiKey = apiKey, page = page)
-        }
+        return withEnglishPosterVariant(
+            request = { language ->
+                when (feed) {
+                    TmdbTvFeed.ON_THE_AIR -> tmdbService.getOnTheAirTv(apiKey = apiKey, page = page, language = language)
+                    TmdbTvFeed.AIRING_TODAY -> tmdbService.getAiringTodayTv(apiKey = apiKey, page = page, language = language)
+                    TmdbTvFeed.POPULAR -> tmdbService.getPopularTv(apiKey = apiKey, page = page, language = language)
+                    TmdbTvFeed.TOP_RATED -> tmdbService.getTopRatedTv(apiKey = apiKey, page = page, language = language)
+                }
+            },
+            mergePoster = ::mergeEnglishPosters
+        )
     }
 
     /** Loads the TMDB television genre catalog, using an in-memory cache per language. */
@@ -377,10 +565,16 @@ class TmdbRepository @Inject constructor(
      */
     suspend fun searchTvSeries(query: String, page: Int = 1): TmdbTvPage {
         requireConfiguredApiKey()
-        return tmdbService.searchTv(
-            apiKey = apiKey,
-            query = query,
-            page = page
+        return withEnglishPosterVariant(
+            request = { language ->
+                tmdbService.searchTv(
+                    apiKey = apiKey,
+                    query = query,
+                    page = page,
+                    language = language
+                )
+            },
+            mergePoster = ::mergeEnglishPosters
         )
     }
 
@@ -394,24 +588,40 @@ class TmdbRepository @Inject constructor(
      */
     suspend fun searchMovies(query: String, year: Int? = null, page: Int = 1): TmdbMoviePage {
         requireConfiguredApiKey()
-        return tmdbService.searchMovies(
-            apiKey = apiKey,
-            query = query,
-            year = year,
-            page = page
+        return withEnglishPosterVariant(
+            request = { language ->
+                tmdbService.searchMovies(
+                    apiKey = apiKey,
+                    query = query,
+                    year = year,
+                    page = page,
+                    language = language
+                )
+            },
+            mergePoster = ::mergeEnglishPosters
         )
     }
 
     /** Loads popular movies for the Home feed. */
     suspend fun getPopularMovies(page: Int): TmdbMoviePage {
         requireConfiguredApiKey()
-        return tmdbService.getPopularMovies(apiKey = apiKey, page = page)
+        return withEnglishPosterVariant(
+            request = { language ->
+                tmdbService.getPopularMovies(apiKey = apiKey, page = page, language = language)
+            },
+            mergePoster = ::mergeEnglishPosters
+        )
     }
 
     /** Loads current theatrical releases for the Home feed. */
     suspend fun getNowPlayingMovies(page: Int): TmdbMoviePage {
         requireConfiguredApiKey()
-        return tmdbService.getNowPlayingMovies(apiKey = apiKey, page = page)
+        return withEnglishPosterVariant(
+            request = { language ->
+                tmdbService.getNowPlayingMovies(apiKey = apiKey, page = page, language = language)
+            },
+            mergePoster = ::mergeEnglishPosters
+        )
     }
 
     /**
@@ -424,11 +634,17 @@ class TmdbRepository @Inject constructor(
      */
     suspend fun discoverTvByGenre(genreId: Int, sortBy: String, page: Int): TmdbTvPage {
         requireConfiguredApiKey()
-        return tmdbService.discoverTvByGenre(
-            apiKey = apiKey,
-            genreId = genreId,
-            sortBy = sortBy,
-            page = page
+        return withEnglishPosterVariant(
+            request = { language ->
+                tmdbService.discoverTvByGenre(
+                    apiKey = apiKey,
+                    genreId = genreId,
+                    sortBy = sortBy,
+                    page = page,
+                    language = language
+                )
+            },
+            mergePoster = ::mergeEnglishPosters
         )
     }
 
@@ -448,12 +664,18 @@ class TmdbRepository @Inject constructor(
         page: Int = 1
     ): TmdbMoviePage {
         requireConfiguredApiKey()
-        return tmdbService.discoverMoviesByProvider(
-            apiKey = apiKey,
-            providerId = providerId,
-            watchRegion = region,
-            sortBy = sortBy,
-            page = page
+        return withEnglishPosterVariant(
+            request = { language ->
+                tmdbService.discoverMoviesByProvider(
+                    apiKey = apiKey,
+                    providerId = providerId,
+                    watchRegion = region,
+                    sortBy = sortBy,
+                    page = page,
+                    language = language
+                )
+            },
+            mergePoster = ::mergeEnglishPosters
         )
     }
 
@@ -473,12 +695,18 @@ class TmdbRepository @Inject constructor(
         page: Int = 1
     ): TmdbTvPage {
         requireConfiguredApiKey()
-        return tmdbService.discoverTvByProvider(
-            apiKey = apiKey,
-            providerId = providerId,
-            watchRegion = region,
-            sortBy = sortBy,
-            page = page
+        return withEnglishPosterVariant(
+            request = { language ->
+                tmdbService.discoverTvByProvider(
+                    apiKey = apiKey,
+                    providerId = providerId,
+                    watchRegion = region,
+                    sortBy = sortBy,
+                    page = page,
+                    language = language
+                )
+            },
+            mergePoster = ::mergeEnglishPosters
         )
     }
 
@@ -605,7 +833,16 @@ class TmdbRepository @Inject constructor(
 
         return try {
             requireConfiguredApiKey()
-            val fetched = tmdbService.getTvProgressSummary(seriesId = seriesId, apiKey = apiKey)
+            val fetched = withEnglishPosterVariant(
+                request = { language ->
+                    tmdbService.getTvProgressSummary(
+                        seriesId = seriesId,
+                        apiKey = apiKey,
+                        language = language
+                    )
+                },
+                mergePoster = ::mergeEnglishPosters
+            )
             val normalized = if (fetched.id == seriesId) fetched else fetched.copy(id = seriesId)
             tvProgressSummaryCache[seriesId] = normalized
             persistTvProgressSummary(normalized)
@@ -633,7 +870,16 @@ class TmdbRepository @Inject constructor(
     suspend fun getTvDetails(seriesId: Int): TmdbTvSummary {
         requireConfiguredApiKey()
         tvDetailsCache[seriesId]?.let { return it }
-        val fetched = tmdbService.getTvDetails(seriesId = seriesId, apiKey = apiKey)
+        val fetched = withEnglishPosterVariant(
+            request = { language ->
+                tmdbService.getTvDetails(
+                    seriesId = seriesId,
+                    apiKey = apiKey,
+                    language = language
+                )
+            },
+            mergePoster = ::mergeEnglishPosters
+        )
         tvDetailsCache[seriesId] = fetched
         tvProgressSummaryCache[seriesId] = fetched
         persistTvProgressSummary(fetched)

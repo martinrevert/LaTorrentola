@@ -824,6 +824,18 @@ To eliminate runaway cloud billing, prevent broken season completion counters, a
 
 ---
 
+48. **TMDB TV Season DTO Field Contract (STRICT)**:
+   - **The Assumed Season-Detail Poster Field Compile Trap**:
+     - *Root Cause / Failure Trap*: `TmdbTvSeasonDetails` contains season `id`, `name`, `overview`, `seasonNumber`, and `episodes`, but does not expose `posterPath`. Attempting to merge a poster path from this response causes Kotlin compile failures.
+     - *Mandatory Architectural Contract*: Before mapping poster data, use the actual DTO contract. Series and season-summary posters are represented by `TmdbTvSummary.posterPath` and `TmdbTvSeason.posterPath`; episode detail responses must only map fields declared in `TmdbTvSeasonDetails`.
+     - **PROHIBITION: NEVER assume `TmdbTvSeasonDetails` has a `posterPath`, and NEVER add poster mapping to a response model without verifying its declared fields.**
+
+49. **TMDB English Posters with Localized Metadata Mandate (STRICT)**:
+   - **The Device-Language Poster Selection and Existing Favorite Cache Trap**:
+     - *Root Cause / Failure Trap*: TMDB responses can select poster artwork according to the requested language. Using only `TmdbLanguage.current()` can surface Spanish artwork, while changing the primary request to English would also switch titles and other metadata away from the device language. Existing favorites may retain poster URLs saved under an earlier locale.
+     - *Mandatory Architectural Contract*: Keep primary TMDB metadata requests in the active device language. For catalog/detail responses, fetch the corresponding `en-US` variant concurrently and replace only poster paths, matched by TMDB IDs (and season number for series season summaries). Actor combined credits use the same rule, matched by media type plus TMDB ID. For existing TMDB-backed Favorites, refresh the poster path through lightweight English poster-metadata calls, using bounded concurrency and an in-memory cache. When the English response has no poster path, show no poster rather than falling back to the localized one. This catalog-response strategy is best-effort and does not claim `include_image_language` verification.
+     - **PROHIBITION: NEVER change the primary TMDB metadata language to English to fix poster localization, NEVER replace localized titles or descriptions with English metadata, NEVER silently retain a saved localized TMDB poster while its English refresh is pending or unavailable, and NEVER add an individual `/images` request per catalog item without explicit approval.**
+
 ## 🧠 8. EXECUTION CHECKLIST
 Before marking a task complete, verify:
 1. [ ] Did I ask the user if this applies to Mobile, TV, or both? (If ambiguous).
@@ -894,3 +906,6 @@ Before marking a task complete, verify:
 66. [ ] Did I verify that `FcmRepository.syncTokenDetailed` classifies `Success`, `Skipped` (blank `FCM_BASE_URL`), `TransientFailure` (`IOException`/HTTP 5xx/408/429), and `PermanentFailure`, and that `FirebaseMessagingInitializer` deduplicates concurrent/already-synced token syncs, applies transient cooldowns, pauses at max retries via `AppLogger.w` without synthetic Crashlytics non-fatals, and never silently mutates `preferenceManager.setPushEnabled(false)`?
 67. [ ] Did I verify that `VerifiedTorrentHttpServer` guards `serve()` against `stopped`/`!isAlive` (returning `503` without sleeping or logging `AppLogger.e`), returns `404`/`503` via `AppLogger.w` when a backing file is missing or 0 bytes, exposes `isMediaFileAvailable()`, and that `TorrentDownloadService` gates `isReady`/`openReadyPlayer` on disk availability and removes `streamServers` case-insensitively during deletion?
 68. [ ] Did I verify that the end-of-playback DeleteTorrentDownloadsDialog offers 'Delete and remove from favorites' (onConfirmDeleteAndUnfavorite, via UserLibraryRepository.removeFavoriteMovieById / emoveFavoriteTvSeriesById) only for favorited movies, and for series only when the finished episode is the last aired episode of a TMDB-ended series (PlaybackEndFavoritePolicy), with the plain delete option relabelled 'keep in favorites'?
+69. [ ] Did I keep the primary TMDB metadata language localized while using the English-language response only for poster paths, and refresh saved TMDB-backed favorite posters through bounded, cached lookups?
+70. [ ] Did I preserve localized actor biography/credit metadata while matching English actor-credit posters by media type and TMDB ID?
+71. [ ] Did I verify poster field names against the DTO declarations, keeping season poster paths on `TmdbTvSeason` and not assuming them on `TmdbTvSeasonDetails`?

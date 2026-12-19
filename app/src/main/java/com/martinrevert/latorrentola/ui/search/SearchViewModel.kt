@@ -43,6 +43,9 @@ import kotlinx.coroutines.sync.withPermit
 
 private val IMDB_SEARCH_REGEX = Regex("tt\\d{7,10}", RegexOption.IGNORE_CASE)
 
+private fun tmdbPosterUrl(posterPath: String?): String? =
+    posterPath?.takeIf(String::isNotBlank)?.let { "https://image.tmdb.org/t/p/w500$it" }
+
 /** Filter options for the mixed Favorites collection. */
 enum class FavoritesFilter {
     IN_PROGRESS,
@@ -454,6 +457,8 @@ class SearchViewModel @Inject constructor(
 
     /** Reactive cache of enriched TV series details used in Favorites without triggering Loading resets. */
     private val seriesDetailsCacheFlow = MutableStateFlow<Map<Int, TmdbTvSummary>>(emptyMap())
+    private val favoritePosterOverridesFlow = MutableStateFlow<Map<String, String?>>(emptyMap())
+    private val attemptedFavoritePosterKeys = ConcurrentHashMap.newKeySet<String>()
     private val attemptedSeriesDetailIds = ConcurrentHashMap.newKeySet<Int>()
     private val failedSeriesDetailIds = ConcurrentHashMap.newKeySet<Int>()
     private val attemptedImdbSeriesLookupIds = ConcurrentHashMap.newKeySet<String>()
@@ -1387,8 +1392,9 @@ class SearchViewModel @Inject constructor(
             }
             val favoritesDetailsStateFlow = combine(
                 seriesDetailsCacheFlow,
-                activeFavoritesFetchesFlow
-            ) { cache, active -> cache to active }
+                activeFavoritesFetchesFlow,
+                favoritePosterOverridesFlow
+            ) { cache, active, posterOverrides -> Triple(cache, active, posterOverrides) }
 
             combine(
                 ytsRepository.getFavoriteMovies(),
@@ -1396,9 +1402,70 @@ class SearchViewModel @Inject constructor(
                 userLibraryRepository.getWatchHistory(),
                 _selectedFavoritesFilter,
                 favoritesDetailsStateFlow
-            ) { favorites, series, watchHistory, filter, (detailsCache, activeFetches) ->
+            ) { favorites, series, watchHistory, filter, (detailsCache, activeFetches, posterOverrides) ->
                 val watchMap = MediaIdHelper.buildWatchHistoryMap(watchHistory)
                 val progressIndex = TvSeriesProgressCalculator.buildEpisodeProgressIndex(watchHistory)
+
+                val moviePosterCandidates = favorites.mapNotNull { movie ->
+                    val tmdbId = movie.tmdbId?.takeIf { it > 0 } ?: return@mapNotNull null
+                    if (posterOverrides.containsKey("movie:${movie.id}") ||
+                        !attemptedFavoritePosterKeys.add("movie:${movie.id}")
+                    ) {
+                        null
+                    } else {
+                        movie to tmdbId
+                    }
+                }
+                val tvPosterCandidates = series.filter { favorite ->
+                    favorite.id > 0 &&
+                        !posterOverrides.containsKey("tv:${favorite.id}") &&
+                        attemptedFavoritePosterKeys.add("tv:${favorite.id}")
+                }
+                if (moviePosterCandidates.isNotEmpty() || tvPosterCandidates.isNotEmpty()) {
+                    viewModelScope.launch(defaultDispatcher) {
+                        coroutineScope {
+                            val movieJobs = moviePosterCandidates.map { (movie, tmdbId) ->
+                                async {
+                                    tmdbEnrichmentSemaphore.withPermit {
+                                        val path = try {
+                                            tmdbRepository.getEnglishMoviePosterPath(tmdbId)
+                                        } catch (e: Exception) {
+                                            if (e is CancellationException) throw e
+                                            AppLogger.w(
+                                                "SearchViewModel",
+                                                "Failed refreshing English poster for movie ${movie.id}: ${e.message}"
+                                            )
+                                            null
+                                        }
+                                        favoritePosterOverridesFlow.update {
+                                            it + ("movie:${movie.id}" to path)
+                                        }
+                                    }
+                                }
+                            }
+                            val tvJobs = tvPosterCandidates.map { favorite ->
+                                async {
+                                    tmdbEnrichmentSemaphore.withPermit {
+                                        val path = try {
+                                            tmdbRepository.getEnglishTvPosterPath(favorite.id)
+                                        } catch (e: Exception) {
+                                            if (e is CancellationException) throw e
+                                            AppLogger.w(
+                                                "SearchViewModel",
+                                                "Failed refreshing English poster for TV series ${favorite.id}: ${e.message}"
+                                            )
+                                            null
+                                        }
+                                        favoritePosterOverridesFlow.update {
+                                            it + ("tv:${favorite.id}" to path)
+                                        }
+                                    }
+                                }
+                            }
+                            (movieJobs + tvJobs).awaitAll()
+                        }
+                    }
+                }
 
                 val candidateSeries = series.filter { favorite ->
                     val cachedSummary = detailsCache[favorite.id]
@@ -1500,7 +1567,10 @@ class SearchViewModel @Inject constructor(
                     val cached = detailsCache[s.id]
                         ?: tmdbRepository.getCachedTvProgressSummary(s.id)
                         ?: persistedMap[s.id]?.summary
-                    if (cached != null) mergeProgressSummary(s, cached) else s
+                    val summary = if (cached != null) mergeProgressSummary(s, cached) else s
+                    summary.copy(
+                        posterPath = posterOverrides["tv:${s.id}"]?.takeIf(String::isNotBlank)
+                    )
                 }
 
                 val isFilterProgressDependent = filter == FavoritesFilter.WATCHED ||
@@ -1542,8 +1612,21 @@ class SearchViewModel @Inject constructor(
                     excludedLangs,
                     _selectedQuality.value
                 ).distinctBy { it.id }
+                val displayMovies = finalMovies.map { movie ->
+                    val tmdbId = movie.tmdbId
+                    if (tmdbId == null || tmdbId <= 0) {
+                        movie
+                    } else {
+                        val posterUrl = tmdbPosterUrl(posterOverrides["movie:${movie.id}"])
+                        movie.copy(
+                            smallCoverImage = posterUrl,
+                            mediumCoverImage = posterUrl,
+                            largeCoverImage = posterUrl
+                        )
+                    }
+                }
 
-                Triple(finalMovies, filteredSeries, hasPendingFetches)
+                Triple(displayMovies, filteredSeries, hasPendingFetches)
             }.flowOn(defaultDispatcher)
             .collect { (filteredMovies, filteredSeries, hasPendingFetches) ->
                 if (isShowingFavorites) {

@@ -27,6 +27,7 @@ import io.mockk.coVerify
 import io.mockk.mockk
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
+import java.util.Locale
 import org.junit.Before
 import org.junit.Test
 
@@ -217,6 +218,168 @@ class TmdbRepositoryTest {
                 page = 2,
                 language = any()
             )
+        }
+    }
+
+    @Test
+    fun `searchMovies keeps localized metadata and takes poster path from English response`() = runTest {
+        val previousLocale = Locale.getDefault()
+        Locale.setDefault(Locale.forLanguageTag("es-ES"))
+        try {
+            coEvery {
+                tmdbService.searchMovies(
+                    apiKey = any(),
+                    query = "pelicula",
+                    year = null,
+                    page = 1,
+                    language = "es-ES"
+                )
+            } returns TmdbMoviePage(
+                results = listOf(TmdbMovieSummary(id = 42, title = "Título en español", posterPath = "/poster_es.jpg"))
+            )
+            coEvery {
+                tmdbService.searchMovies(
+                    apiKey = any(),
+                    query = "pelicula",
+                    year = null,
+                    page = 1,
+                    language = TmdbLanguage.ENGLISH
+                )
+            } returns TmdbMoviePage(
+                results = listOf(TmdbMovieSummary(id = 42, title = "English title", posterPath = "/poster_en.jpg"))
+            )
+
+            val result = repository.searchMovies("pelicula")
+            val movie = result.results.orEmpty().single()
+
+            assertThat(movie.title).isEqualTo("Título en español")
+            assertThat(movie.posterPath).isEqualTo("/poster_en.jpg")
+            coVerify(exactly = 1) {
+                tmdbService.searchMovies(apiKey = any(), query = "pelicula", year = null, page = 1, language = "es-ES")
+            }
+            coVerify(exactly = 1) {
+                tmdbService.searchMovies(
+                    apiKey = any(),
+                    query = "pelicula",
+                    year = null,
+                    page = 1,
+                    language = TmdbLanguage.ENGLISH
+                )
+            }
+        } finally {
+            Locale.setDefault(previousLocale)
+        }
+    }
+
+    @Test
+    fun `searchMovies omits localized poster when English response has no poster`() = runTest {
+        val previousLocale = Locale.getDefault()
+        Locale.setDefault(Locale.forLanguageTag("es-ES"))
+        try {
+            coEvery {
+                tmdbService.searchMovies(
+                    apiKey = any(),
+                    query = "pelicula",
+                    year = null,
+                    page = 1,
+                    language = "es-ES"
+                )
+            } returns TmdbMoviePage(
+                results = listOf(TmdbMovieSummary(id = 42, title = "Título en español", posterPath = "/poster_es.jpg"))
+            )
+            coEvery {
+                tmdbService.searchMovies(
+                    apiKey = any(),
+                    query = "pelicula",
+                    year = null,
+                    page = 1,
+                    language = TmdbLanguage.ENGLISH
+                )
+            } returns TmdbMoviePage(
+                results = listOf(TmdbMovieSummary(id = 42, title = "English title"))
+            )
+
+            val movie = repository.searchMovies("pelicula").results.orEmpty().single()
+
+            assertThat(movie.title).isEqualTo("Título en español")
+            assertThat(movie.posterPath).isNull()
+        } finally {
+            Locale.setDefault(previousLocale)
+        }
+    }
+
+    @Test
+    fun `getTvDetails keeps localized series data and English series and season posters`() = runTest {
+        val previousLocale = Locale.getDefault()
+        Locale.setDefault(Locale.forLanguageTag("es-ES"))
+        try {
+            coEvery {
+                tmdbService.getTvDetails(
+                    seriesId = 1399,
+                    apiKey = any(),
+                    appendToResponse = "aggregate_credits,videos",
+                    language = "es-ES"
+                )
+            } returns TmdbTvSummary(
+                id = 1399,
+                name = "Serie en español",
+                posterPath = "/serie_es.jpg",
+                seasons = listOf(TmdbTvSeason(id = 1, seasonNumber = 1, posterPath = "/season_es.jpg"))
+            )
+            coEvery {
+                tmdbService.getTvDetails(
+                    seriesId = 1399,
+                    apiKey = any(),
+                    appendToResponse = "aggregate_credits,videos",
+                    language = TmdbLanguage.ENGLISH
+                )
+            } returns TmdbTvSummary(
+                id = 1399,
+                name = "English series",
+                posterPath = "/serie_en.jpg",
+                seasons = listOf(TmdbTvSeason(id = 1, seasonNumber = 1, posterPath = "/season_en.jpg"))
+            )
+
+            val result = repository.getTvDetails(1399)
+
+            assertThat(result.name).isEqualTo("Serie en español")
+            assertThat(result.posterPath).isEqualTo("/serie_en.jpg")
+            assertThat(result.seasons?.single()?.posterPath).isEqualTo("/season_en.jpg")
+        } finally {
+            Locale.setDefault(previousLocale)
+        }
+    }
+
+    @Test
+    fun `English poster refresh for saved favorites is cached`() = runTest {
+        coEvery {
+            tmdbService.getMoviePosterMetadata(
+                movieId = 42,
+                apiKey = any(),
+                language = TmdbLanguage.ENGLISH
+            )
+        } returns com.martinrevert.latorrentola.model.TMDB.TmdbMovieDetails(
+            id = 42,
+            posterPath = "/poster_en.jpg"
+        )
+        coEvery {
+            tmdbService.getTvPosterMetadata(
+                seriesId = 1399,
+                apiKey = any(),
+                language = TmdbLanguage.ENGLISH
+            )
+        } returns TmdbTvSummary(id = 1399, posterPath = "/series_en.jpg")
+
+        assertThat(repository.getEnglishMoviePosterPath(42)).isEqualTo("/poster_en.jpg")
+        assertThat(repository.getEnglishMoviePosterPath(42)).isEqualTo("/poster_en.jpg")
+        assertThat(repository.getEnglishTvPosterPath(1399)).isEqualTo("/series_en.jpg")
+        assertThat(repository.getEnglishTvPosterPath(1399)).isEqualTo("/series_en.jpg")
+
+        coVerify(exactly = 1) {
+            tmdbService.getMoviePosterMetadata(movieId = 42, apiKey = any(), language = TmdbLanguage.ENGLISH)
+        }
+        coVerify(exactly = 1) {
+            tmdbService.getTvPosterMetadata(seriesId = 1399, apiKey = any(), language = TmdbLanguage.ENGLISH)
         }
     }
 
@@ -444,6 +607,54 @@ class TmdbRepositoryTest {
         val castCredits = actor.combinedCredits?.cast.orEmpty()
         assertThat(castCredits.map { it.id }).containsExactly(872585, 157336, 27205).inOrder()
         assertThat(castCredits.map { it.character }).containsExactly("Director", "Director", "Director").inOrder()
+    }
+
+    @Test
+    fun `getActorDetails keeps localized biography and uses English posters for cast and crew`() = runTest {
+        val previousLocale = Locale.getDefault()
+        Locale.setDefault(Locale.forLanguageTag("es-ES"))
+        try {
+            val localized = TmdbActorDetail(
+                id = 525,
+                name = "Christopher Nolan",
+                biography = "Biografía en español",
+                combinedCredits = TmdbCreditsResponse(
+                    cast = listOf(
+                        TmdbCastCredit(id = 100, title = "Película", posterPath = "/poster-es.jpg", mediaType = "movie")
+                    ),
+                    crew = listOf(
+                        TmdbCrewCredit(id = 200, title = "Otra película", posterPath = "/crew-es.jpg", job = "Director", mediaType = "movie")
+                    )
+                )
+            )
+            val english = TmdbActorDetail(
+                id = 525,
+                name = "Christopher Nolan",
+                biography = "English biography",
+                combinedCredits = TmdbCreditsResponse(
+                    cast = listOf(
+                        TmdbCastCredit(id = 100, title = "Movie", posterPath = "/poster-en.jpg", mediaType = "movie")
+                    ),
+                    crew = listOf(
+                        TmdbCrewCredit(id = 200, title = "Other movie", posterPath = "/crew-en.jpg", job = "Director", mediaType = "movie")
+                    )
+                )
+            )
+            coEvery {
+                tmdbService.getPersonDetail(525, any(), "combined_credits", "es-ES")
+            } returns localized
+            coEvery {
+                tmdbService.getPersonDetail(525, any(), "combined_credits", "en-US")
+            } returns english
+
+            val result = repository.getActorDetails(525).getOrThrow()
+
+            assertThat(result.biography).isEqualTo("Biografía en español")
+            assertThat(result.combinedCredits?.cast?.first { it.id == 100 }?.posterPath).isEqualTo("/poster-en.jpg")
+            assertThat(result.combinedCredits?.crew?.single()?.posterPath).isEqualTo("/crew-en.jpg")
+        } finally {
+            Locale.setDefault(previousLocale)
+        }
     }
 
     @Test

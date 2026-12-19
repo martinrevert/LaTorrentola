@@ -4,6 +4,8 @@ import java.util.Locale
 
 /** Provides the language tag TMDB uses for localized response data. */
 internal object TmdbLanguage {
+    const val ENGLISH = "en-US"
+
     /**
      * Returns the Android system locale as a TMDB language tag.
      *
@@ -15,11 +17,14 @@ internal object TmdbLanguage {
         if (locale.country.isNotBlank()) return locale.toLanguageTag()
 
         return when (locale.language.lowercase(Locale.ROOT)) {
-            "en" -> "en-US"
+            "en" -> ENGLISH
             "es" -> "es-ES"
             else -> locale.toLanguageTag()
         }
     }
+
+    fun isEnglish(language: String): Boolean =
+        language.substringBefore('-').equals("en", ignoreCase = true)
 
     /**
      * Returns comma-separated language tags for TMDB image queries (logos, backdrops).

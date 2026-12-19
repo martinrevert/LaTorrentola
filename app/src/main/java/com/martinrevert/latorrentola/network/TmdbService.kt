@@ -108,6 +108,14 @@ interface TmdbService {
         @Query("language") language: String = TmdbLanguage.current()
     ): TmdbMovieDetails
 
+    /** Retrieves a movie's poster metadata without loading appended credits or image collections. */
+    @GET("movie/{movie_id}")
+    suspend fun getMoviePosterMetadata(
+        @Path("movie_id") movieId: Int,
+        @Query("api_key") apiKey: String,
+        @Query("language") language: String = TmdbLanguage.ENGLISH
+    ): TmdbMovieDetails
+
     /** Retrieves image collections (including movie logos) for a TMDB movie. */
     @GET("movie/{movie_id}/images")
     suspend fun getMovieImages(
@@ -222,6 +230,14 @@ interface TmdbService {
         @Query("api_key") apiKey: String,
         @Query("append_to_response") appendToResponse: String = "external_ids",
         @Query("language") language: String = TmdbLanguage.current()
+    ): TmdbTvSummary
+
+    /** Retrieves a series' poster metadata in English without the full detail payload. */
+    @GET("tv/{series_id}")
+    suspend fun getTvPosterMetadata(
+        @Path("series_id") seriesId: Int,
+        @Query("api_key") apiKey: String,
+        @Query("language") language: String = TmdbLanguage.ENGLISH
     ): TmdbTvSummary
 
     /** Retrieves episode listings and metadata for one season. */
