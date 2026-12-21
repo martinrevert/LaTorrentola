@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>La Torrentola · Splash Studio</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- LOGIN VIEW -->
+  <section id="loginView" class="login-shell hidden">
+    <div class="login-card">
+      <div class="brand-row">
+        <div class="brand-dot" aria-hidden="true"></div>
+        <div>
+          <h1>Splash Studio</h1>
+          <p class="muted">La Torrentola · Administración LAN</p>
+        </div>
+      </div>
+      <form id="loginForm" class="stack-md" autocomplete="on">
+        <label class="field">
+          <span>Usuario</span>
+          <input id="loginUser" name="username" type="text" required autocomplete="username" placeholder="martin" />
+        </label>
+        <label class="field">
+          <span>Contraseña</span>
+          <input id="loginPass" name="password" type="password" required autocomplete="current-password" placeholder="••••••••" />
+        </label>
+        <div id="loginError" class="alert alert-error hidden" role="alert"></div>
+        <button id="loginSubmit" type="submit" class="btn btn-primary btn-block">Ingresar</button>
+      </form>
+      <p class="login-footnote">Gestiona <code>splash_manifest.json</code> y <code>/splash/*.mp4</code> sin modificar actualizaciones APK.</p>
+    </div>
+  </section>
+
+  <!-- DASHBOARD VIEW -->
+  <div id="dashboardView" class="app-shell hidden">
+    <header class="topbar">
+      <div class="brand-row">
+        <div class="brand-dot" aria-hidden="true"></div>
+        <div>
+          <div class="topbar-title-row">
+            <h1>La Torrentola · Splash Studio</h1>
+            <span id="statusBadge" class="pill pill-neutral">SIN CONFIGURAR</span>
+          </div>
+          <p class="muted small">Consola de carga y programación de splash animado MP4 (Móvil &amp; Android TV)</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <div id="apkHealthBadge" class="health-chip" title="Estado de solo lectura de manifest.json (actualizaciones APK)">
+          <span class="dot-ok"></span>
+          <span>APK Updates: verificando…</span>
+        </div>
+        <button id="refreshBtn" type="button" class="btn btn-ghost">Refrescar</button>
+        <button id="logoutBtn" type="button" class="btn btn-ghost">Salir</button>
+      </div>
+    </header>
+
+    <main class="studio-grid">
+      <!-- LEFT COLUMN: METADATA & UPLOAD FORM -->
+      <section class="panel stack-lg">
+        <div class="panel-header">
+          <div>
+            <h2>Configuración de campaña</h2>
+            <p class="muted small">El archivo <code>splash_manifest.json</code> se escribe de forma atómica.</p>
+          </div>
+          <button id="disableBtn" type="button" class="btn btn-danger-outline btn-sm">Desactivar (default)</button>
+        </div>
+
+        <form id="publishForm" class="stack-lg" novalidate>
+          <div class="form-row-2">
+            <label class="field">
+              <span>ID de campaña (slug)</span>
+              <input id="inputId" type="text" maxlength="64" placeholder="navidad_2026" required />
+              <small id="idHint" class="field-hint">Solo letras, números, "-" o "_".</small>
+            </label>
+            <div class="field">
+              <label for="inputVersion">Versión</label>
+              <div class="version-group">
+                <input id="inputVersion" type="number" min="1" step="1" value="1" required />
+                <label class="checkbox-inline">
+                  <input id="inputAutoIncrement" type="checkbox" checked />
+                  <span>Auto +1</span>
+                </label>
+              </div>
+              <small class="field-hint">Se incrementa para forzar re-descarga en los clientes.</small>
+            </div>
+          </div>
+
+          <div class="toggle-card">
+            <div>
+              <strong>Splash especial habilitado</strong>
+              <p class="muted small">Si está desactivado, los clientes vuelven al video default en <code>res/raw/</code>.</p>
+            </div>
+            <label class="switch">
+              <input id="inputEnabled" type="checkbox" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="field">
+            <span>Color de fondo exterior (fuera del video)</span>
+            <div class="color-row">
+              <input id="inputBgPicker" type="color" value="#6CE00E" aria-label="Selector de color de fondo" />
+              <input id="inputBgHex" type="text" value="#6CE00E" maxlength="9" placeholder="#6CE00E" aria-label="Código hexadecimal de color de fondo" />
+              <button id="btnDefaultBg" type="button" class="btn btn-chip">
+                <span class="swatch-mini"></span>
+                Verde LaTorrentola (#6CE00E)
+              </button>
+            </div>
+            <small id="bgHint" class="field-hint">Aplica al área fuera del video con <code>ContentScale.Fit</code> en móvil y TV.</small>
+          </div>
+
+          <div class="stack-sm">
+            <div class="section-label-row">
+              <span>Vigencia programada (hora local → UTC epoch ms)</span>
+              <div class="preset-row">
+                <button type="button" class="btn btn-chip" data-preset="1">Hoy (24h)</button>
+                <button type="button" class="btn btn-chip" data-preset="7">7 días</button>
+                <button type="button" class="btn btn-chip" data-preset="30">30 días</button>
+                <button type="button" class="btn btn-chip" data-preset="365">1 año</button>
+              </div>
+            </div>
+            <div class="form-row-2">
+              <label class="field">
+                <span>Inicio</span>
+                <input id="inputStart" type="datetime-local" required />
+                <small id="startEpochText" class="mono muted">—</small>
+              </label>
+              <label class="field">
+                <span>Fin</span>
+                <input id="inputEnd" type="datetime-local" required />
+                <small id="endEpochText" class="mono muted">—</small>
+              </label>
+            </div>
+          </div>
+
+          <!-- DUAL UPLOAD CARDS -->
+          <div class="upload-grid">
+            <!-- MOBILE CARD -->
+            <div class="upload-card" data-variant="mobile" id="cardMobile">
+              <div class="upload-card-header">
+                <div>
+                  <h3>Variante Móvil</h3>
+                  <p class="muted small">1080×1920 (9:16) o 1080×1080 (1:1) · H.264 + AAC · máx 15 MB</p>
+                </div>
+                <span id="mobileStateChip" class="chip chip-muted">Sin video</span>
+              </div>
+
+              <div class="dropzone" id="dropMobile" tabindex="0" role="button" aria-label="Subir MP4 móvil">
+                <input id="fileMobile" type="file" accept="video/mp4,.mp4" hidden />
+                <p class="dropzone-title">Arrastrá tu MP4 móvil aquí</p>
+                <p class="muted small">o hacé clic para elegir un archivo</p>
+              </div>
+
+              <div id="progressWrapMobile" class="progress-wrap hidden">
+                <div class="progress-track"><div id="progressBarMobile" class="progress-fill"></div></div>
+                <span id="progressTextMobile" class="mono small">0%</span>
+              </div>
+
+              <div id="metaMobile" class="asset-meta hidden"></div>
+
+              <div class="upload-card-footer">
+                <button id="clearMobileBtn" type="button" class="btn btn-ghost btn-sm hidden">Quitar variante móvil</button>
+              </div>
+            </div>
+
+            <!-- TV CARD -->
+            <div class="upload-card" data-variant="tv" id="cardTv">
+              <div class="upload-card-header">
+                <div>
+                  <h3>Variante Android TV</h3>
+                  <p class="muted small">1280×720 (16:9) · H.264 + AAC · máx 15 MB</p>
+                </div>
+                <span id="tvStateChip" class="chip chip-muted">Sin video</span>
+              </div>
+
+              <div class="dropzone" id="dropTv" tabindex="0" role="button" aria-label="Subir MP4 Android TV">
+                <input id="fileTv" type="file" accept="video/mp4,.mp4" hidden />
+                <p class="dropzone-title">Arrastrá tu MP4 TV aquí</p>
+                <p class="muted small">o hacé clic para elegir un archivo</p>
+              </div>
+
+              <div id="progressWrapTv" class="progress-wrap hidden">
+                <div class="progress-track"><div id="progressBarTv" class="progress-fill"></div></div>
+                <span id="progressTextTv" class="mono small">0%</span>
+              </div>
+
+              <div id="metaTv" class="asset-meta hidden"></div>
+
+              <div class="upload-card-footer">
+                <button id="clearTvBtn" type="button" class="btn btn-ghost btn-sm hidden">Quitar variante TV</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="formError" class="alert alert-error hidden" role="alert"></div>
+
+          <div class="submit-row">
+            <button id="publishBtn" type="submit" class="btn btn-primary btn-lg">Publicar splash_manifest.json</button>
+            <span class="muted small">Podés publicar solo móvil, solo TV, o ambas variantes.</span>
+          </div>
+        </form>
+      </section>
+
+      <!-- RIGHT COLUMN: LIVE PREVIEW & JSON -->
+      <aside class="panel stack-lg">
+        <div class="panel-header">
+          <div>
+            <h2>Vista previa en vivo</h2>
+            <p class="muted small">Simula <code>ContentScale.Fit</code> sobre el color de fondo seleccionado.</p>
+          </div>
+        </div>
+
+        <div class="previews-stack">
+          <div class="preview-block">
+            <div class="preview-header">
+              <span>Móvil (9:16)</span>
+              <div class="preview-controls">
+                <button type="button" class="btn btn-chip" data-replay="previewVideoMobile">Reproducir</button>
+                <button type="button" class="btn btn-chip" data-mute="previewVideoMobile">Sonido: OFF</button>
+              </div>
+            </div>
+            <div class="device-frame device-phone">
+              <div id="stageMobile" class="video-stage">
+                <video id="previewVideoMobile" playsinline muted preload="metadata"></video>
+                <div id="emptyMobile" class="stage-empty">Sin MP4 móvil</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="preview-block">
+            <div class="preview-header">
+              <span>Android TV (16:9)</span>
+              <div class="preview-controls">
+                <button type="button" class="btn btn-chip" data-replay="previewVideoTv">Reproducir</button>
+                <button type="button" class="btn btn-chip" data-mute="previewVideoTv">Sonido: OFF</button>
+              </div>
+            </div>
+            <div class="device-frame device-tv">
+              <div id="stageTv" class="video-stage">
+                <video id="previewVideoTv" playsinline muted preload="metadata"></video>
+                <div id="emptyTv" class="stage-empty">Sin MP4 TV</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="json-card stack-sm">
+          <div class="preview-header">
+            <span>Payload <code>splash_manifest.json</code></span>
+            <div class="preview-controls">
+              <button id="copyJsonBtn" type="button" class="btn btn-chip">Copiar JSON</button>
+              <a id="manifestLink" href="#" target="_blank" rel="noopener" class="btn btn-chip hidden">Ver URL pública</a>
+            </div>
+          </div>
+          <pre id="jsonPreview" class="json-pre">{}</pre>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,14 @@
+{
+  "name": "latorrentola-splash-admin",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Self-hosted Splash Studio dashboard and upload backend for LaTorrentola",
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

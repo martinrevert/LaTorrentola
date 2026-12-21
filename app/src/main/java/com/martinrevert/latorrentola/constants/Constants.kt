@@ -31,6 +31,9 @@ object Constants {
     /** Public HTTPS endpoint serving the self-hosted release APK manifest supplied by the build configuration. */
     const val APK_UPDATE_MANIFEST_URL: String = BuildConfig.APK_UPDATE_MANIFEST_URL
 
+    /** Public HTTPS endpoint serving the self-hosted animated splash manifest supplied by the build configuration. */
+    const val SPLASH_MANIFEST_URL: String = BuildConfig.SPLASH_MANIFEST_URL
+
     /** Default page size requested from paginated movie endpoints. */
     const val PAGE_SIZE = 50
 

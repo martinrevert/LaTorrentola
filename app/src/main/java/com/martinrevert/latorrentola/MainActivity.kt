@@ -25,11 +25,13 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.session.MediaController
 import com.martinrevert.latorrentola.utils.MediaControllerHelper
 import com.google.common.util.concurrent.ListenableFuture
+import com.martinrevert.latorrentola.model.splash.SplashVideoSource
 import com.martinrevert.latorrentola.model.update.AppUpdateManifest
 import com.martinrevert.latorrentola.network.ApkDownloadState
 import com.martinrevert.latorrentola.network.AppUpdateRepository
 import com.martinrevert.latorrentola.network.FirebaseMessagingConfig
 import com.martinrevert.latorrentola.network.FirebaseMessagingInitializer
+import com.martinrevert.latorrentola.network.SplashConfigRepository
 import com.martinrevert.latorrentola.network.UserLibraryRepository
 import com.martinrevert.latorrentola.service.TorrentDownloadService
 import com.martinrevert.latorrentola.ui.components.AppUpdateDialog
@@ -79,6 +81,10 @@ class MainActivity : FragmentActivity() {
     @Inject
     lateinit var appUpdateRepository: AppUpdateRepository
 
+    /** Manages daily animated startup splash selection and isolated remote manifest sync. */
+    @Inject
+    lateinit var splashConfigRepository: SplashConfigRepository
+
     private var streamControllerFuture: ListenableFuture<MediaController>? = null
 
     /** Full movie payload awaiting consumption by [AppNavigation]. */
@@ -96,8 +102,15 @@ class MainActivity : FragmentActivity() {
     private var canInstallUnknownApps by mutableStateOf(false)
     /** True while the user is in system settings granting unknown app installation permission. */
     private var awaitingInstallPermissionReturn by mutableStateOf(false)
+    /** Local splash source resolved once on cold start when eligible to play today. */
+    private var initialSplashSource: SplashVideoSource? = null
+    /** True while the startup splash video is actively playing to defer modal overlays. */
+    private var isSplashActive by mutableStateOf(false)
+    /** Ensures the notification permission prompt is triggered at most once per Activity lifecycle. */
+    private var hasAskedNotificationPermission = false
     private var checkUpdateJob: Job? = null
     private var downloadApkJob: Job? = null
+    private var splashRefreshJob: Job? = null
 
     /** Requests notification permission and updates the default FCM topic subscription. */
     private val requestPermissionLauncher = registerForActivityResult(
@@ -115,10 +128,22 @@ class MainActivity : FragmentActivity() {
     /** Sets up edge-to-edge rendering, launch data, permission handling, and app navigation. */
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        
+
         handleIntent(intent)
-        
-        askNotificationPermission()
+
+        val isTvOnCreate = isTvDevice()
+        if (savedInstanceState == null && splashConfigRepository.shouldPlayToday()) {
+            val resolvedSplash = splashConfigRepository.resolvePlayableSplash(isTv = isTvOnCreate)
+            if (resolvedSplash != null) {
+                initialSplashSource = resolvedSplash
+                isSplashActive = true
+            }
+        }
+        refreshSplashConfigInBackground(isTvOnCreate)
+
+        if (!isSplashActive) {
+            askNotificationPermissionOnce()
+        }
         canInstallUnknownApps = appUpdateRepository.canRequestPackageInstalls()
         checkForMandatoryUpdateIfNeeded()
 
@@ -167,21 +192,38 @@ class MainActivity : FragmentActivity() {
                             movieJsonToOpen = null
                             movieIdToOpen = null
                             searchQueryToOpen = null
+                        },
+                        splashSource = initialSplashSource,
+                        onSplashStarted = {
+                            splashConfigRepository.markPlayedToday()
+                        },
+                        onSplashError = { source ->
+                            if (source is SplashVideoSource.CachedRemoteFile) {
+                                lifecycleScope.launch {
+                                    splashConfigRepository.invalidateCachedSplash()
+                                }
+                            }
+                        },
+                        onSplashFinished = {
+                            isSplashActive = false
+                            askNotificationPermissionOnce()
                         }
                     )
                     if (!isTv) {
                         FloatingVideoPipOverlay()
                     }
-                    mandatoryUpdateManifest?.let { manifest ->
-                        AppUpdateDialog(
-                            manifest = manifest,
-                            downloadState = apkDownloadState,
-                            canInstallPackages = canInstallUnknownApps,
-                            onStartDownload = { startMandatoryUpdateDownload(manifest) },
-                            onInstallApk = { apkFile -> launchApkInstaller(apkFile) },
-                            onRequestInstallPermission = { openManageUnknownAppSourcesSettings() },
-                            themeMode = themeMode
-                        )
+                    if (!isSplashActive) {
+                        mandatoryUpdateManifest?.let { manifest ->
+                            AppUpdateDialog(
+                                manifest = manifest,
+                                downloadState = apkDownloadState,
+                                canInstallPackages = canInstallUnknownApps,
+                                onStartDownload = { startMandatoryUpdateDownload(manifest) },
+                                onInstallApk = { apkFile -> launchApkInstaller(apkFile) },
+                                onRequestInstallPermission = { openManageUnknownAppSourcesSettings() },
+                                themeMode = themeMode
+                            )
+                        }
                     }
                 }
             }
@@ -355,6 +397,21 @@ class MainActivity : FragmentActivity() {
     /** Extracts an IMDb title identifier (`tt1234567`) from a string, if present. */
     private fun extractImdbId(input: String): String? {
         return IMDB_ID_REGEX.find(input)?.value
+    }
+
+    /** Checks the isolated remote splash manifest on IO without blocking startup or affecting APK updates. */
+    private fun refreshSplashConfigInBackground(isTv: Boolean) {
+        if (splashRefreshJob?.isActive == true) return
+        splashRefreshJob = lifecycleScope.launch(Dispatchers.IO) {
+            splashConfigRepository.refreshFromRemoteIfNeeded(isTv = isTv)
+        }
+    }
+
+    /** Triggers [askNotificationPermission] at most once so post-splash handoff does not re-prompt. */
+    private fun askNotificationPermissionOnce() {
+        if (hasAskedNotificationPermission) return
+        hasAskedNotificationPermission = true
+        askNotificationPermission()
     }
 
     /** Requests Android 13+ notification permission when needed, otherwise subscribes to FCM. */

@@ -104,4 +104,23 @@ class PreferenceManagerTest {
         preferenceManager.setLocalNetworkPermissionRequested(true)
         verify { editor.putBoolean("local_network_permission_requested", true) }
     }
+
+    @Test
+    fun `splash date and cached metadata json persist and clear properly`() {
+        every { sharedPreferences.getString("last_splash_date", null) } returns null
+        every { sharedPreferences.getString("cached_splash_metadata_json", null) } returns null
+
+        val preferenceManager = PreferenceManager(context)
+        assertThat(preferenceManager.getLastSplashDate()).isNull()
+        assertThat(preferenceManager.getCachedSplashMetadataJson()).isNull()
+
+        preferenceManager.setLastSplashDate("2026-12-21")
+        verify { editor.putString("last_splash_date", "2026-12-21") }
+
+        preferenceManager.setCachedSplashMetadataJson("""{"id":"navidad"}""")
+        verify { editor.putString("cached_splash_metadata_json", """{"id":"navidad"}""") }
+
+        preferenceManager.setCachedSplashMetadataJson(null)
+        verify { editor.remove("cached_splash_metadata_json") }
+    }
 }

@@ -13,6 +13,7 @@ import androidx.compose.runtime.snapshots.Snapshot
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -29,8 +30,10 @@ import androidx.navigation3.ui.NavDisplay
 import com.martinrevert.latorrentola.model.TMDB.TmdbCastCredit
 import com.martinrevert.latorrentola.model.TMDB.TmdbTvEpisode
 import com.martinrevert.latorrentola.model.YTS.Movie
+import com.martinrevert.latorrentola.model.splash.SplashVideoSource
 import com.martinrevert.latorrentola.ui.auth.AuthViewModel
 import com.martinrevert.latorrentola.ui.auth.LoginScreen
+import com.martinrevert.latorrentola.ui.splash.AnimatedSplashScreen
 import com.martinrevert.latorrentola.ui.detail.DetailViewModel
 import com.martinrevert.latorrentola.ui.detail.MovieDetailScreen
 import com.martinrevert.latorrentola.ui.detail.TvDetailScreen
@@ -59,6 +62,8 @@ import kotlinx.serialization.json.Json
 /** Serializable destinations supported by the app's navigation back stack. */
 @Serializable
 sealed interface Route : NavKey {
+    /** Once-per-day animated startup splash destination shown before login. */
+    @Serializable object Splash : Route
     /** Login destination. */
     @Serializable object Login : Route
     /** Home movie-feed destination. */
@@ -232,7 +237,11 @@ fun AppNavigation(
     initialMovieJson: String? = null,
     initialMovieId: Int? = null,
     initialSearchQuery: String? = null,
-    onInitialDataHandled: () -> Unit = {}
+    onInitialDataHandled: () -> Unit = {},
+    splashSource: SplashVideoSource? = null,
+    onSplashStarted: () -> Unit = {},
+    onSplashFinished: () -> Unit = {},
+    onSplashError: (SplashVideoSource) -> Unit = {}
 ) {
     val authViewModel: AuthViewModel = hiltViewModel()
     val currentUser by authViewModel.currentUserFlow.collectAsStateWithLifecycle()
@@ -240,7 +249,7 @@ fun AppNavigation(
     val preferenceManager = remember(context) { PreferenceManager(context) }
     val themeMode by preferenceManager.themeFlow.collectAsStateWithLifecycle(initialValue = preferenceManager.getTheme())
 
-    val initialRoute = remember { Route.Login }
+    val initialRoute: Route = remember { if (splashSource != null) Route.Splash else Route.Login }
     val backStack = rememberNavBackStack(initialRoute)
     NavBackStackHandler.ensureNotEmpty(backStack, initialRoute)
 
@@ -263,7 +272,8 @@ fun AppNavigation(
 
     // Handle session expiry or logout from other parts of the app
     LaunchedEffect(currentUser) {
-        if (currentUser == null && backStack.firstOrNull() != Route.Login) {
+        val rootRoute = backStack.firstOrNull()
+        if (currentUser == null && rootRoute != Route.Login && rootRoute != Route.Splash) {
             authViewModel.resetAuthState()
             NavBackStackHandler.resetTo(backStack, Route.Login)
         }
@@ -271,7 +281,8 @@ fun AppNavigation(
 
     // Handle Deep Link / Notification navigation when session is active
     LaunchedEffect(currentUser, pendingMovieRoute) {
-        if (currentUser != null && pendingMovieRoute != null && backStack.firstOrNull() != Route.Login) {
+        val rootRoute = backStack.firstOrNull()
+        if (currentUser != null && pendingMovieRoute != null && rootRoute != Route.Login && rootRoute != Route.Splash) {
             if (backStack.lastOrNull() != pendingMovieRoute) {
                 backStack.add(pendingMovieRoute)
             }
@@ -283,7 +294,46 @@ fun AppNavigation(
         backStack = backStack,
         onBack = popBackStack,
         entryProvider = entryProvider {
-            entry<Route.Login> {
+            entry<Route.Splash> {
+                LaunchedEffect(Unit) {
+                    authViewModel.prefetchHomeCatalog()
+                }
+                if (splashSource != null) {
+                    AnimatedSplashScreen(
+                        source = splashSource,
+                        themeMode = themeMode,
+                        onSplashStarted = onSplashStarted,
+                        onSplashError = onSplashError,
+                        onSplashFinished = {
+                            onSplashFinished()
+                            if (backStack.firstOrNull() == Route.Splash) {
+                                NavBackStackHandler.resetTo(backStack, Route.Login)
+                            }
+                        }
+                    )
+                } else {
+                    LaunchedEffect(Unit) {
+                        onSplashFinished()
+                        if (backStack.firstOrNull() == Route.Splash) {
+                            NavBackStackHandler.resetTo(backStack, Route.Login)
+                        }
+                    }
+                }
+            }
+            entry<Route.Login>(
+                metadata = metadata {
+                    put(NavDisplay.TransitionKey) {
+                        (fadeIn(
+                            animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing)
+                        ) + scaleIn(
+                            initialScale = 0.97f,
+                            animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing)
+                        )) togetherWith fadeOut(
+                            animationSpec = tween(durationMillis = 350, easing = FastOutSlowInEasing)
+                        )
+                    }
+                }
+            ) {
                 LoginScreen(
                     viewModel = authViewModel,
                     themeMode = themeMode,

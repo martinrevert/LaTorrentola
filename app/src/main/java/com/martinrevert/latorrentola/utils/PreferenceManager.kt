@@ -308,6 +308,29 @@ class PreferenceManager @Inject constructor(
     fun getLocalNetworkPermissionRequested(): Boolean =
         sharedPreferences.getBoolean(KEY_LOCAL_NETWORK_PERMISSION_REQUESTED, false)
 
+    /** Returns the local calendar date (`YYYY-MM-DD`) on which the animated splash last started. */
+    fun getLastSplashDate(): String? = sharedPreferences.getString(KEY_LAST_SPLASH_DATE, null)
+
+    /** Persists the local calendar date (`YYYY-MM-DD`) on which the animated splash started. */
+    fun setLastSplashDate(isoLocalDate: String) {
+        sharedPreferences.edit { putString(KEY_LAST_SPLASH_DATE, isoLocalDate) }
+    }
+
+    /** Returns the serialized metadata JSON for the cached seasonal remote splash, if any. */
+    fun getCachedSplashMetadataJson(): String? =
+        sharedPreferences.getString(KEY_CACHED_SPLASH_METADATA_JSON, null)
+
+    /** Persists or clears the serialized metadata JSON for the cached seasonal remote splash. */
+    fun setCachedSplashMetadataJson(json: String?) {
+        sharedPreferences.edit {
+            if (json == null) {
+                remove(KEY_CACHED_SPLASH_METADATA_JSON)
+            } else {
+                putString(KEY_CACHED_SPLASH_METADATA_JSON, json)
+            }
+        }
+    }
+
     companion object {
         /** Preference key controlling general voice guidance. */
         private const val KEY_VOICE_SYSTEM = "voice_system"
@@ -356,6 +379,10 @@ class PreferenceManager @Inject constructor(
         private const val KEY_SUBTITLES_ENABLED = "subtitles_enabled"
         /** Preference key tracking whether Android 17 local network permission was requested. */
         private const val KEY_LOCAL_NETWORK_PERMISSION_REQUESTED = "local_network_permission_requested"
+        /** Preference key storing the local ISO date (`YYYY-MM-DD`) when the splash last started. */
+        private const val KEY_LAST_SPLASH_DATE = "last_splash_date"
+        /** Preference key storing the cached seasonal splash metadata JSON. */
+        private const val KEY_CACHED_SPLASH_METADATA_JSON = "cached_splash_metadata_json"
 
         /** Follow the system theme. */
         const val THEME_SYSTEM = 0

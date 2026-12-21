@@ -1112,3 +1112,118 @@ Before committing modifications to the codebase, verify:
 
 ### End-of-Playback Favorite Cleanup
 After a torrent-backed movie/episode ends, the delete prompt (LocalPlayerActivity.resolveFavoriteRemovalOffer) may add a second destructive option. Movies in favorites: *Delete, keep in favorites* / *Delete and remove from favorites*. Series: the extra option appears only when TMDB reports the series as ended/canceled and the finished episode is its last aired episode (PlaybackEndFavoritePolicy).
+
+---
+
+## 8. Daily Animated Startup Splash & Remote Manifest Contract
+
+The app supports an optional once-per-day MP4 startup splash with audio shown before `Route.Login` (both handheld and Android TV), using a **cache-first** remote override strategy.
+
+### Strict Isolation from APK Auto-Updates (`AppUpdateRepository`)
+* **Separate Endpoint**: Served at `${DEPLOY_PUBLIC_BASE_URL}/splash_manifest.json` (`BuildConfig.SPLASH_MANIFEST_URL` / `Constants.SPLASH_MANIFEST_URL`). `manifest.json` and `AppUpdateRepository.kt` are **never** modified or coupled to splash logic.
+* **Separate Storage & Preferences**: Downloads live under `filesDir/splash/`, metadata is persisted under `cached_splash_metadata_json`, and daily playback gating uses `last_splash_date` (`YYYY-MM-DD`). Any HTTP error, malformed JSON, timeout, checksum mismatch, or missing variant fails silently and never affects APK update checks, downloads, or SHA-256 verification.
+* **Deferred Overlays**: While `isSplashActive == true`, `MainActivity` defers rendering `AppUpdateDialog` and the Android 13+ notification permission prompt until `onSplashFinished()` fires, while still running `checkForMandatoryUpdateIfNeeded()` in parallel.
+
+### Diagram 16: Cache-First Daily Animated Splash Lifecycle
+```mermaid
+sequenceDiagram
+    participant MA as MainActivity
+    participant SCR as SplashConfigRepository
+    participant PM as PreferenceManager
+    participant NAV as "AppNavigation (NavDisplay)"
+    participant SPL as "AnimatedSplashScreen (ExoPlayer)"
+    participant SRV as "Deployment Server (splash_manifest.json)"
+
+    MA->>SCR: "shouldPlayToday() (YYYY-MM-DD)"
+    alt Already played today
+        SCR-->>MA: false
+        MA->>NAV: "initialRoute = Route.Login"
+    else Eligible today
+        MA->>SCR: "resolvePlayableSplash(isTv)"
+        SCR->>PM: Read cached_splash_metadata_json
+        alt Valid active remote file matching SHA-256
+            SCR-->>MA: CachedRemoteFile
+        else Bundled res/raw exists
+            SCR-->>MA: BundledRawResource
+        else No video available yet
+            SCR-->>MA: null (do NOT mark last_splash_date)
+        end
+        MA->>NAV: "initialRoute = Route.Splash (if non-null)"
+        NAV->>SPL: Launch standalone ExoPlayer + prefetchHomeCatalog()
+        SPL->>PM: "onSplashStarted() -> markPlayedToday()"
+        SPL->>SPL: "Fade veil 1->0 on first frame (180ms)"
+        SPL->>NAV: "STATE_ENDED / error / 12s timeout -> resetTo(Route.Login)"
+    end
+    MA->>SRV: "Background IO: GET splash_manifest.json (FORCE_NETWORK)"
+    SRV-->>SCR: SplashManifest JSON
+    SCR->>SCR: "Validate schedule & strict device variant (mobile vs tv)"
+    alt New valid HTTPS asset for this device
+        SCR->>SRV: "GET variant MP4 (<= 15 MB)"
+        SCR->>SCR: "Verify SHA-256 & replace filesDir/splash/ asset"
+        SCR->>PM: Persist cached_splash_metadata_json
+    end
+```
+
+### Server Payload Contract (`splash_manifest.json`)
+Reference specification for building the server-side upload and maintenance form:
+
+```json
+{
+  "version": 1,
+  "id": "halloween_2026",
+  "enabled": true,
+  "backgroundColorHex": "#6CE00E",
+  "startAtEpochMs": 1792886400000,
+  "endAtEpochMs": 1793577599000,
+  "mobileAssetUrl": "https://your-server/splash/halloween_2026_mobile.mp4",
+  "mobileSha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "tvAssetUrl": "https://your-server/splash/halloween_2026_tv.mp4",
+  "tvSha256": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+}
+```
+
+| Field | Type | Required | Validation & Client Behavior |
+| :--- | :--- | :--- | :--- |
+| `version` | `Int` | Yes | Incremental integer (`>= 1`). Increment whenever replacing a video so clients re-download. |
+| `id` | `String` | Yes | Unique slug (`[A-Za-z0-9_-]`), e.g. `halloween_2026`, `navidad_2026`. |
+| `enabled` | `Boolean` | Yes | Master switch. When `false`, clients clear cached remote assets and fall back to default. |
+| `backgroundColorHex` | `String?` | No | Hex `#RRGGBB` or `#AARRGGBB` for backdrop outside video. Defaults to `#6CE00E` (`@color/ic_launcher_background`) when omitted or invalid. |
+| `startAtEpochMs` | `Long` | Yes | UTC Unix epoch timestamp (milliseconds) when the splash becomes eligible. |
+| `endAtEpochMs` | `Long` | Yes | UTC Unix epoch timestamp (milliseconds) when the splash expires (`endAtEpochMs > startAtEpochMs`). |
+| `mobileAssetUrl` | `String?` | Recommended | Absolute **HTTPS** URL for the mobile MP4 (`1080x1920` 9:16 or `1080x1080` 1:1 centered). Max 15 MB. |
+| `mobileSha256` | `String?` | Required if `mobileAssetUrl` set | Lowercase 64-character hex SHA-256 digest of the mobile MP4 file. |
+| `tvAssetUrl` | `String?` | Recommended | Absolute **HTTPS** URL for the Android TV / landscape MP4 (`1280x720` 16:9). Max 15 MB. |
+| `tvSha256` | `String?` | Required if `tvAssetUrl` set | Lowercase 64-character hex SHA-256 digest of the TV MP4 file. |
+
+* **Recommended HTTP Headers**:
+  * `splash_manifest.json`: `Cache-Control: no-store` (or short `max-age`) so form updates propagate immediately.
+  * Immutable MP4 assets (versioned filenames): long `Cache-Control` is safe.
+* **Strict Device-Variant Isolation**: TV clients (`isTvDevice() == true`) strictly consume `tvAssetUrl` + `tvSha256` and never download the mobile variant (and vice versa). If a device's variant is missing, it clears its cached remote asset and falls back to `res/raw/splash_default_<tv|mobile>.mp4` (resolved dynamically via `getIdentifier`), or skips directly to `Route.Login` without consuming `last_splash_date`.
+* **Standalone Playback & Smooth Transitions**:
+  * `AnimatedSplashScreen` creates an isolated `ExoPlayer` (`AUDIO_CONTENT_TYPE_MOVIE` / `USAGE_MEDIA`, `handleAudioFocus = true`, `REPEAT_MODE_OFF`) and releases it in `DisposableEffect.onDispose`, never touching `PlaybackService` or `MediaController`.
+  * Uses `RESIZE_MODE_FIT` / `ContentScale.Fit` over `@color/ic_launcher_background` (`#6CE00E`) unless overridden.
+  * Uses `SURFACE_TYPE_TEXTURE_VIEW` on handheld and `SURFACE_TYPE_SURFACE_VIEW` on Android TV (GPU-sandboxed, zero Haze) with a Compose color curtain veil fading out over `180 ms` on `onRenderedFirstFrame()` and a `550 ms` exit dissolve into the target theme background before navigating to `Route.Login`.
+  * `Route.Login` configures `NavDisplay.TransitionKey` with `fadeIn(420 ms) + scaleIn(0.97f)` paired with `fadeOut(350 ms)`, and a `12 s` safety timeout performs a `200 ms` audio volume ramp-down before exiting.
+  * Cold-start window theme `Theme.LaTorrentola.Launcher` (`values/themes.xml` + `values-v31/themes.xml`) sets `@color/ic_launcher_background` (`#6CE00E`) with `@android:color/transparent` for `android:windowSplashScreenAnimatedIcon` so Android 12+ never shows a static launcher icon before the animated video starts.
+* **Recommended MP4 Export Specs**:
+  * Codec: H.264 (`avc1`, `yuv420p`, `faststart`), `30` or `60 fps`, duration up to `10 s` (`12 s` safety timeout), size `< 5 MB` (hard limit `15 MB`).
+  * Audio: AAC-LC `48 kHz` stereo normalized around `-16 LUFS`.
+  * Mobile: `1080x1920` (9:16) or `1080x1080` (1:1 centered); TV/Landscape: `1280x720` (16:9).
+
+### Splash Studio Companion Service (Portainer Stack 28 — `splash-admin`)
+The server-side upload and campaign-scheduling dashboard lives in [server/splash-admin/](file:///C:/Users/marti/StudioProjects/LaTorrentola/server/splash-admin/) and runs as a companion container inside **Portainer Stack `28` (`apks`, `endpointId: 2`)** on OMV6 (`192.168.86.29`, `aarch64`):
+* **Runtime & Footprint**: Pure Node.js 22 Alpine ARM64 (`zero` external npm dependencies) + `ffmpeg`/`ffprobe` for MP4 inspection, running as `user: "1000:1000"` (`PUID`/`PGID` matching `apk-server`).
+* **Network Exposure**: LAN-only management UI on **`http://192.168.86.29:60001`** (`60001:8000`). Public read-only delivery of `splash_manifest.json` and `/splash/*.mp4` continues automatically through untouched `apk-server` (`:60000` / `https://apks.martinrevert.com.ar/apks`).
+* **Shared Volume Isolation**: Mounts `/data/compose/27/apks:/data/apks`. The ONLY root file ever written by `splash-admin` is `splash_manifest.json` (atomic `.tmp` + `renameSync`). All MP4 uploads, staging files, and cleanups happen strictly inside `/data/apks/splash/`. `manifest.json`, `*.apk`, and `*.apk.sha256` are read-only (`apkHealth` status badge) and never modified or removed.
+* **Key Endpoints**:
+  * `GET /health` — liveness probe (`{ ok: true }`).
+  * `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me` — constant-time credential verification + `HttpOnly; SameSite=Strict` HMAC-SHA256 session cookie.
+  * `GET /api/splash/state` — current status (`UNCONFIGURED` / `DISABLED` / `SCHEDULED` / `ACTIVE` / `EXPIRED`), manifest, `ffprobe` metadata, and read-only `apkHealth`.
+  * `POST /api/splash/upload/:variant` (`mobile` | `tv`) — streaming upload with MP4 `ftyp` magic-byte check, `15 MB` cap, live SHA-256 computation, and `ffprobe` codec/resolution/duration warnings.
+  * `POST /api/splash/publish` — validates slug, version, hex backdrop (`#6CE00E` default), and UTC schedule, promotes staged MP4s (`<id>_v<version>_<variant>.mp4`), atomically writes `splash_manifest.json`, and deletes unreferenced files inside `/splash/` only.
+  * `POST /api/splash/disable` — sets `enabled: false` and increments `version`.
+  * `GET /api/splash/media/:filename` — authenticated HTTP `Range` (`206`) video streaming for live phone/TV mockup previews.
+* **Local Tests**: `node --test server/splash-admin/test/splashAdmin.test.js`
+* **Image Rebuild on OMV6**: Copy `server/splash-admin/` to `/home/tincho/splash-admin-build` and run `docker build -t latorrentola-splash-admin:latest /home/tincho/splash-admin-build`, then recreate the `splash-admin` service in Portainer Stack `28`.
+
+

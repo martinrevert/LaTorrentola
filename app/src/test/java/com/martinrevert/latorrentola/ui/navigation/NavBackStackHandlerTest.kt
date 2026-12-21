@@ -188,4 +188,14 @@ class NavBackStackHandlerTest {
 
         assertNull(resolved)
     }
+
+    @Test
+    fun `resetTo from Splash to Login leaves only Route Login without emptying stack`() {
+        val backStack = mutableListOf<Route>(Route.Splash)
+
+        NavBackStackHandler.resetTo(backStack, Route.Login)
+
+        assertEquals(1, backStack.size)
+        assertEquals(Route.Login, backStack.first())
+    }
 }
