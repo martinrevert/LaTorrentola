@@ -990,6 +990,14 @@ class LocalPlayerActivityTest {
     }
 
     @Test
+    fun `shouldEnableControlsBackHandler disables back interception once playback ends`() {
+        assertThat(LocalPlayerActivity.shouldEnableControlsBackHandler(controlsVisible = true, isPlaybackEnded = false)).isTrue()
+        assertThat(LocalPlayerActivity.shouldEnableControlsBackHandler(controlsVisible = false, isPlaybackEnded = false)).isFalse()
+        assertThat(LocalPlayerActivity.shouldEnableControlsBackHandler(controlsVisible = true, isPlaybackEnded = true)).isFalse()
+        assertThat(LocalPlayerActivity.shouldEnableControlsBackHandler(controlsVisible = false, isPlaybackEnded = true)).isFalse()
+    }
+
+    @Test
     fun `resolvePlayerAnySheetVisible ignores controller-scoped sheets when controller is null`() {
         assertThat(
             LocalPlayerActivity.resolvePlayerAnySheetVisible(

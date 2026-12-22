@@ -163,5 +163,5 @@ All technical specifications regarding Clean Architecture, MVI/MVVM patterns, Je
 Enjoy the ultimate movie and TV series experience with **La Torrentola**! 🎬✨
 
 
-### End-of-playback favorite cleanup
-When a downloaded favorite movie finishes you can choose *Delete, keep in favorites* or *Delete and remove from favorites*. For series the removal option appears only after the last episode of a series TMDB lists as ended.
+### End-of-playback favorite cleanup & exit behavior
+When a downloaded favorite movie finishes you can choose *Delete, keep in favorites* or *Delete and remove from favorites*. For series the removal option appears only after the last episode of a series TMDB lists as ended. While files are being deleted, the dialog stays open with a spinner until cleanup finishes. Pressing **Back** on the delete prompt or on the next-episode dialog exits the player immediately with a single press (no double-back needed on TV D-pad). If automatic next-episode playback hits insufficient storage, dismissing the warning reopens the quality selector so you can pick a smaller torrent.

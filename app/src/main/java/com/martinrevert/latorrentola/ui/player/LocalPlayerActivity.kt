@@ -467,7 +467,9 @@ class LocalPlayerActivity : FragmentActivity() {
 
     private var favoriteRemovalOffer by mutableStateOf<FavoriteRemovalOffer?>(null)
     private var isDeletingMedia by mutableStateOf(false)
+    private var deleteMediaJob: Job? = null
     private var insufficientStorageData by mutableStateOf<Pair<Long, Long>?>(null)
+    private var reopenNextEpisodeOnStorageDismiss by mutableStateOf(false)
     private var playerBottomSheetState by mutableStateOf<PlayerBottomSheetState?>(null)
     private var showStatsForNerds by mutableStateOf(false)
     private var customCaptionStyle by mutableStateOf<CaptionStyleCompat?>(null)
@@ -1082,10 +1084,9 @@ class LocalPlayerActivity : FragmentActivity() {
                     if (showDeletePromptDialog) {
                         val offer = favoriteRemovalOffer
                         val confirmDelete: (Boolean) -> Unit = { removeFromFavorites ->
+                            if (!isDeletingMedia) {
                                 val hashToDelete = torrentInfoHash
                                 isDeletingMedia = true
-                                showDeletePromptDialog = false
-                                favoriteRemovalOffer = null
                                 try {
                                     mediaControllerListener?.let { mediaController?.removeListener(it) }
                                     mediaControllerListener = null
@@ -1095,7 +1096,7 @@ class LocalPlayerActivity : FragmentActivity() {
                                     mediaController?.clearMediaItems()
                                     SubtitleServerRegistry.stopAll()
                                 } catch (_: Exception) {}
-                                lifecycleScope.launch {
+                                deleteMediaJob = lifecycleScope.launch {
                                     try {
                                         if (removeFromFavorites && offer != null) {
                                             try {
@@ -1120,26 +1121,34 @@ class LocalPlayerActivity : FragmentActivity() {
                                         if (e is CancellationException) throw e
                                         Log.w(TAG, "Failed deleting torrent synchronously: ${e.message}")
                                     } finally {
+                                        deleteMediaJob = null
                                         isDeletingMedia = false
+                                        showDeletePromptDialog = false
+                                        favoriteRemovalOffer = null
                                     }
                                     proceedAfterPlaybackEnded()
                                 }
+                            }
                         }
                         DeleteTorrentDownloadsDialog(
                             mediaTitle = mediaTitle,
+                            isDeleting = isDeletingMedia,
+                            themeMode = themeMode,
                             onConfirmDelete = { confirmDelete(false) },
                             onConfirmDeleteAndUnfavorite = if (offer != null) {
                                 { confirmDelete(true) }
                             } else null,
                             onKeep = {
-                                showDeletePromptDialog = false
-                                favoriteRemovalOffer = null
-                                proceedAfterPlaybackEnded()
+                                if (!isDeletingMedia) {
+                                    showDeletePromptDialog = false
+                                    favoriteRemovalOffer = null
+                                    proceedAfterPlaybackEnded()
+                                }
                             },
                             onDismiss = {
-                                showDeletePromptDialog = false
-                                favoriteRemovalOffer = null
-                                proceedAfterPlaybackEnded()
+                                if (!isDeletingMedia) {
+                                    exitPlayerAfterPlaybackEnded()
+                                }
                             }
                         )
                     }
@@ -1204,6 +1213,8 @@ class LocalPlayerActivity : FragmentActivity() {
                                         nextEpisodeInfo = nextEpInfo,
                                         imdbId = currentImdbId,
                                         onInsufficientStorage = { available, required ->
+                                            showNextEpisodeDialog = false
+                                            reopenNextEpisodeOnStorageDismiss = true
                                             insufficientStorageData = Pair(available, required)
                                         },
                                         onDownloadStarted = {}
@@ -1227,8 +1238,7 @@ class LocalPlayerActivity : FragmentActivity() {
                                 }
                             },
                             onDismiss = {
-                                showNextEpisodeDialog = false
-                                finish()
+                                exitPlayerAfterPlaybackEnded()
                             }
                         )
                     }
@@ -1237,7 +1247,14 @@ class LocalPlayerActivity : FragmentActivity() {
                         InsufficientStorageDialog(
                             availableBytes = available,
                             requiredBytes = required,
-                            onDismiss = { insufficientStorageData = null },
+                            onDismiss = {
+                                val shouldReopen = reopenNextEpisodeOnStorageDismiss
+                                reopenNextEpisodeOnStorageDismiss = false
+                                insufficientStorageData = null
+                                if (shouldReopen) {
+                                    showNextEpisodeDialog = true
+                                }
+                            },
                             themeMode = themeMode
                         )
                     }
@@ -1330,7 +1347,12 @@ class LocalPlayerActivity : FragmentActivity() {
             Log.i(TAG, "Ignoring onNewIntent: activity is finishing or destroyed")
             return
         }
+        deleteMediaJob?.cancel()
+        deleteMediaJob = null
         isDeletingMedia = false
+        showDeletePromptDialog = false
+        favoriteRemovalOffer = null
+        reopenNextEpisodeOnStorageDismiss = false
         hasClearedVideoSurfaceForExit = false
         setIntent(intent)
         metadataRecoveryJob?.cancel()
@@ -2580,20 +2602,32 @@ class LocalPlayerActivity : FragmentActivity() {
         }
     }
 
+    private fun exitPlayerAfterPlaybackEnded() {
+        deleteMediaJob?.cancel()
+        deleteMediaJob = null
+        showDeletePromptDialog = false
+        showNextEpisodeDialog = false
+        favoriteRemovalOffer = null
+        reopenNextEpisodeOnStorageDismiss = false
+        isDeletingMedia = false
+        try {
+            mediaControllerListener?.let { mediaController?.removeListener(it) }
+            mediaControllerListener = null
+            playbackCompletionListener?.let { mediaController?.removeListener(it) }
+            playbackCompletionListener = null
+            mediaController?.stop()
+            mediaController?.clearMediaItems()
+            SubtitleServerRegistry.stopAll()
+        } catch (_: Exception) {}
+        finish()
+    }
+
     private fun proceedAfterPlaybackEnded() {
         val effectiveSeriesId = currentSeriesId.takeIf { it > 0 } ?: nextEpisodeSeriesId
         val isTvEpisode = hasNextEpisodeInfo || (effectiveSeriesId > 0 && currentSeasonNumber > 0 && currentEpisodeNumber > 0)
         val autoPlayMode = preferenceManager.getAutoPlayQualitySelectionMethod()
         if (shouldFinishOnPlaybackEnded(isTvEpisode, autoPlayMode)) {
-            try {
-                mediaControllerListener?.let { mediaController?.removeListener(it) }
-                mediaControllerListener = null
-                playbackCompletionListener?.let { mediaController?.removeListener(it) }
-                playbackCompletionListener = null
-                mediaController?.stop()
-                mediaController?.clearMediaItems()
-            } catch (_: Exception) {}
-            finish()
+            exitPlayerAfterPlaybackEnded()
             return
         }
 
@@ -2647,6 +2681,7 @@ class LocalPlayerActivity : FragmentActivity() {
                         }
                     } else if (result is TorrentLaunchResult.InsufficientStorage) {
                         showNextEpisodeDialog = false
+                        reopenNextEpisodeOnStorageDismiss = true
                         insufficientStorageData = Pair(result.availableBytes, result.requiredBytes)
                     }
                 }
@@ -4112,6 +4147,14 @@ class LocalPlayerActivity : FragmentActivity() {
             return !isTvEpisode || autoPlayMode == AutoPlayQualitySelectionMethod.DO_NOTHING
         }
 
+        @androidx.annotation.VisibleForTesting
+        internal fun shouldEnableControlsBackHandler(
+            controlsVisible: Boolean,
+            isPlaybackEnded: Boolean
+        ): Boolean {
+            return controlsVisible && !isPlaybackEnded
+        }
+
         fun shouldPauseOnTvExit(isTv: Boolean): Boolean = isTv
 
         fun shouldKeepScreenAwake(
@@ -4780,6 +4823,9 @@ fun PlayerControlsOverlay(
     var isCasting by remember(controller) {
         mutableStateOf(controller.deviceInfo.playbackType == DeviceInfo.PLAYBACK_TYPE_REMOTE)
     }
+    var isPlaybackEnded by remember(controller) {
+        mutableStateOf(controller.playbackState == Player.STATE_ENDED)
+    }
 
     DisposableEffect(controller) {
         val listener = object : Player.Listener {
@@ -4795,9 +4841,15 @@ fun PlayerControlsOverlay(
             override fun onPlaybackStateChanged(state: Int) {
                 duration = controller.duration
                 bufferedPosition = controller.bufferedPosition
+                val ended = state == Player.STATE_ENDED
+                isPlaybackEnded = ended
+                if (ended) {
+                    controlsVisible = false
+                }
             }
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 currentMediaId = mediaItem?.mediaId
+                isPlaybackEnded = controller.playbackState == Player.STATE_ENDED
             }
             override fun onPositionDiscontinuity(
                 oldPosition: Player.PositionInfo,
@@ -4898,7 +4950,12 @@ fun PlayerControlsOverlay(
         }
     }
 
-    BackHandler(enabled = controlsVisible) {
+    BackHandler(
+        enabled = LocalPlayerActivity.shouldEnableControlsBackHandler(
+            controlsVisible = controlsVisible,
+            isPlaybackEnded = isPlaybackEnded
+        )
+    ) {
         controlsVisible = false
     }
 

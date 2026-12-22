@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -21,6 +22,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -66,7 +68,8 @@ fun DeleteTorrentDownloadsDialog(
     onKeep: () -> Unit,
     onDismiss: () -> Unit = onKeep,
     themeMode: Int? = null,
-    onConfirmDeleteAndUnfavorite: (() -> Unit)? = null
+    onConfirmDeleteAndUnfavorite: (() -> Unit)? = null,
+    isDeleting: Boolean = false
 ) {
     val context = LocalContext.current
     val isTv = remember(context) { context.isTvDevice() }
@@ -75,9 +78,9 @@ fun DeleteTorrentDownloadsDialog(
     }
     val deleteButtonFocusRequester = remember { FocusRequester() }
 
-    BackHandler(onBack = onDismiss)
+    BackHandler(enabled = !isDeleting, onBack = onDismiss)
 
-    if (isTv) {
+    if (isTv && !isDeleting) {
         LaunchedEffect(Unit) {
             delay(100)
             try {
@@ -87,7 +90,7 @@ fun DeleteTorrentDownloadsDialog(
     }
 
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isDeleting) onDismiss() },
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
     ) {
         DeleteTorrentDownloadsDialogContent(
@@ -97,7 +100,8 @@ fun DeleteTorrentDownloadsDialog(
             onConfirmDelete = onConfirmDelete,
             onKeep = onKeep,
             onConfirmDeleteAndUnfavorite = onConfirmDeleteAndUnfavorite,
-            deleteButtonFocusRequester = deleteButtonFocusRequester
+            deleteButtonFocusRequester = deleteButtonFocusRequester,
+            isDeleting = isDeleting
         )
     }
 }
@@ -110,7 +114,8 @@ internal fun DeleteTorrentDownloadsDialogContent(
     onConfirmDelete: () -> Unit,
     onKeep: () -> Unit,
     onConfirmDeleteAndUnfavorite: (() -> Unit)? = null,
-    deleteButtonFocusRequester: FocusRequester = remember { FocusRequester() }
+    deleteButtonFocusRequester: FocusRequester = remember { FocusRequester() },
+    isDeleting: Boolean = false
 ) {
     val deleteLabel = stringResource(
         if (onConfirmDeleteAndUnfavorite != null) R.string.delete_torrent_dialog_confirm_keep_favorite
@@ -169,7 +174,27 @@ internal fun DeleteTorrentDownloadsDialogContent(
 
                     Spacer(modifier = Modifier.height(8.dp))
 
-                    if (isTv) {
+                    if (isDeleting) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(32.dp),
+                                color = if (isTv) TvMaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.primary,
+                                strokeWidth = 3.dp
+                            )
+                            Text(
+                                text = stringResource(R.string.delete_torrent_dialog_deleting),
+                                style = if (isTv) TvMaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyMedium,
+                                color = if (isTv) TvMaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    } else if (isTv) {
                         if (onConfirmDeleteAndUnfavorite != null) {
                             Column(
                                 modifier = Modifier.fillMaxWidth(),
