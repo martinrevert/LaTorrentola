@@ -132,9 +132,6 @@ fun NextEpisodeTorrentDialog(
     val firstRelease = remember(effectiveReleasesByQuality) {
         effectiveReleasesByQuality.values.firstOrNull { it.isNotEmpty() }?.firstOrNull()
     }
-    val lastRelease = remember(effectiveReleasesByQuality) {
-        effectiveReleasesByQuality.values.lastOrNull { it.isNotEmpty() }?.lastOrNull()
-    }
 
     BackHandler(onBack = onDismiss)
 
@@ -266,7 +263,11 @@ fun NextEpisodeTorrentDialog(
                                         .size(36.dp)
                                         .focusRequester(closeButtonFocusRequester)
                                         .focusProperties {
-                                            down = if (hasReleases) firstItemFocusRequester else bottomButtonFocusRequester
+                                            down = when {
+                                                hasReleases -> firstItemFocusRequester
+                                                isStatusOnlyMode -> bottomButtonFocusRequester
+                                                else -> FocusRequester.Default
+                                            }
                                         }
                                 ) {
                                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -414,13 +415,11 @@ fun NextEpisodeTorrentDialog(
                                                     key = { release -> "${qualityGroup.name}_${release.hash.ifBlank { release.title }}_${release.provider}" }
                                                 ) { release ->
                                                     val isFirst = release == firstRelease
-                                                    val isLast = release == lastRelease
                                                     val itemModifier = Modifier
                                                         .then(if (isFirst) Modifier.focusRequester(firstItemFocusRequester) else Modifier)
                                                         .then(
                                                             if (isTv) {
                                                                 Modifier.focusProperties {
-                                                                    if (isLast) down = bottomButtonFocusRequester
                                                                     if (isFirst) up = closeButtonFocusRequester
                                                                 }
                                                             } else {
@@ -448,54 +447,52 @@ fun NextEpisodeTorrentDialog(
                             }
                         }
 
-                        // Bottom action row - clean, right-aligned button for TV & Mobile
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.End,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            val buttonText = if (isStatusOnlyMode) {
-                                stringResource(R.string.series_status_understood)
-                            } else {
-                                stringResource(R.string.close)
-                            }
+                        // Bottom action row - shown only for status-only continuation dialogs
+                        if (isStatusOnlyMode) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                val buttonText = stringResource(R.string.series_status_understood)
 
-                            if (isTv) {
-                                TvSurface(
-                                    onClick = onDismiss,
-                                    shape = ClickableSurfaceDefaults.shape(MaterialTheme.shapes.small),
-                                    colors = ClickableSurfaceDefaults.colors(
-                                        containerColor = androidx.tv.material3.MaterialTheme.colorScheme.surfaceVariant,
-                                        focusedContainerColor = androidx.tv.material3.MaterialTheme.colorScheme.primary,
-                                        contentColor = androidx.tv.material3.MaterialTheme.colorScheme.onSurfaceVariant,
-                                        focusedContentColor = androidx.tv.material3.MaterialTheme.colorScheme.onPrimary
-                                    ),
-                                    scale = ClickableSurfaceDefaults.scale(focusedScale = 1.05f),
-                                    modifier = Modifier
-                                        .focusRequester(bottomButtonFocusRequester)
-                                        .focusProperties {
-                                            up = if (hasReleases) (lastRelease?.let { FocusRequester.Default } ?: firstItemFocusRequester) else closeButtonFocusRequester
-                                        }
-                                        .padding(horizontal = 4.dp, vertical = 2.dp)
-                                ) {
-                                    Text(
-                                        text = buttonText,
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-                                    )
-                                }
-                            } else {
-                                TextButton(
-                                    onClick = onDismiss,
-                                    modifier = Modifier.focusRequester(bottomButtonFocusRequester)
-                                ) {
-                                    Text(
-                                        text = buttonText,
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
+                                if (isTv) {
+                                    TvSurface(
+                                        onClick = onDismiss,
+                                        shape = ClickableSurfaceDefaults.shape(MaterialTheme.shapes.small),
+                                        colors = ClickableSurfaceDefaults.colors(
+                                            containerColor = androidx.tv.material3.MaterialTheme.colorScheme.surfaceVariant,
+                                            focusedContainerColor = androidx.tv.material3.MaterialTheme.colorScheme.primary,
+                                            contentColor = androidx.tv.material3.MaterialTheme.colorScheme.onSurfaceVariant,
+                                            focusedContentColor = androidx.tv.material3.MaterialTheme.colorScheme.onPrimary
+                                        ),
+                                        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.05f),
+                                        modifier = Modifier
+                                            .focusRequester(bottomButtonFocusRequester)
+                                            .focusProperties {
+                                                up = closeButtonFocusRequester
+                                            }
+                                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(
+                                            text = buttonText,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                                        )
+                                    }
+                                } else {
+                                    TextButton(
+                                        onClick = onDismiss,
+                                        modifier = Modifier.focusRequester(bottomButtonFocusRequester)
+                                    ) {
+                                        Text(
+                                            text = buttonText,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
                                 }
                             }
                         }

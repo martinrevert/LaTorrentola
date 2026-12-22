@@ -726,8 +726,12 @@ To eliminate runaway cloud billing, prevent broken season completion counters, a
             3. **Verify Defense-in-Depth Gate & Tests**: Run unit tests (`testDebugUnitTest`) confirming `CrashlyticsManagerTest`, `AppLoggerTest`, and repository tests (`TorrentioRepositoryTest`, `EztvRepositoryTest`, `FcmRepositoryTest`, `OmdbRepositoryTest`, `AuthRepositoryTest`) assert both `CancellationException` rethrow and zero Crashlytics reporting.
    - **PROHIBITION: NEVER swallow `CancellationException` / `JobCancellationException` inside `catch (e: Exception)` in `suspend` functions or coroutines, NEVER report `CancellationException` to Firebase Crashlytics via `AppLogger.e` or `CrashlyticsManager`, and NEVER merge dependency upgrades or repository refactors without auditing new/touched `catch (e: Exception)` blocks for `CancellationException` propagation.**
 
-### Previews
-- Every UI Component MUST include `@Preview` functions covering: Light Mode, Dark Mode, Mobile form-factor, and TV form-factor (using appropriate theme wrappers).
+### Previews (MANDATORY — ZERO EXCEPTIONS)
+- **Every visual UI component (`@Composable` screen, dialog, bottom sheet, card, button, badge, or reusable widget) MUST include `@Preview` functions when created or meaningfully modified**, covering:
+  - **Themes**: Light Mode (`THEME_LIGHT`) and Dark Mode (`THEME_DARK`) using explicit `themeMode` propagation on both `LaTorrentolaTheme` and `TvLaTorrentolaTheme`.
+  - **Form-factors**: Mobile form-factor, TV form-factor, and constrained/foldable widths (`widthDp = 320` or `340`) for screens and dialogs.
+  - **Optional / conditional UI variants**: Every meaningful visual state or optional branch (such as nullable action callbacks like `onConfirmDeleteAndUnfavorite`, empty/loading/error states, or expanded/selected states) MUST have its own `@Preview` so no buttons or layouts remain hidden from Android Studio Previews.
+- **PROHIBITION: NEVER create or add conditional visual variants to a `@Composable` UI component without adding matching `@Preview` functions that render them (including Light/Dark, Mobile/TV, and optional callback states).**
 
 34. **Kotlin Helper Scope & Model Contract Verification Mandate (STRICT)**:
    - **The Nested Member Helper and Assumed DTO Field Compile-Failure Trap**:
@@ -917,3 +921,4 @@ emoveFavoriteTvSeriesById) only for favorited movies, and for series only when t
 70. [ ] Did I preserve localized actor biography/credit metadata while matching English actor-credit posters by media type and TMDB ID?
 71. [ ] Did I verify poster field names against the DTO declarations, keeping season poster paths on `TmdbTvSeason` and not assuming them on `TmdbTvSeasonDetails`?
 72. [ ] Did I verify that the daily animated startup splash remains strictly isolated from `AppUpdateRepository` (`splash_manifest.json` / `filesDir/splash/`), uses a standalone `ExoPlayer`, defaults outside video to `@color/ic_launcher_background` (`#6CE00E`), never downloads the opposite device variant, skips marking `last_splash_date` when no video is available, guards `AppNavigation` `LaunchedEffect`s against `Route.Splash`, and defers `AppUpdateDialog` and notification prompts until `onSplashFinished()`?
+73. [ ] Did I add `@Preview` functions for every new or visually modified `@Composable` component covering Light Mode, Dark Mode, Mobile, TV, constrained/foldable width (`320dp`/`340dp` for screens/dialogs), and every conditional/optional UI state (e.g., non-null action callbacks like `onConfirmDeleteAndUnfavorite`)?
