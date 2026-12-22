@@ -13,7 +13,6 @@ import androidx.compose.runtime.snapshots.Snapshot
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.animation.core.CubicBezierEasing
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -320,20 +319,7 @@ fun AppNavigation(
                     }
                 }
             }
-            entry<Route.Login>(
-                metadata = metadata {
-                    put(NavDisplay.TransitionKey) {
-                        (fadeIn(
-                            animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing)
-                        ) + scaleIn(
-                            initialScale = 0.97f,
-                            animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing)
-                        )) togetherWith fadeOut(
-                            animationSpec = tween(durationMillis = 350, easing = FastOutSlowInEasing)
-                        )
-                    }
-                }
-            ) {
+            entry<Route.Login> {
                 LoginScreen(
                     viewModel = authViewModel,
                     themeMode = themeMode,

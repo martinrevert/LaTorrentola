@@ -11,9 +11,13 @@ import com.martinrevert.latorrentola.utils.AppLogger
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
@@ -21,6 +25,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentSanitizer
+import androidx.core.graphics.drawable.toDrawable
+import androidx.tv.material3.MaterialTheme as TvMaterialTheme
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.session.MediaController
 import com.martinrevert.latorrentola.utils.MediaControllerHelper
@@ -182,8 +188,17 @@ class MainActivity : FragmentActivity() {
                 }
             }
 
-            val navigationContent: @Composable () -> Unit = {
-                Box(modifier = Modifier.fillMaxSize()) {
+            val navigationContent: @Composable (Color) -> Unit = { appBackground ->
+                LaunchedEffect(isSplashActive, appBackground) {
+                    if (!isSplashActive) {
+                        window.setBackgroundDrawable(appBackground.toArgb().toDrawable())
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .then(if (!isSplashActive) Modifier.background(appBackground) else Modifier)
+                ) {
                     AppNavigation(
                         initialMovieJson = movieJsonToOpen,
                         initialMovieId = movieIdToOpen,
@@ -230,11 +245,11 @@ class MainActivity : FragmentActivity() {
 
             if (isTv) {
                 TvLaTorrentolaTheme(themeMode = themeMode) {
-                    navigationContent()
+                    navigationContent(TvMaterialTheme.colorScheme.background)
                 }
             } else {
                 LaTorrentolaTheme(themeMode = themeMode) {
-                    navigationContent()
+                    navigationContent(MaterialTheme.colorScheme.background)
                 }
             }
         }
