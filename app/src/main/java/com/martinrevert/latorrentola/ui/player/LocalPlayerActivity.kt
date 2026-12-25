@@ -5465,6 +5465,7 @@ fun PlayerControlsOverlay(
                         value = displayFraction.coerceIn(0f, 1f),
                         playerBufferFraction = timelineProgress.playerBufferFraction,
                         torrentDownloadedFraction = timelineProgress.torrentDownloadedFraction,
+                        verifiedRanges = timelineProgress.verifiedRanges,
                         onDarkOverlay = true,
                         onValueChange = { fraction ->
                             if (!isTv && dur > 0L) {
@@ -6303,6 +6304,7 @@ fun RemoteCastCanvas(
                                 value = sliderProgress,
                                 playerBufferFraction = castTimelineProgress.playerBufferFraction,
                                 torrentDownloadedFraction = castTimelineProgress.torrentDownloadedFraction,
+                                verifiedRanges = castTimelineProgress.verifiedRanges,
                                 onDarkOverlay = false,
                                 onValueChange = { fraction ->
                                     if (dur > 0L) {
@@ -6531,6 +6533,7 @@ fun RemoteCastCanvas(
                         value = sliderProgress,
                         playerBufferFraction = castTimelineProgress.playerBufferFraction,
                         torrentDownloadedFraction = castTimelineProgress.torrentDownloadedFraction,
+                        verifiedRanges = castTimelineProgress.verifiedRanges,
                         onDarkOverlay = false,
                         onValueChange = { fraction ->
                             if (dur > 0L) {

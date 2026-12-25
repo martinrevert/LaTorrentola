@@ -25,14 +25,18 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import com.martinrevert.latorrentola.ui.player.VerifiedTimelineRange
 import com.martinrevert.latorrentola.ui.theme.LaTorrentolaTheme
 import com.martinrevert.latorrentola.ui.theme.TvLaTorrentolaTheme
 
@@ -65,11 +69,23 @@ val WatchProgressTorrentDownloadedDark = Color(0xFF26C6DA)
 val WatchProgressTorrentDownloadedLight = Color(0xFF00838F)
 
 /**
+ * Distinct warm amber-gold color for non-contiguous verified torrent pieces (rarest-first & tail)
+ * on dark/video overlays, providing clear hue + luminance separation from red, white, and cyan.
+ */
+val WatchProgressVerifiedPiecesDark = Color(0xFFFFCA28)
+
+/**
+ * Distinct deep amber color for non-contiguous verified torrent pieces on light Cast surfaces.
+ */
+val WatchProgressVerifiedPiecesLight = Color(0xFFD97706)
+
+/**
  * Translucent remaining/undownloaded track background for dark video overlays.
  */
 val WatchProgressRemainingDark = Color(0x47FFFFFF)
 
 private val SliderTrackHeight = 8.dp
+private val SliderMinVerifiedSegmentWidth = 1.5.dp
 private val SliderThumbWidthResting = 4.dp
 private val SliderThumbWidthActive = 6.dp
 private val SliderThumbHeightResting = 24.dp
@@ -111,7 +127,10 @@ fun WatchProgressBar(
  *    or deep charcoal (light Cast surface)
  * 3. **Contiguous torrent downloaded ahead** (`playerBufferFraction..torrentDownloadedFraction`):
  *    Vibrant cyan-teal (dark/video) or deep cyan-teal (light Cast surface)
- * 4. **Remaining / undownloaded** (`..1f`): Muted remaining track
+ * 4. **Verified non-contiguous torrent pieces** (`verifiedRanges`):
+ *    Warm amber-gold (dark/video) or deep amber (light Cast surface) highlighting acquired
+ *    rarest-first and tail pieces anywhere along the timeline
+ * 5. **Remaining / undownloaded** (`..1f`): Muted remaining track
  *
  * @param value Current playback fraction from 0f to 1f.
  * @param onValueChange Callback invoked as the user scrubs.
@@ -121,6 +140,8 @@ fun WatchProgressBar(
  * @param playerBufferFraction Proportional player cache frontier in `[0f..1f]`.
  * @param torrentDownloadedFraction Proportional contiguous torrent downloaded frontier in `[0f..1f]`,
  *   or `null` for non-torrent media (SMB/NFS/direct files).
+ * @param verifiedRanges Optional list of normalized `[startFraction, endFraction]` ranges for all
+ *   hash-verified torrent pieces across the file (including non-contiguous rarest-first and tail pieces).
  * @param onDarkOverlay `true` when rendered over live video with a dark scrim (ExoPlayer on mobile & TV);
  *   `false` when rendered over a themed surface such as Cast canvas (adapts automatically to Light/Dark theme).
  */
@@ -133,11 +154,13 @@ fun WatchProgressSlider(
     enabled: Boolean = true,
     playerBufferFraction: Float = 0f,
     torrentDownloadedFraction: Float? = null,
+    verifiedRanges: List<VerifiedTimelineRange> = emptyList(),
     onDarkOverlay: Boolean = false,
 ) {
     val clampedValue = value.coerceIn(0f, 1f)
     val sliderState = remember { SliderState(value = clampedValue) }
     val interactionSource = remember { MutableInteractionSource() }
+    val trackPath = remember { Path() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val isDragged by interactionSource.collectIsDraggedAsState()
     val isActive = isPressed || isDragged
@@ -162,6 +185,11 @@ fun WatchProgressSlider(
         WatchProgressTorrentDownloadedDark
     } else {
         WatchProgressTorrentDownloadedLight
+    }
+    val verifiedPiecesColor = if (isDarkSurface) {
+        WatchProgressVerifiedPiecesDark
+    } else {
+        WatchProgressVerifiedPiecesLight
     }
     val thumbBorderColor = if (isDarkSurface) {
         MaterialTheme.colorScheme.scrim.copy(alpha = 0.55f)
@@ -205,6 +233,8 @@ fun WatchProgressSlider(
                 val played = state.value.coerceIn(0f, 1f)
                 val playerBuf = clampedPlayerBuffer.coerceIn(played, 1f)
                 val torrentBuf = clampedTorrentDownloaded?.coerceIn(playerBuf, 1f)
+                val coveredEdge = torrentBuf ?: playerBuf
+                val minVerifiedWidthPx = SliderMinVerifiedSegmentWidth.toPx()
 
                 fun drawTrackSegment(endFraction: Float, color: Color) {
                     val f = endFraction.coerceIn(0f, 1f)
@@ -227,17 +257,51 @@ fun WatchProgressSlider(
                     cornerRadius = cornerRadius
                 )
 
-                // 2. Contiguous torrent downloaded ahead on disk (0f..torrentBuf)
+                // 2. Non-contiguous verified torrent pieces (rarest-first & tail)
+                if (verifiedRanges.isNotEmpty() && trackSpan > 0f && coveredEdge < 1f) {
+                    trackPath.rewind()
+                    trackPath.addRoundRect(
+                        RoundRect(
+                            left = trackStartX,
+                            top = 0f,
+                            right = trackEndX,
+                            bottom = trackHeightPx,
+                            cornerRadius = cornerRadius
+                        )
+                    )
+                    clipPath(trackPath) {
+                        for (range in verifiedRanges) {
+                            val startF = range.startFraction.coerceIn(0f, 1f)
+                            val endF = range.endFraction.coerceIn(startF, 1f)
+                            if (endF <= coveredEdge || endF <= startF) continue
+                            val visibleStartF = maxOf(startF, coveredEdge)
+                            val rawWidth = trackSpan * (endF - visibleStartF)
+                            val segWidth = maxOf(rawWidth, minVerifiedWidthPx).coerceAtMost(trackSpan)
+                            val leftX = if (isRtl) {
+                                (trackEndX - trackSpan * endF).coerceIn(trackStartX, trackEndX - segWidth)
+                            } else {
+                                (trackStartX + trackSpan * visibleStartF).coerceIn(trackStartX, trackEndX - segWidth)
+                            }
+                            drawRect(
+                                color = verifiedPiecesColor,
+                                topLeft = Offset(leftX, 0f),
+                                size = Size(segWidth, trackHeightPx)
+                            )
+                        }
+                    }
+                }
+
+                // 3. Contiguous torrent downloaded ahead on disk (0f..torrentBuf)
                 if (torrentBuf != null && torrentBuf > played) {
                     drawTrackSegment(torrentBuf, torrentDownloadedColor)
                 }
 
-                // 3. Player RAM/cache buffer (0f..playerBuf)
+                // 4. Player RAM/cache buffer (0f..playerBuf)
                 if (playerBuf > played) {
                     drawTrackSegment(playerBuf, playerBufferColor)
                 }
 
-                // 4. Played / active track (0f..played)
+                // 5. Played / active track (0f..played)
                 if (played > 0f) {
                     drawTrackSegment(played, WatchProgressRed)
                 }
@@ -287,19 +351,30 @@ private fun WatchProgressSliderPreview() {
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Normal streaming: 28% played, 34% player buffer, 62% torrent downloaded
+            // Normal streaming: 28% played, 34% player buffer, 52% contiguous torrent + scattered verified pieces & tail
             WatchProgressSlider(
                 value = 0.28f,
                 playerBufferFraction = 0.34f,
-                torrentDownloadedFraction = 0.62f,
+                torrentDownloadedFraction = 0.52f,
+                verifiedRanges = listOf(
+                    VerifiedTimelineRange(0.0f, 0.52f),
+                    VerifiedTimelineRange(0.60f, 0.66f),
+                    VerifiedTimelineRange(0.78f, 0.85f),
+                    VerifiedTimelineRange(0.985f, 1.0f)
+                ),
                 onDarkOverlay = true,
                 onValueChange = {}
             )
-            // Torrent stalled (buffer & torrent exhausted right at playhead)
+            // Torrent stalled (buffer & torrent exhausted right at playhead, scattered pieces ahead)
             WatchProgressSlider(
                 value = 0.45f,
                 playerBufferFraction = 0.45f,
                 torrentDownloadedFraction = 0.45f,
+                verifiedRanges = listOf(
+                    VerifiedTimelineRange(0.0f, 0.45f),
+                    VerifiedTimelineRange(0.70f, 0.74f),
+                    VerifiedTimelineRange(0.99f, 1.0f)
+                ),
                 onDarkOverlay = true,
                 onValueChange = {}
             )
@@ -328,7 +403,12 @@ private fun WatchProgressSliderCastLightPreview() {
             WatchProgressSlider(
                 value = 0.28f,
                 playerBufferFraction = 0.36f,
-                torrentDownloadedFraction = 0.68f,
+                torrentDownloadedFraction = 0.58f,
+                verifiedRanges = listOf(
+                    VerifiedTimelineRange(0.0f, 0.58f),
+                    VerifiedTimelineRange(0.68f, 0.76f),
+                    VerifiedTimelineRange(0.98f, 1.0f)
+                ),
                 onDarkOverlay = false,
                 onValueChange = {}
             )
@@ -355,7 +435,12 @@ private fun WatchProgressSliderTvPreview() {
             WatchProgressSlider(
                 value = 0.35f,
                 playerBufferFraction = 0.43f,
-                torrentDownloadedFraction = 0.75f,
+                torrentDownloadedFraction = 0.62f,
+                verifiedRanges = listOf(
+                    VerifiedTimelineRange(0.0f, 0.62f),
+                    VerifiedTimelineRange(0.74f, 0.81f),
+                    VerifiedTimelineRange(0.985f, 1.0f)
+                ),
                 onDarkOverlay = true,
                 onValueChange = {}
             )

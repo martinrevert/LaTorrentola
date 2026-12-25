@@ -2122,7 +2122,7 @@ class TorrentDownloadService : Service() {
                     .toLong()
                     .coerceIn(0L, source.fileLength)
             }
-            val contiguousEnd = source.tracker.contiguousVerifiedEndByte(
+            val progress = source.tracker.snapshotProgress(
                 fromByteInFile = anchorByte,
                 fileLength = source.fileLength,
                 firstPiece = source.firstPiece,
@@ -2132,9 +2132,10 @@ class TorrentDownloadService : Service() {
             )
             return com.martinrevert.latorrentola.ui.player.TorrentStreamProgressSnapshot(
                 fileLength = source.fileLength,
-                contiguousVerifiedEndByte = contiguousEnd,
+                contiguousVerifiedEndByte = progress.contiguousVerifiedEndByte,
                 lastServedByteOffset = servedByte,
-                isCompleted = source.tracker.isAllVerified
+                isCompleted = progress.isAllVerified,
+                verifiedByteRanges = progress.verifiedByteRanges
             )
         }
 

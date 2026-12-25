@@ -226,4 +226,94 @@ class VerifiedPieceTrackerTest {
         )
         assertThat(end).isEqualTo(4_500_000L)
     }
+
+    @Test
+    fun `verifiedByteRanges merges adjacent pieces and preserves scattered rarest-first and tail runs`() {
+        val pieceLen = 1_000_000
+        val fileLen = 10_000_000L
+        val tracker = VerifiedPieceTracker(totalPieces = 10, fileOffset = 0L, pieceLength = pieceLen)
+
+        assertThat(tracker.verifiedByteRanges(fileLen, firstPiece = 0, lastPiece = 9)).isEmpty()
+
+        // Contiguous head (0..2), scattered middle (5, 6), and tail (9)
+        tracker.markPiecesVerified(listOf(0, 1, 2, 5, 6, 9))
+
+        val ranges = tracker.verifiedByteRanges(fileLen, firstPiece = 0, lastPiece = 9)
+        assertThat(ranges).containsExactly(
+            VerifiedByteRange(0L, 3_000_000L),
+            VerifiedByteRange(5_000_000L, 7_000_000L),
+            VerifiedByteRange(9_000_000L, 10_000_000L)
+        ).inOrder()
+    }
+
+    @Test
+    fun `verifiedByteRanges respects multi-file fileOffset and clamps to fileLength`() {
+        val pieceLen = 1_000_000
+        val fileOffset = 500_000L
+        val fileLen = 4_000_000L // spans absolute bytes 500_000..4_499_999 (pieces 0..4)
+        val tracker = VerifiedPieceTracker(totalPieces = 6, fileOffset = fileOffset, pieceLength = pieceLen)
+
+        // Pieces 0, 1 verified; 2 missing; 3, 4 verified; piece 5 belongs to next file
+        tracker.markPiecesVerified(listOf(0, 1, 3, 4, 5))
+
+        val ranges = tracker.verifiedByteRanges(fileLen, firstPiece = 0, lastPiece = 4)
+        assertThat(ranges).containsExactly(
+            VerifiedByteRange(0L, 1_500_000L),
+            VerifiedByteRange(2_500_000L, 4_000_000L)
+        ).inOrder()
+    }
+
+    @Test
+    fun `verifiedByteRanges returns full file span when all verified`() {
+        val tracker = VerifiedPieceTracker(totalPieces = 5, fileOffset = 0L, pieceLength = 1_000_000)
+        tracker.setAllVerified()
+
+        val ranges = tracker.verifiedByteRanges(4_500_000L, firstPiece = 0, lastPiece = 4)
+        assertThat(ranges).containsExactly(VerifiedByteRange(0L, 4_500_000L))
+    }
+
+    @Test
+    fun `snapshotProgress captures contiguous frontier and verified ranges atomically and omits ranges when complete`() {
+        val pieceLen = 1_000_000
+        val fileLen = 6_000_000L
+        val tracker = VerifiedPieceTracker(totalPieces = 8, fileOffset = 0L, pieceLength = pieceLen)
+        tracker.markPiecesVerified(listOf(0, 1, 4, 5))
+
+        val partial = tracker.snapshotProgress(
+            fromByteInFile = 500_000L,
+            fileLength = fileLen,
+            firstPiece = 0,
+            lastPiece = 5
+        )
+        assertThat(partial.isAllVerified).isFalse()
+        assertThat(partial.contiguousVerifiedEndByte).isEqualTo(2_000_000L)
+        assertThat(partial.verifiedByteRanges).containsExactly(
+            VerifiedByteRange(0L, 2_000_000L),
+            VerifiedByteRange(4_000_000L, 6_000_000L)
+        ).inOrder()
+
+        // When target file pieces are all verified (even if sibling files in torrent are not),
+        // contiguousEnd reaches EOF and verifiedByteRanges is omitted.
+        tracker.markPiecesVerified(listOf(2, 3))
+        val targetFileComplete = tracker.snapshotProgress(
+            fromByteInFile = 500_000L,
+            fileLength = fileLen,
+            firstPiece = 0,
+            lastPiece = 5
+        )
+        assertThat(targetFileComplete.isAllVerified).isFalse()
+        assertThat(targetFileComplete.contiguousVerifiedEndByte).isEqualTo(fileLen)
+        assertThat(targetFileComplete.verifiedByteRanges).isEmpty()
+
+        tracker.setAllVerified()
+        val allComplete = tracker.snapshotProgress(
+            fromByteInFile = 500_000L,
+            fileLength = fileLen,
+            firstPiece = 0,
+            lastPiece = 5
+        )
+        assertThat(allComplete.isAllVerified).isTrue()
+        assertThat(allComplete.contiguousVerifiedEndByte).isEqualTo(fileLen)
+        assertThat(allComplete.verifiedByteRanges).isEmpty()
+    }
 }

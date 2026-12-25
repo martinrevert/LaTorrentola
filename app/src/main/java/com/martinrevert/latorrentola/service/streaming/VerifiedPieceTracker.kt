@@ -235,6 +235,119 @@ class VerifiedPieceTracker(
         if (isAllVerified) return fileLength
         if (pieceLength <= 0 || totalPieces <= 0) return 0L
 
+        return lock.withLock {
+            if (isAllVerified) return@withLock fileLength
+            contiguousVerifiedEndByteLocked(
+                fromByteInFile = fromByteInFile,
+                fileLength = fileLength,
+                firstPiece = firstPiece,
+                lastPiece = lastPiece,
+                fileOffset = fileOffset,
+                pieceLength = pieceLength
+            )
+        }
+    }
+
+    /**
+     * Returns all verified contiguous byte runs `[startByte, endByte)` within the target media file,
+     * including non-contiguous rarest-first pieces and verified tail pieces.
+     *
+     * Runs in O(number of verified runs) using [BitSet.nextSetBit] / [BitSet.nextClearBit] without JNI calls.
+     */
+    fun verifiedByteRanges(
+        fileLength: Long,
+        firstPiece: Int,
+        lastPiece: Int,
+        fileOffset: Long = this.fileOffset,
+        pieceLength: Int = this.pieceLength
+    ): List<VerifiedByteRange> {
+        if (fileLength <= 0L) return emptyList()
+        if (isAllVerified) return listOf(VerifiedByteRange(0L, fileLength))
+        if (pieceLength <= 0 || totalPieces <= 0) return emptyList()
+
+        return lock.withLock {
+            if (isAllVerified) return@withLock listOf(VerifiedByteRange(0L, fileLength))
+            verifiedByteRangesLocked(
+                fileLength = fileLength,
+                firstPiece = firstPiece,
+                lastPiece = lastPiece,
+                fileOffset = fileOffset,
+                pieceLength = pieceLength
+            )
+        }
+    }
+
+    /**
+     * Atomically captures [isAllVerified], [contiguousVerifiedEndByte], and [verifiedByteRanges]
+     * under a single lock acquisition so callers never observe inconsistent completion states.
+     * Omits [verifiedByteRanges] when the torrent is fully verified or when the target file is
+     * already contiguously verified through EOF.
+     */
+    fun snapshotProgress(
+        fromByteInFile: Long,
+        fileLength: Long,
+        firstPiece: Int,
+        lastPiece: Int,
+        fileOffset: Long = this.fileOffset,
+        pieceLength: Int = this.pieceLength
+    ): VerifiedProgressSnapshot {
+        if (fileLength <= 0L) {
+            return VerifiedProgressSnapshot(
+                contiguousVerifiedEndByte = 0L,
+                isAllVerified = isAllVerified,
+                verifiedByteRanges = emptyList()
+            )
+        }
+        return lock.withLock {
+            if (isAllVerified) {
+                return@withLock VerifiedProgressSnapshot(
+                    contiguousVerifiedEndByte = fileLength,
+                    isAllVerified = true,
+                    verifiedByteRanges = emptyList()
+                )
+            }
+            if (pieceLength <= 0 || totalPieces <= 0) {
+                return@withLock VerifiedProgressSnapshot(
+                    contiguousVerifiedEndByte = 0L,
+                    isAllVerified = false,
+                    verifiedByteRanges = emptyList()
+                )
+            }
+            val contiguousEnd = contiguousVerifiedEndByteLocked(
+                fromByteInFile = fromByteInFile,
+                fileLength = fileLength,
+                firstPiece = firstPiece,
+                lastPiece = lastPiece,
+                fileOffset = fileOffset,
+                pieceLength = pieceLength
+            )
+            val ranges = if (contiguousEnd >= fileLength) {
+                emptyList()
+            } else {
+                verifiedByteRangesLocked(
+                    fileLength = fileLength,
+                    firstPiece = firstPiece,
+                    lastPiece = lastPiece,
+                    fileOffset = fileOffset,
+                    pieceLength = pieceLength
+                )
+            }
+            VerifiedProgressSnapshot(
+                contiguousVerifiedEndByte = contiguousEnd,
+                isAllVerified = false,
+                verifiedByteRanges = ranges
+            )
+        }
+    }
+
+    private fun contiguousVerifiedEndByteLocked(
+        fromByteInFile: Long,
+        fileLength: Long,
+        firstPiece: Int,
+        lastPiece: Int,
+        fileOffset: Long,
+        pieceLength: Int
+    ): Long {
         val safeFrom = fromByteInFile.coerceIn(0L, fileLength)
         if (safeFrom >= fileLength) return fileLength
 
@@ -242,9 +355,7 @@ class VerifiedPieceTracker(
         val safeLast = lastPiece.coerceIn(safeFirst, totalPieces - 1)
         val startPiece = ((fileOffset + safeFrom) / pieceLength).toInt().coerceIn(safeFirst, safeLast)
 
-        val firstMissingPiece = lock.withLock {
-            verifiedBitSet.nextClearBit(startPiece)
-        }
+        val firstMissingPiece = verifiedBitSet.nextClearBit(startPiece)
 
         if (firstMissingPiece > safeLast) {
             return fileLength
@@ -254,6 +365,33 @@ class VerifiedPieceTracker(
         }
         val contiguousEndAbsolute = firstMissingPiece.toLong() * pieceLength.toLong()
         return (contiguousEndAbsolute - fileOffset).coerceIn(safeFrom, fileLength)
+    }
+
+    private fun verifiedByteRangesLocked(
+        fileLength: Long,
+        firstPiece: Int,
+        lastPiece: Int,
+        fileOffset: Long,
+        pieceLength: Int
+    ): List<VerifiedByteRange> {
+        val safeFirst = firstPiece.coerceIn(0, totalPieces - 1)
+        val safeLast = lastPiece.coerceIn(safeFirst, totalPieces - 1)
+        val pieceLenLong = pieceLength.toLong()
+
+        val result = mutableListOf<VerifiedByteRange>()
+        var piece = verifiedBitSet.nextSetBit(safeFirst)
+        while (piece in safeFirst..safeLast) {
+            val nextClear = verifiedBitSet.nextClearBit(piece + 1)
+            val runEndExclusive = if (nextClear < 0) safeLast + 1 else minOf(nextClear, safeLast + 1)
+            val startByte = (piece.toLong() * pieceLenLong - fileOffset).coerceIn(0L, fileLength)
+            val endByte = (runEndExclusive.toLong() * pieceLenLong - fileOffset).coerceIn(startByte, fileLength)
+            if (endByte > startByte) {
+                result.add(VerifiedByteRange(startByte = startByte, endByte = endByte))
+            }
+            if (runEndExclusive > safeLast) break
+            piece = verifiedBitSet.nextSetBit(runEndExclusive)
+        }
+        return result
     }
 
     fun verifiedPieceCount(): Int {
@@ -269,3 +407,21 @@ class VerifiedPieceTracker(
         }
     }
 }
+
+/**
+ * Half-open byte range `[startByte, endByte)` within a target media file representing
+ * one or more adjacent hash-verified torrent pieces.
+ */
+data class VerifiedByteRange(
+    val startByte: Long,
+    val endByte: Long
+)
+
+/**
+ * Atomic point-in-time snapshot of verified piece progress within a target media file.
+ */
+data class VerifiedProgressSnapshot(
+    val contiguousVerifiedEndByte: Long,
+    val isAllVerified: Boolean,
+    val verifiedByteRanges: List<VerifiedByteRange>
+)
