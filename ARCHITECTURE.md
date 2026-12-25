@@ -229,11 +229,11 @@ graph TD
 * **UI Framework**:
   * **Handheld / Foldables / Tablets**: Jetpack Compose BOM `2026.12.00` with pure Material 3 1.5 (`androidx.compose.material3`, zero Material 2 dependencies).
   * **Android TV & Google TV**: Jetpack Compose for TV (`androidx.tv.material3`, `androidx.tv.foundation`).
-  * **Visual Polish**: [Haze 2.2](https://github.com/chrisbanes/haze) (`haze` + `haze-glass`) hardware-accelerated Clear Liquid Glass (`GlassStyle.clear`) on individual handheld ExoPlayer controls and `RenderEffect` backdrop blur behind modal bottom sheets on Android 12+ (API 31+), paired with clean Material 3 Top App Bars and strict Android TV GPU sandboxing.
+  * **Visual Polish**: [Haze 2.3](https://github.com/chrisbanes/haze) (`haze` + `haze-glass` + `haze-glass-material3`) hardware-accelerated Clear Liquid Glass (`GlassStyle.clear`) on individual handheld ExoPlayer controls and `RenderEffect` backdrop blur behind modal bottom sheets on Android 12+ (API 31+), paired with clean Material 3 Top App Bars and strict Android TV GPU sandboxing.
 * **Dependency Injection**: [Hilt 2.61](https://developer.android.com/training/dependency-injection/hilt-android) with `@HiltViewModel` lifecycle scoping and `kotlin-metadata-jvm` aligned to `version.ref = "kotlin"` across `:app` configurations so `hiltJavaCompile*` matches the active Kotlin compiler metadata version.
 * **Navigation**: [AndroidX Navigation 3](https://developer.android.com/jetpack/androidx/releases/navigation) Compose-first backstack with polymorphic `@Serializable` `Route` contracts.
 * **Media & Audio Subsystem**:
-  * [Media3 ExoPlayer 1.5+](https://developer.android.com/media/media3/exoplayer) with custom `LoadControl`, `RenderersFactory`, and `RemoteMediaDataSource`.
+  * [Media3 ExoPlayer 1.11.2](https://developer.android.com/media/media3/exoplayer) with custom `LoadControl`, `RenderersFactory`, and `RemoteMediaDataSource`.
   * Software Audio Fallback via [Media3 FFmpeg Decoder](https://developer.android.com/media/media3/exoplayer/customizing-playback#ffmpeg-extension).
   * [Google Cast SDK CAF](https://developers.google.com/cast) integration via `CastContext`, `SessionManager`, and `RemoteMediaClient`.
   * Custom real-time surround transcoding audio sink (`Ac3TranscodingAudioSink`).
@@ -249,7 +249,7 @@ graph TD
   * **Speculative Home Prefetch & In-Flight Request Coalescing (`YtsRepository`)**: Maintains a 3-minute in-memory page cache paired with single-flight `CompletableDeferred` coalescing. `LoginScreen` triggers `YtsRepository.prefetchHomeFirstPage(...)` on a singleton application-scoped `prefetchScope` (surviving `Route.Login` pop), allowing `HomeViewModel` to coalesce onto the in-flight request or consume the warm cache immediately and emit Page 1 progressively (`HomeUiState.Success`) before topping up subsequent pages.
   * [NanoHTTPD](https://github.com/NanoHttpd/nanohttpd) embedded micro-servers for loopback byte-range delivery and Cast LAN streaming.
 * **Cloud & Persistence**:
-  * [Room 2.6+](https://developer.android.com/training/data-storage/room) as the fast, reactive Single Source of Truth for local state.
+  * [Room 2.8.5](https://developer.android.com/training/data-storage/room) as the fast, reactive Single Source of Truth for local state.
   * [Firebase Auth](https://firebase.google.com/docs/auth) with Google Credential Manager API.
   * [Cloud Firestore](https://firebase.google.com/docs/firestore) for multi-device cloud synchronization.
   * [Firebase Cloud Messaging](https://firebase.google.com/docs/cloud-messaging) for release notifications and deep linking.
@@ -354,8 +354,8 @@ if (context.isTvDevice()) {
 }
 ```
 
-### 4.3 Haze 2.1 Clear Liquid Glass (Material 3) & Sheet Backdrop Blur Architecture
-* **Library Standard & Material 3 Bridge (`dev.chrisbanes.haze:2.1.0` + `ui/theme/HazeModifiers.kt`)**: Employs the stable Haze 2.1 modules (`haze`, `haze-glass`, and `haze-glass-material3`) across handheld surfaces via centralized helpers in `HazeModifiers.kt` (`rememberHandheldHazeState`, `hazeClearPlayerGlass`, `hazeSheetBackdropBlur`, `resolveClearPlayerGlassColors`), ensuring all glass surfaces remain formally bound to Material 3 theme tokens.
+### 4.3 Haze 2.3 Clear Liquid Glass (Material 3) & Sheet Backdrop Blur Architecture
+* **Library Standard & Material 3 Bridge (`dev.chrisbanes.haze:2.3.0` + `ui/theme/HazeModifiers.kt`)**: Employs the stable Haze 2.3 modules (`haze`, `haze-glass`, and `haze-glass-material3`) across handheld surfaces via centralized helpers in `HazeModifiers.kt` (`rememberHandheldHazeState`, `hazeClearPlayerGlass`, `hazeSheetBackdropBlur`, `resolveClearPlayerGlassColors`), ensuring all glass surfaces remain formally bound to Material 3 theme tokens.
 * **Transparent Edge-to-Edge Material 3 Top App Bars (Zero Haze, Zero Solid Scroll Fade)**: All `TopAppBar` instances across handheld and TV screens configure `TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent, scrolledContainerColor = Color.Transparent)` with zero Haze blur, zero `hazeSource` plumbing, and no opaque scroll-fade background (`topBarAlpha`), preserving seamless edge-to-edge rendering as content scrolls beneath the top bar.
 * **Per-Object Clear Liquid Glass on Handheld ExoPlayer (`hazeClearPlayerGlass`)**:
   * Applied individually to each circular action/transport button (`ControlButton` with `glassHazeState`), compact timestamp capsule, and Quick Seek / Double Tap pills in `LocalPlayerActivity` — never wrapping grouped slabs or bars so live video remains visible behind and between every control (especially on narrow portrait phones).

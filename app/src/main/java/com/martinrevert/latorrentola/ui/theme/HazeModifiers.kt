@@ -116,7 +116,7 @@ fun rememberHandheldHazeState(isTv: Boolean): HazeState? {
 }
 
 /**
- * Applies Haze 2.1 Clear Liquid Glass (`GlassStyle.clear.material3(...)`) per individual player
+ * Applies Haze 2.3 Clear Liquid Glass (`GlassStyle.clear.material3(...)`) per individual player
  * control object over live handheld video (`TextureView` + `hazeSource`), bound to Material 3
  * color scheme tokens via `haze-glass-material3`.
  *
