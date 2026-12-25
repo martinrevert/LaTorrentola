@@ -251,6 +251,7 @@ import com.martinrevert.latorrentola.network.OpenSubtitlesRepository
 import com.martinrevert.latorrentola.network.TmdbRepository
 import com.martinrevert.latorrentola.network.UserLibraryRepository
 import com.martinrevert.latorrentola.network.YtsRepository
+import com.martinrevert.latorrentola.model.torrent.TorrentDownload
 import com.martinrevert.latorrentola.service.PlaybackService
 import com.martinrevert.latorrentola.service.TorrentDownloadService
 import com.martinrevert.latorrentola.service.VerifiedTorrentHttpServer
@@ -264,6 +265,7 @@ import com.martinrevert.latorrentola.ui.components.PlaybackErrorDialog
 import com.martinrevert.latorrentola.ui.components.WatchProgressBar
 import com.martinrevert.latorrentola.ui.components.WatchProgressSlider
 import com.martinrevert.latorrentola.ui.components.formatTransferRate
+import com.martinrevert.latorrentola.ui.components.rememberCastRouteState
 import com.martinrevert.latorrentola.ui.components.isStuckPlayerError
 import com.martinrevert.latorrentola.ui.components.isObsoleteSurfaceError
 import com.martinrevert.latorrentola.ui.components.resolvePlaybackDecodingError
@@ -336,6 +338,15 @@ internal fun safeGetCastContext(context: Context): CastContext? {
         null
     }
 }
+
+internal fun isNextEpisodeAlreadyReady(
+    isCurrentItem: Boolean,
+    matchingDownload: TorrentDownload?,
+    readyIntentPresent: Boolean,
+    completedFileReadable: Boolean
+): Boolean = isCurrentItem ||
+    (matchingDownload?.state == TorrentDownloadService.STATE_COMPLETED && completedFileReadable) ||
+    (matchingDownload?.state == TorrentDownloadService.STATE_READY && readyIntentPresent)
 
 sealed class PlayerBottomSheetState {
     data class Tracks(
@@ -1163,6 +1174,9 @@ class LocalPlayerActivity : FragmentActivity() {
                         val isLoading by tvPlayerViewModel.isLoading.collectAsState()
                         val error by tvPlayerViewModel.error.collectAsState()
                         val allDownloads by torrentDownloadDao.observeAll().collectAsState(initial = emptyList())
+                        val activeBuffer by TorrentDownloadService.activeBufferState.collectAsStateWithLifecycle()
+                        val castRouteState = rememberCastRouteState()
+                        val handlingMode = remember(preferenceManager) { preferenceManager.getTorrentHandlingMode() }
 
                         val targetSeriesId = nextData?.seriesId?.takeIf { it > 0 } ?: nextEpisodeSeriesId.takeIf { it > 0 } ?: currentSeriesId
                         val targetSeriesName = nextData?.seriesName?.takeIf { it.isNotBlank() } ?: nextEpisodeSeriesName.takeIf { it.isNotBlank() } ?: mediaTitle
@@ -1188,26 +1202,29 @@ class LocalPlayerActivity : FragmentActivity() {
                             downloadedHashes = downloadedHashes,
                             allDownloads = allDownloads,
                             mediaController = mediaController,
+                            activeBuffer = activeBuffer,
+                            isCasting = castRouteState.isCasting,
+                            activeRouteName = castRouteState.activeRouteName,
+                            torrentHandlingMode = handlingMode,
                             isLoading = isLoading,
                             error = error,
                             evaluation = evaluation,
                             themeMode = themeMode,
-                            onTorrentSelected = { torrent ->
+                            onDownloadTorrent = { torrent ->
                                 lifecycleScope.launch {
                                     val matchingDownload = allDownloads.firstOrNull { it.infoHash.equals(torrent.hash, ignoreCase = true) }
                                     val displayTitle = "%s S%02dE%02d %s".format(targetSeriesName, targetSeason, targetEpisode, torrent.title)
                                     val nextEpInfo = tvPlayerViewModel.getNextEpisodeInfo(targetSeriesId, targetSeriesName, targetSeason, targetEpisode)
-                                    val started = TorrentCardActionHandler.performCardClick(
+                                    TorrentCardActionHandler.performTorrentDownloadAction(
                                         context = this@LocalPlayerActivity,
                                         releaseHash = torrent.hash,
                                         releaseTitle = displayTitle,
                                         releaseMagnetUri = torrent.magnetUrl.orEmpty(),
                                         releaseSizeBytes = torrent.sizeBytes,
                                         download = matchingDownload,
-                                        activeBuffer = TorrentDownloadService.activeBufferState.value,
+                                        activeBuffer = activeBuffer,
                                         mediaController = mediaController,
-                                        isTv = isTv,
-                                        torrentHandlingMode = preferenceManager.getTorrentHandlingMode(),
+                                        torrentHandlingMode = handlingMode,
                                         seriesId = targetSeriesId,
                                         seasonNumber = targetSeason,
                                         episodeNumber = targetEpisode,
@@ -1220,7 +1237,43 @@ class LocalPlayerActivity : FragmentActivity() {
                                         },
                                         onDownloadStarted = {}
                                     )
-                                    if (started) {
+                                }
+                            },
+                            onTorrentSelected = { torrent ->
+                                lifecycleScope.launch {
+                                    val matchingDownload = allDownloads.firstOrNull { it.infoHash.equals(torrent.hash, ignoreCase = true) }
+                                    val displayTitle = "%s S%02dE%02d %s".format(targetSeriesName, targetSeason, targetEpisode, torrent.title)
+                                    val nextEpInfo = tvPlayerViewModel.getNextEpisodeInfo(targetSeriesId, targetSeriesName, targetSeason, targetEpisode)
+                                    val started = TorrentCardActionHandler.performVideoPlayAction(
+                                        context = this@LocalPlayerActivity,
+                                        releaseHash = torrent.hash,
+                                        releaseTitle = displayTitle,
+                                        releaseMagnetUri = torrent.magnetUrl.orEmpty(),
+                                        releaseSizeBytes = torrent.sizeBytes,
+                                        download = matchingDownload,
+                                        activeBuffer = activeBuffer,
+                                        mediaController = mediaController,
+                                        torrentHandlingMode = handlingMode,
+                                        isCasting = castRouteState.isCasting,
+                                        seriesId = targetSeriesId,
+                                        seasonNumber = targetSeason,
+                                        episodeNumber = targetEpisode,
+                                        nextEpisodeInfo = nextEpInfo,
+                                        imdbId = currentImdbId,
+                                        onInsufficientStorage = { available, required ->
+                                            showNextEpisodeDialog = false
+                                            reopenNextEpisodeOnStorageDismiss = true
+                                            insufficientStorageData = Pair(available, required)
+                                        },
+                                        onDownloadStarted = {}
+                                    )
+                                    val curMedia = mediaController?.currentMediaItem
+                                    val curHash = curMedia?.mediaMetadata?.extras?.getString(EXTRA_INFO_HASH).orEmpty()
+                                    val isCurrentItem = torrent.hash.isNotBlank() && (
+                                        curHash.equals(torrent.hash, ignoreCase = true) ||
+                                        curMedia?.mediaId.orEmpty().contains(torrent.hash, ignoreCase = true)
+                                    )
+                                    if (started && !isCurrentItem) {
                                         try {
                                             mediaController?.stop()
                                             mediaController?.clearMediaItems()
@@ -1230,9 +1283,16 @@ class LocalPlayerActivity : FragmentActivity() {
                                             Log.w(TAG, "Error cleaning up player before buffering next episode: ${e.message}")
                                         }
                                     }
-                                    val isAlreadyReady = matchingDownload?.progressPercent == 100 ||
-                                        (matchingDownload?.mediaPath?.let { File(it) }?.takeIf { it.isFile && it.canRead() } != null) ||
-                                        (torrent.hash.isNotBlank() && TorrentDownloadService.getReadyPlayerIntent(torrent.hash) != null)
+                                    val completedFileReadable = matchingDownload?.mediaPath?.let(::File)
+                                        ?.takeIf { it.isFile && it.canRead() } != null
+                                    val readyIntentPresent = torrent.hash.isNotBlank() &&
+                                        TorrentDownloadService.getReadyPlayerIntent(torrent.hash) != null
+                                    val isAlreadyReady = isNextEpisodeAlreadyReady(
+                                        isCurrentItem = isCurrentItem,
+                                        matchingDownload = matchingDownload,
+                                        readyIntentPresent = readyIntentPresent,
+                                        completedFileReadable = completedFileReadable
+                                    )
                                     if (started && isAlreadyReady) {
                                         showNextEpisodeDialog = false
                                     }

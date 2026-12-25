@@ -8,6 +8,7 @@ import android.os.StatFs
 import androidx.core.content.ContextCompat
 import com.martinrevert.latorrentola.model.torrent.TorrentHandlingMode
 import com.martinrevert.latorrentola.network.UserLibraryRepository
+import com.martinrevert.latorrentola.service.TorrentBufferState
 import com.martinrevert.latorrentola.service.TorrentDownloadService
 import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
@@ -114,12 +115,15 @@ object TorrentLaunchHelper {
         episodeNumber: Int = 0,
         movieId: Int = 0,
         posterUrl: String? = null,
-        imdbId: String? = null
+        imdbId: String? = null,
+        autoOpenPlayer: Boolean = true
     ) {
         val hash = TorrentDownloadService.parseHexInfoHash(magnetUri)
-        if (!hash.isNullOrBlank()) {
+        if (!hash.isNullOrBlank() &&
+            !TorrentDownloadService.activeBufferState.value?.infoHash.equals(hash, ignoreCase = true)
+        ) {
             TorrentDownloadService.updateBufferState(
-                com.martinrevert.latorrentola.service.TorrentBufferState(
+                TorrentBufferState(
                     infoHash = hash,
                     title = title,
                     state = TorrentDownloadService.STATE_BUFFERING,
@@ -136,6 +140,7 @@ object TorrentLaunchHelper {
             putExtra(TorrentDownloadService.EXTRA_MAGNET_URI, magnetUri)
             putExtra(TorrentDownloadService.EXTRA_TITLE, title)
             putExtra(TorrentDownloadService.EXTRA_CAST_WHEN_READY, castWhenReady)
+            putExtra(TorrentDownloadService.EXTRA_AUTO_OPEN_PLAYER, autoOpenPlayer)
             putExtra(TorrentDownloadService.EXTRA_SERIES_ID, seriesId)
             putExtra(TorrentDownloadService.EXTRA_SEASON_NUMBER, seasonNumber)
             putExtra(TorrentDownloadService.EXTRA_EPISODE_NUMBER, episodeNumber)
@@ -184,7 +189,9 @@ object TorrentLaunchHelper {
         posterUrl: String? = null,
         requiredSizeBytes: Long? = null,
         userLibraryRepository: UserLibraryRepository? = null,
-        imdbId: String? = null
+        imdbId: String? = null,
+        autoOpenPlayer: Boolean = true,
+        castWhenReady: Boolean = false
     ): TorrentLaunchResult {
         @Suppress("DEPRECATION")
         if (mode == TorrentHandlingMode.LOCAL_PLAYBACK || mode == TorrentHandlingMode.CHROMECAST) {
@@ -257,14 +264,15 @@ object TorrentLaunchHelper {
                     context = context,
                     magnetUri = magnetUri,
                     title = title,
-                    castWhenReady = false,
+                    castWhenReady = castWhenReady,
                     nextEpisodeInfo = nextEpisodeInfo,
                     seriesId = seriesId,
                     seasonNumber = seasonNumber,
                     episodeNumber = episodeNumber,
                     movieId = movieId,
                     posterUrl = posterUrl,
-                    imdbId = imdbId
+                    imdbId = imdbId,
+                    autoOpenPlayer = autoOpenPlayer
                 )
                 TorrentLaunchResult.Started
             }

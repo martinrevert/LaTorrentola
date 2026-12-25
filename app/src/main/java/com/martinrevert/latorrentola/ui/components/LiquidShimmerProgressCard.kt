@@ -2,6 +2,7 @@
 
 package com.martinrevert.latorrentola.ui.components
 
+import android.content.res.Configuration
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -14,35 +15,29 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudDone
-import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -58,18 +53,24 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.media3.session.MediaController
 import androidx.tv.material3.ClickableSurfaceDefaults
+import androidx.tv.material3.MaterialTheme as TvMaterialTheme
 import androidx.tv.material3.Surface as TvSurface
+import androidx.tv.material3.SurfaceDefaults as TvSurfaceDefaults
 import com.martinrevert.latorrentola.R
 import com.martinrevert.latorrentola.model.EZTV.EztvTorrent
 import com.martinrevert.latorrentola.model.EZTV.downloadInfoHash
-import com.martinrevert.latorrentola.model.torrent.PlaybackCompatibility
-import com.martinrevert.latorrentola.model.torrent.TorrentDownload
-import com.martinrevert.latorrentola.model.torrent.TorrentRelease
 import com.martinrevert.latorrentola.model.YTS.Movie
 import com.martinrevert.latorrentola.model.YTS.Torrent
+import com.martinrevert.latorrentola.model.torrent.PlaybackCompatibility
+import com.martinrevert.latorrentola.model.torrent.TorrentDownload
+import com.martinrevert.latorrentola.model.torrent.TorrentHandlingMode
+import com.martinrevert.latorrentola.model.torrent.TorrentRelease
+import com.martinrevert.latorrentola.model.torrent.VideoQualityGroup
+import com.martinrevert.latorrentola.service.TorrentBufferState
 import com.martinrevert.latorrentola.service.TorrentDownloadService
 import com.martinrevert.latorrentola.ui.theme.LaTorrentolaTheme
 import com.martinrevert.latorrentola.ui.theme.TvLaTorrentolaTheme
@@ -78,6 +79,7 @@ import com.martinrevert.latorrentola.utils.MediaControllerHelper
 import com.martinrevert.latorrentola.utils.PreferenceManager
 import com.martinrevert.latorrentola.utils.TorrentCardAction
 import com.martinrevert.latorrentola.utils.TorrentCardActionHandler
+import com.martinrevert.latorrentola.utils.TorrentCardVisualState
 import com.martinrevert.latorrentola.utils.isTvDevice
 import java.util.Locale
 
@@ -95,25 +97,28 @@ fun formatTransferRate(bytesPerSec: Long): String {
 
 /**
  * Reusable surface container providing a real-time "Liquid Shimmer Fill & Glowing Edge"
- * visual progress indicator. Retains cards and interactive elements visually responsive
- * while background buffering or torrent pieces are acquired.
+ * visual progress indicator. When [onClick] is `null`, the outer container is non-clickable
+ * so explicit inner action buttons receive direct touch and Android TV D-pad focus.
  */
 @Composable
 fun LiquidShimmerProgressSurface(
     progress: Float,
     isActive: Boolean,
-    onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    onClick: (() -> Unit)? = null,
     onLongClick: (() -> Unit)? = null,
     shape: Shape = MaterialTheme.shapes.medium,
     containerColor: Color? = null,
+    activeBorder: BorderStroke? = null,
+    isHighlighted: Boolean = false,
     focusRequester: FocusRequester? = null,
     enabled: Boolean = true,
     themeMode: Int? = null,
+    isTvOverride: Boolean? = null,
     content: @Composable BoxScope.() -> Unit
 ) {
     val context = LocalContext.current
-    val isTv = remember(context) { context.isTvDevice() }
+    val isTv = isTvOverride ?: remember(context) { context.isTvDevice() }
     val effectiveThemeMode = remember(context, themeMode) {
         themeMode ?: PreferenceManager(context).getTheme()
     }
@@ -144,25 +149,18 @@ fun LiquidShimmerProgressSurface(
         label = "shimmerTranslate"
     )
 
-    val surfaceContainerColor = containerColor ?: MaterialTheme.colorScheme.surfaceContainerLow
-    val outlineBorderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
-    val primaryColor = MaterialTheme.colorScheme.primary
-    val primaryContainerColor = MaterialTheme.colorScheme.primaryContainer
-
-    val internalContent: @Composable () -> Unit = {
+    val internalContent: @Composable (Color, Color) -> Unit = { primaryColor, primaryContainerColor ->
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(shape)
         ) {
-            // Liquid shimmer background fill
             if (isActive && animatedProgress > 0.005f) {
                 Box(
                     modifier = Modifier
                         .matchParentSize()
                         .clip(shape)
                 ) {
-                    // Base liquid fill (animates left-to-right with high-contrast gradient)
                     Box(
                         modifier = Modifier
                             .fillMaxHeight()
@@ -178,7 +176,6 @@ fun LiquidShimmerProgressSurface(
                             )
                     )
 
-                    // Infinite wave shimmer overlay sweeping across the full card width
                     val shimmerBrush = Brush.linearGradient(
                         colors = listOf(
                             Color.Transparent,
@@ -196,7 +193,6 @@ fun LiquidShimmerProgressSurface(
                             .background(shimmerBrush)
                     )
 
-                    // Glowing leading edge while actively filling
                     if (animatedProgress in 0.01f..0.99f) {
                         Box(
                             modifier = Modifier
@@ -223,85 +219,168 @@ fun LiquidShimmerProgressSurface(
                 }
             }
 
-            // Foreground content
             content()
         }
     }
 
     if (isTv) {
         TvLaTorrentolaTheme(themeMode = effectiveThemeMode) {
-            val interactionSource = remember { MutableInteractionSource() }
-            TvSurface(
-                onClick = onClick,
-                onLongClick = onLongClick,
-                enabled = enabled,
-                scale = ClickableSurfaceDefaults.scale(focusedScale = 1.01f),
-                shape = ClickableSurfaceDefaults.shape(shape),
-                colors = ClickableSurfaceDefaults.colors(
-                    containerColor = surfaceContainerColor,
-                    focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                    contentColor = MaterialTheme.colorScheme.onSurface,
-                    focusedContentColor = MaterialTheme.colorScheme.onSurface
-                ),
-                interactionSource = interactionSource,
-                modifier = modifier
-                    .fillMaxWidth()
-                    .border(width = 1.dp, color = outlineBorderColor, shape = shape)
-                    .tvDpadLongClickable(onLongClick)
-                    .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
-            ) {
-                internalContent()
+            val surfaceContainerColor = containerColor ?: MaterialTheme.colorScheme.surfaceContainerLow
+            val outlineBorderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+            val primaryColor = TvMaterialTheme.colorScheme.primary
+            val primaryContainerColor = TvMaterialTheme.colorScheme.primaryContainer
+            val effectiveBorder = activeBorder ?: if (isHighlighted) {
+                BorderStroke(width = 2.dp, color = primaryColor)
+            } else {
+                BorderStroke(width = 1.dp, color = outlineBorderColor)
+            }
+            if (onClick == null) {
+                TvSurface(
+                    shape = shape,
+                    colors = TvSurfaceDefaults.colors(
+                        containerColor = surfaceContainerColor,
+                        contentColor = TvMaterialTheme.colorScheme.onSurface
+                    ),
+                    modifier = modifier
+                        .fillMaxWidth()
+                        .border(border = effectiveBorder, shape = shape)
+                ) {
+                    internalContent(primaryColor, primaryContainerColor)
+                }
+            } else {
+                val interactionSource = remember { MutableInteractionSource() }
+                TvSurface(
+                    onClick = onClick,
+                    onLongClick = onLongClick,
+                    enabled = enabled,
+                    scale = ClickableSurfaceDefaults.scale(focusedScale = 1.01f),
+                    shape = ClickableSurfaceDefaults.shape(shape),
+                    colors = ClickableSurfaceDefaults.colors(
+                        containerColor = surfaceContainerColor,
+                        focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        contentColor = TvMaterialTheme.colorScheme.onSurface,
+                        focusedContentColor = TvMaterialTheme.colorScheme.onSurface
+                    ),
+                    interactionSource = interactionSource,
+                    modifier = modifier
+                        .fillMaxWidth()
+                        .border(border = effectiveBorder, shape = shape)
+                        .tvDpadLongClickable(onLongClick)
+                        .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+                ) {
+                    internalContent(primaryColor, primaryContainerColor)
+                }
             }
         }
     } else {
         LaTorrentolaTheme(themeMode = effectiveThemeMode) {
+            val surfaceContainerColor = containerColor ?: MaterialTheme.colorScheme.surfaceContainerLow
+            val outlineBorderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+            val primaryColor = MaterialTheme.colorScheme.primary
+            val primaryContainerColor = MaterialTheme.colorScheme.primaryContainer
+            val effectiveBorder = activeBorder ?: if (isHighlighted) {
+                BorderStroke(width = 2.dp, color = primaryColor)
+            } else {
+                BorderStroke(width = 1.dp, color = outlineBorderColor)
+            }
             Card(
                 shape = shape,
-                border = BorderStroke(width = 1.dp, color = outlineBorderColor),
+                border = effectiveBorder,
                 colors = CardDefaults.cardColors(
                     containerColor = surfaceContainerColor,
                     contentColor = MaterialTheme.colorScheme.onSurface
                 ),
                 modifier = modifier
                     .fillMaxWidth()
-                    .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
-                    .adaptiveLongClickable(onClick = onClick, onLongClick = onLongClick, enabled = enabled)
-                    .focusHighlight(shape = shape)
+                    .then(
+                        if (onClick != null) {
+                            Modifier
+                                .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+                                .adaptiveLongClickable(onClick = onClick, onLongClick = onLongClick, enabled = enabled)
+                                .focusHighlight(shape = shape)
+                        } else {
+                            Modifier
+                        }
+                    )
             ) {
-                internalContent()
+                internalContent(primaryColor, primaryContainerColor)
             }
         }
     }
 }
 
 /**
- * Redesigned movie release card displaying sanitized release metadata and real-time
- * liquid shimmer progress until the startup buffer is 100% verified.
+ * Legacy YTS movie release card displaying sanitized release metadata, liquid shimmer progress,
+ * optional dual Player/Torrent status rows, and unified icon-only action buttons.
  */
 @Composable
 fun MovieTorrentShimmerCard(
     movie: Movie,
     torrent: Torrent,
     isDownloaded: Boolean,
-    onClick: () -> Unit,
+    onClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
     onLongClick: (() -> Unit)? = null,
     containerColor: Color? = null,
     focusRequester: FocusRequester? = null,
-    themeMode: Int? = null
+    focusUpTarget: FocusRequester? = null,
+    themeMode: Int? = null,
+    download: TorrentDownload? = null,
+    mediaController: MediaController? = null,
+    activeBuffer: TorrentBufferState? = TorrentDownloadService.activeBufferState.collectAsStateWithLifecycle().value,
+    isCasting: Boolean = false,
+    activeRouteName: String = "",
+    torrentHandlingMode: TorrentHandlingMode = TorrentHandlingMode.LOCAL_PLAYBACK,
+    onPlayClick: (() -> Unit)? = null,
+    onDownloadClick: (() -> Unit)? = null,
+    onDeleteClick: (() -> Unit)? = null
 ) {
-    val activeBuffer by TorrentDownloadService.activeBufferState.collectAsState()
+    val context = LocalContext.current
+    val isTv = remember(context) { context.isTvDevice() }
+    val playbackTick = MediaControllerHelper.rememberPlaybackTick(mediaController)
     val torrentHash = torrent.hash.orEmpty()
-    val isActive = remember(activeBuffer, torrentHash) {
-        torrentHash.isNotBlank() && activeBuffer?.infoHash.equals(torrentHash, ignoreCase = true)
+
+    val visualState = remember(
+        torrentHash,
+        torrent.seeds,
+        torrent.peers,
+        download,
+        activeBuffer,
+        playbackTick,
+        mediaController?.isPlaying,
+        mediaController?.playbackState,
+        mediaController?.currentMediaItem,
+        mediaController?.currentMediaItem?.mediaId
+    ) {
+        TorrentCardActionHandler.resolveVisualState(
+            releaseHash = torrentHash,
+            releaseSeeds = torrent.seeds ?: 0,
+            releasePeers = torrent.peers ?: 0,
+            download = download,
+            activeBuffer = activeBuffer,
+            mediaController = mediaController
+        )
     }
 
-    val readyProgress = when {
-        isActive -> activeBuffer?.readyProgress ?: 0f
-        isDownloaded -> 1.0f
-        else -> 0f
+    val statusSnapshot = remember(
+        download,
+        activeBuffer,
+        torrentHash,
+        visualState.isCurrentPlayerItem,
+        visualState.isPlaying,
+        isCasting,
+        activeRouteName
+    ) {
+        TorrentCardStatusResolver.resolve(
+            download = download,
+            activeBuffer = activeBuffer,
+            releaseHash = torrentHash,
+            isCurrentPlayerItem = visualState.isCurrentPlayerItem,
+            isPlaying = visualState.isPlaying,
+            isCasting = isCasting,
+            activeRouteName = activeRouteName
+        )
     }
-    val downloadSpeed = if (isActive) activeBuffer?.downloadSpeedBytes ?: 0L else 0L
 
     val codecLabel = listOfNotNull(
         torrent.videoCodec?.uppercase()?.takeIf { it.isNotBlank() },
@@ -321,30 +400,28 @@ fun MovieTorrentShimmerCard(
         }
     }
 
+    val isConstrainedWidth = LocalConfiguration.current.screenWidthDp < 360
+    val isExternalMode = torrentHandlingMode == TorrentHandlingMode.EXTERNAL_CLIENT
+
     LiquidShimmerProgressSurface(
-        progress = readyProgress,
-        isActive = isActive,
-        onClick = onClick,
-        onLongClick = onLongClick,
+        progress = if (visualState.isDownloaded) 1.0f else visualState.readyProgress,
+        isActive = visualState.isActive,
+        onClick = null,
         containerColor = containerColor,
-        focusRequester = focusRequester,
+        isHighlighted = visualState.isCurrentPlayerItem,
         themeMode = themeMode,
         modifier = modifier
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+                .padding(
+                    horizontal = if (isConstrainedWidth) 12.dp else 16.dp,
+                    vertical = if (isConstrainedWidth) 10.dp else 12.dp
+                ),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(end = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                // Title
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
                     text = movie.title ?: stringResource(R.string.torrent_download_title),
                     style = MaterialTheme.typography.titleMedium,
@@ -354,7 +431,6 @@ fun MovieTorrentShimmerCard(
                     overflow = TextOverflow.Ellipsis
                 )
 
-                // Quality & codec line
                 Text(
                     text = releaseDetails.ifBlank { torrent.quality ?: "" },
                     style = MaterialTheme.typography.bodyMedium,
@@ -363,106 +439,143 @@ fun MovieTorrentShimmerCard(
                     overflow = TextOverflow.Ellipsis
                 )
 
-                // Status line: size, seeds or live transfer progress
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (!torrent.size.isNullOrBlank()) {
-                        Text(
-                            text = torrent.size,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                CompactTorrentMetaRow(
+                    formattedSize = torrent.size.orEmpty(),
+                    seeds = visualState.seeds,
+                    speedBytes = visualState.downloadSpeedBytes,
+                    hasLocalState = visualState.hasLocalState,
+                    isCloudDownloaded = isDownloaded && !visualState.hasLocalState
+                )
+            }
 
-                    if (isActive) {
-                        Text(
-                            text = "${(readyProgress * 100).toInt()}% · ${formatTransferRate(downloadSpeed)}",
-                            style = MaterialTheme.typography.bodySmall,
-                            fontWeight = FontWeight.Medium,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    } else {
-                        Text(
-                            text = stringResource(R.string.torrent_seeds_count, torrent.seeds ?: 0),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
+            if (statusSnapshot != null) {
+                TorrentStatusRows(status = statusSnapshot, isTv = isTv)
+                if (!visualState.isDownloaded) {
+                    LinearProgressIndicator(
+                        progress = { (statusSnapshot.progressPercent / 100f).coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth(),
+                        color = if (isTv) TvMaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.primary,
+                        trackColor = if (isTv) TvMaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.surfaceVariant
+                    )
                 }
             }
 
-            // Action / download state badge
-            Icon(
-                imageVector = when {
-                    isActive -> Icons.Default.Download
-                    isDownloaded -> Icons.Default.CloudDone
-                    else -> Icons.Default.PlayArrow
-                },
-                contentDescription = if (isActive) {
-                    stringResource(R.string.tv_download_torrent_desc)
-                } else if (isDownloaded) {
-                    stringResource(R.string.downloaded_desc)
-                } else {
-                    stringResource(R.string.play_desc)
-                },
-                tint = MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.size(28.dp)
+            TorrentActionButtonsRow(
+                isTv = isTv,
+                isExternalMode = isExternalMode,
+                hasLocalState = visualState.hasLocalState,
+                isCurrentPlayerItem = visualState.isCurrentPlayerItem,
+                isPlaying = visualState.isPlaying,
+                isCasting = isCasting,
+                isPlayable = visualState.isReady || visualState.isDownloaded,
+                isCompleted = visualState.isDownloaded,
+                isDownloading = visualState.isDownloading,
+                isPausedOrFailed = visualState.isPausedDownload || visualState.isFailedDownload,
+                canDelete = visualState.canDelete || (isDownloaded && (onDeleteClick != null || onLongClick != null)),
+                onPlayClick = onPlayClick ?: onClick,
+                onDownloadClick = onDownloadClick ?: onClick,
+                onDeleteClick = onDeleteClick ?: onLongClick,
+                firstActionFocusRequester = focusRequester,
+                focusUpTarget = focusUpTarget
             )
         }
     }
 }
 
 /**
- * TV Episode release card with real-time liquid shimmer fill during startup buffering.
+ * Legacy EZTV Episode release card with real-time liquid shimmer fill, optional dual
+ * Player/Torrent status rows, and unified icon-only action buttons.
  */
 @Composable
 fun EpisodeTorrentShimmerCard(
     torrent: EztvTorrent,
     isDownloaded: Boolean,
-    onClick: () -> Unit,
+    onClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
     onLongClick: (() -> Unit)? = null,
     containerColor: Color? = null,
     focusRequester: FocusRequester? = null,
-    themeMode: Int? = null
+    focusUpTarget: FocusRequester? = null,
+    themeMode: Int? = null,
+    download: TorrentDownload? = null,
+    mediaController: MediaController? = null,
+    activeBuffer: TorrentBufferState? = TorrentDownloadService.activeBufferState.collectAsStateWithLifecycle().value,
+    isCasting: Boolean = false,
+    activeRouteName: String = "",
+    torrentHandlingMode: TorrentHandlingMode = TorrentHandlingMode.LOCAL_PLAYBACK,
+    onPlayClick: (() -> Unit)? = null,
+    onDownloadClick: (() -> Unit)? = null,
+    onDeleteClick: (() -> Unit)? = null
 ) {
-    val activeBuffer by TorrentDownloadService.activeBufferState.collectAsState()
+    val context = LocalContext.current
+    val isTv = remember(context) { context.isTvDevice() }
+    val playbackTick = MediaControllerHelper.rememberPlaybackTick(mediaController)
     val torrentHash = torrent.downloadInfoHash().orEmpty()
-    val isActive = remember(activeBuffer, torrentHash) {
-        torrentHash.isNotBlank() && activeBuffer?.infoHash.equals(torrentHash, ignoreCase = true)
+
+    val visualState = remember(
+        torrentHash,
+        torrent.seeds,
+        torrent.peers,
+        download,
+        activeBuffer,
+        playbackTick,
+        mediaController?.isPlaying,
+        mediaController?.playbackState,
+        mediaController?.currentMediaItem,
+        mediaController?.currentMediaItem?.mediaId
+    ) {
+        TorrentCardActionHandler.resolveVisualState(
+            releaseHash = torrentHash,
+            releaseSeeds = torrent.seeds,
+            releasePeers = torrent.peers,
+            download = download,
+            activeBuffer = activeBuffer,
+            mediaController = mediaController
+        )
     }
 
-    val readyProgress = when {
-        isActive -> activeBuffer?.readyProgress ?: 0f
-        isDownloaded -> 1.0f
-        else -> 0f
+    val statusSnapshot = remember(
+        download,
+        activeBuffer,
+        torrentHash,
+        visualState.isCurrentPlayerItem,
+        visualState.isPlaying,
+        isCasting,
+        activeRouteName
+    ) {
+        TorrentCardStatusResolver.resolve(
+            download = download,
+            activeBuffer = activeBuffer,
+            releaseHash = torrentHash,
+            isCurrentPlayerItem = visualState.isCurrentPlayerItem,
+            isPlaying = visualState.isPlaying,
+            isCasting = isCasting,
+            activeRouteName = activeRouteName
+        )
     }
-    val downloadSpeed = if (isActive) activeBuffer?.downloadSpeedBytes ?: 0L else 0L
+
+    val isConstrainedWidth = LocalConfiguration.current.screenWidthDp < 360
+    val isExternalMode = torrentHandlingMode == TorrentHandlingMode.EXTERNAL_CLIENT
 
     LiquidShimmerProgressSurface(
-        progress = readyProgress,
-        isActive = isActive,
-        onClick = onClick,
-        onLongClick = onLongClick,
+        progress = if (visualState.isDownloaded) 1.0f else visualState.readyProgress,
+        isActive = visualState.isActive,
+        onClick = null,
         containerColor = containerColor,
-        focusRequester = focusRequester,
+        isHighlighted = visualState.isCurrentPlayerItem,
         themeMode = themeMode,
         modifier = modifier
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+                .padding(
+                    horizontal = if (isConstrainedWidth) 12.dp else 16.dp,
+                    vertical = if (isConstrainedWidth) 10.dp else 12.dp
+                ),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(end = 12.dp)
-            ) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
                     text = torrent.title,
                     style = MaterialTheme.typography.titleMedium,
@@ -471,49 +584,45 @@ fun EpisodeTorrentShimmerCard(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
-                Spacer(Modifier.height(4.dp))
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (torrent.formattedSize.isNotBlank()) {
-                        Text(
-                            text = torrent.formattedSize,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
 
-                    if (isActive) {
-                        Text(
-                            text = "${(readyProgress * 100).toInt()}% · ${formatTransferRate(downloadSpeed)}",
-                            style = MaterialTheme.typography.bodySmall,
-                            fontWeight = FontWeight.Medium,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    } else {
-                        Text(
-                            text = stringResource(R.string.torrent_seeds_count, torrent.seeds),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
+                CompactTorrentMetaRow(
+                    formattedSize = torrent.formattedSize,
+                    seeds = visualState.seeds,
+                    speedBytes = visualState.downloadSpeedBytes,
+                    hasLocalState = visualState.hasLocalState,
+                    isCloudDownloaded = isDownloaded && !visualState.hasLocalState
+                )
+            }
+
+            if (statusSnapshot != null) {
+                TorrentStatusRows(status = statusSnapshot, isTv = isTv)
+                if (!visualState.isDownloaded) {
+                    LinearProgressIndicator(
+                        progress = { (statusSnapshot.progressPercent / 100f).coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth(),
+                        color = if (isTv) TvMaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.primary,
+                        trackColor = if (isTv) TvMaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.surfaceVariant
+                    )
                 }
             }
 
-            Icon(
-                imageVector = when {
-                    isActive -> Icons.Default.Download
-                    isDownloaded -> Icons.Default.CloudDone
-                    else -> Icons.Default.Download
-                },
-                contentDescription = if (isDownloaded && !isActive) {
-                    stringResource(R.string.tv_episode_downloaded)
-                } else {
-                    stringResource(R.string.tv_download_torrent_desc)
-                },
-                tint = MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.size(28.dp)
+            TorrentActionButtonsRow(
+                isTv = isTv,
+                isExternalMode = isExternalMode,
+                hasLocalState = visualState.hasLocalState,
+                isCurrentPlayerItem = visualState.isCurrentPlayerItem,
+                isPlaying = visualState.isPlaying,
+                isCasting = isCasting,
+                isPlayable = visualState.isReady || visualState.isDownloaded,
+                isCompleted = visualState.isDownloaded,
+                isDownloading = visualState.isDownloading,
+                isPausedOrFailed = visualState.isPausedDownload || visualState.isFailedDownload,
+                canDelete = visualState.canDelete || (isDownloaded && (onDeleteClick != null || onLongClick != null)),
+                onPlayClick = onPlayClick ?: onClick,
+                onDownloadClick = onDownloadClick ?: onClick,
+                onDeleteClick = onDeleteClick ?: onLongClick,
+                firstActionFocusRequester = focusRequester,
+                focusUpTarget = focusUpTarget
             )
         }
     }
@@ -521,26 +630,39 @@ fun EpisodeTorrentShimmerCard(
 
 /**
  * Unified torrent release card supporting YTS, EZTV, and Torrentio releases.
- * Displays source, audio codec badges, hardware compatibility warnings, file size, and live liquid shimmer buffering.
+ * Displays source/codec badges, compatibility warnings, dual Player/Torrent status rows
+ * when local state exists, live liquid shimmer buffering, and unified icon-only action buttons.
  */
 @Composable
 fun TorrentReleaseShimmerCard(
     release: TorrentRelease,
     isDownloaded: Boolean,
-    onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    onClick: (() -> Unit)? = null,
     onLongClick: (() -> Unit)? = null,
     containerColor: Color? = null,
     focusRequester: FocusRequester? = null,
+    focusUpTarget: FocusRequester? = null,
     themeMode: Int? = null,
     download: TorrentDownload? = null,
-    mediaController: MediaController? = null
+    mediaController: MediaController? = null,
+    activeBuffer: TorrentBufferState? = TorrentDownloadService.activeBufferState.collectAsStateWithLifecycle().value,
+    isCasting: Boolean = false,
+    activeRouteName: String = "",
+    torrentHandlingMode: TorrentHandlingMode = TorrentHandlingMode.LOCAL_PLAYBACK,
+    onPlayClick: (() -> Unit)? = null,
+    onDownloadClick: (() -> Unit)? = null,
+    onDeleteClick: (() -> Unit)? = null
 ) {
-    val activeBuffer by TorrentDownloadService.activeBufferState.collectAsState()
+    val context = LocalContext.current
+    val isTv = remember(context) { context.isTvDevice() }
     val playbackTick = MediaControllerHelper.rememberPlaybackTick(mediaController)
     val torrentHash = release.hash
+
     val visualState = remember(
         torrentHash,
+        release.seeds,
+        release.peers,
         download,
         activeBuffer,
         playbackTick,
@@ -559,42 +681,91 @@ fun TorrentReleaseShimmerCard(
         )
     }
 
-    val isActive = visualState.isActive
-    val hasIncompleteLocalTransfer = (download != null && !visualState.isDownloaded) || (isActive && !visualState.isDownloaded)
-    val isFullyDownloaded = visualState.isDownloaded || (isDownloaded && !hasIncompleteLocalTransfer)
-    val readyProgress = if (isFullyDownloaded) 1.0f else visualState.readyProgress
-    val downloadSpeed = visualState.downloadSpeedBytes
-    val seeds = visualState.seeds
+    val statusSnapshot = remember(
+        download,
+        activeBuffer,
+        torrentHash,
+        visualState.isCurrentPlayerItem,
+        visualState.isPlaying,
+        isCasting,
+        activeRouteName
+    ) {
+        TorrentCardStatusResolver.resolve(
+            download = download,
+            activeBuffer = activeBuffer,
+            releaseHash = torrentHash,
+            isCurrentPlayerItem = visualState.isCurrentPlayerItem,
+            isPlaying = visualState.isPlaying,
+            isCasting = isCasting,
+            activeRouteName = activeRouteName
+        )
+    }
 
+    TorrentReleaseShimmerCardContent(
+        release = release,
+        isDownloaded = isDownloaded,
+        visualState = visualState,
+        statusSnapshot = statusSnapshot,
+        isTv = isTv,
+        isCasting = isCasting,
+        isExternalMode = torrentHandlingMode == TorrentHandlingMode.EXTERNAL_CLIENT,
+        themeMode = themeMode,
+        containerColor = containerColor,
+        onPlayClick = onPlayClick ?: onClick,
+        onDownloadClick = onDownloadClick ?: onClick,
+        onDeleteClick = onDeleteClick ?: onLongClick,
+        focusRequester = focusRequester,
+        focusUpTarget = focusUpTarget,
+        modifier = modifier
+    )
+}
+
+/**
+ * Stateless presentation body for [TorrentReleaseShimmerCard], shared with previews.
+ */
+@Composable
+internal fun TorrentReleaseShimmerCardContent(
+    release: TorrentRelease,
+    isDownloaded: Boolean,
+    visualState: TorrentCardVisualState,
+    statusSnapshot: TorrentCardStatusSnapshot?,
+    isTv: Boolean,
+    isCasting: Boolean,
+    isExternalMode: Boolean,
+    onPlayClick: (() -> Unit)?,
+    onDownloadClick: (() -> Unit)?,
+    onDeleteClick: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+    themeMode: Int? = null,
+    containerColor: Color? = null,
+    focusRequester: FocusRequester? = null,
+    focusUpTarget: FocusRequester? = null
+) {
     val isConstrainedWidth = LocalConfiguration.current.screenWidthDp < 360
+    val primaryColor = if (isTv) TvMaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.primary
+    val shimmerProgress = if (visualState.isDownloaded) 1.0f else visualState.readyProgress
+    val showCloudDownloadedBadge = isDownloaded && !visualState.hasLocalState
 
     LiquidShimmerProgressSurface(
-        progress = readyProgress,
-        isActive = isActive,
-        onClick = onClick,
-        onLongClick = if (visualState.canDelete || isDownloaded) onLongClick else null,
+        progress = shimmerProgress,
+        isActive = visualState.isActive,
+        onClick = null,
         containerColor = containerColor,
-        focusRequester = focusRequester,
+        isHighlighted = visualState.isCurrentPlayerItem,
         themeMode = themeMode,
+        isTvOverride = isTv,
         modifier = modifier
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(
                     horizontal = if (isConstrainedWidth) 12.dp else 16.dp,
                     vertical = if (isConstrainedWidth) 10.dp else 12.dp
                 ),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(end = if (isConstrainedWidth) 8.dp else 12.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                // Title
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
                     text = release.title,
                     style = MaterialTheme.typography.titleMedium,
@@ -604,13 +775,11 @@ fun TorrentReleaseShimmerCard(
                     overflow = TextOverflow.Ellipsis
                 )
 
-                // Badges row: Provider • Resolution • Video Codec • Audio Codec (Adaptive FlowRow)
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    // Source badge (e.g. YTS, EZTV, 1337x, etc.)
                     Text(
                         text = release.provider,
                         style = MaterialTheme.typography.labelSmall,
@@ -624,7 +793,6 @@ fun TorrentReleaseShimmerCard(
                             .padding(horizontal = 6.dp, vertical = 2.dp)
                     )
 
-                    // Resolution badge
                     if (release.resolutionLabel.isNotBlank()) {
                         Text(
                             text = release.resolutionLabel,
@@ -640,7 +808,6 @@ fun TorrentReleaseShimmerCard(
                         )
                     }
 
-                    // Video Codec if present
                     if (!release.videoCodec.isNullOrBlank()) {
                         Text(
                             text = release.videoCodec,
@@ -655,7 +822,6 @@ fun TorrentReleaseShimmerCard(
                         )
                     }
 
-                    // Audio Codec badge (always shown, AAC for YTS)
                     if (!release.audioCodec.isNullOrBlank()) {
                         Text(
                             text = release.audioCodec,
@@ -672,7 +838,6 @@ fun TorrentReleaseShimmerCard(
                     }
                 }
 
-                // Compatibility warning badge if needed
                 when (release.compatibility) {
                     PlaybackCompatibility.AUDIO_REQUIRES_PASSTHROUGH_OR_EXTERNAL -> {
                         Text(
@@ -705,125 +870,141 @@ fun TorrentReleaseShimmerCard(
                     else -> {}
                 }
 
-                // Size and Seeds or Live Transfer (Adaptive FlowRow)
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    if (release.formattedSize.isNotBlank()) {
-                        Text(
-                            text = release.formattedSize,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
+                CompactTorrentMetaRow(
+                    formattedSize = release.formattedSize,
+                    seeds = visualState.seeds,
+                    speedBytes = visualState.downloadSpeedBytes,
+                    hasLocalState = visualState.hasLocalState,
+                    isCloudDownloaded = showCloudDownloadedBadge
+                )
+            }
 
-                    if (isActive) {
-                        Text(
-                            text = "${(readyProgress * 100).toInt()}% · ${formatTransferRate(downloadSpeed)}",
-                            style = MaterialTheme.typography.bodySmall,
-                            fontWeight = FontWeight.Medium,
-                            color = MaterialTheme.colorScheme.primary,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    } else {
-                        Text(
-                            text = stringResource(R.string.torrent_seeds_count, seeds),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
+            if (statusSnapshot != null) {
+                TorrentStatusRows(status = statusSnapshot, isTv = isTv)
+                if (!visualState.isDownloaded) {
+                    LinearProgressIndicator(
+                        progress = { (statusSnapshot.progressPercent / 100f).coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth(),
+                        color = primaryColor,
+                        trackColor = if (isTv) TvMaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.surfaceVariant
+                    )
                 }
             }
 
-            // Action / download state badge
-            val actionIcon = when (visualState.action) {
-                TorrentCardAction.PAUSE_DOWNLOAD -> Icons.Default.Pause
-                TorrentCardAction.RESUME_DOWNLOAD -> Icons.Default.Download
-                TorrentCardAction.START_DOWNLOAD -> {
-                    if (isFullyDownloaded) Icons.Default.CloudDone else Icons.Default.PlayArrow
-                }
-                TorrentCardAction.PAUSE_MEDIA -> Icons.Default.Pause
-                TorrentCardAction.PLAY_MEDIA -> Icons.Default.PlayArrow
-            }
-
-            val actionDesc = when (visualState.action) {
-                TorrentCardAction.PAUSE_DOWNLOAD,
-                TorrentCardAction.PAUSE_MEDIA -> stringResource(R.string.pause_desc)
-                TorrentCardAction.RESUME_DOWNLOAD,
-                TorrentCardAction.START_DOWNLOAD -> {
-                    if (isFullyDownloaded) stringResource(R.string.downloaded_desc)
-                    else stringResource(R.string.tv_download_torrent_desc)
-                }
-                TorrentCardAction.PLAY_MEDIA -> stringResource(R.string.play_desc)
-            }
-
-            Icon(
-                imageVector = actionIcon,
-                contentDescription = actionDesc,
-                tint = MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.size(28.dp)
+            TorrentActionButtonsRow(
+                isTv = isTv,
+                isExternalMode = isExternalMode,
+                hasLocalState = visualState.hasLocalState,
+                isCurrentPlayerItem = visualState.isCurrentPlayerItem,
+                isPlaying = visualState.isPlaying,
+                isCasting = isCasting,
+                isPlayable = visualState.isReady || visualState.isDownloaded,
+                isCompleted = visualState.isDownloaded,
+                isDownloading = visualState.isDownloading,
+                isPausedOrFailed = visualState.isPausedDownload || visualState.isFailedDownload,
+                canDelete = visualState.canDelete,
+                onPlayClick = onPlayClick,
+                onDownloadClick = onDownloadClick,
+                onDeleteClick = onDeleteClick,
+                firstActionFocusRequester = focusRequester,
+                focusUpTarget = focusUpTarget
             )
         }
     }
 }
 
 /**
- * Next Episode dialog release item with real-time liquid shimmer fill.
+ * Next Episode dialog release item with real-time liquid shimmer fill and unified controls.
  */
 @Composable
 fun NextEpisodeTorrentShimmerCard(
     torrent: EztvTorrent,
-    onClick: () -> Unit,
+    onClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
     onLongClick: (() -> Unit)? = null,
     containerColor: Color? = null,
     focusRequester: FocusRequester? = null,
-    themeMode: Int? = null
+    focusUpTarget: FocusRequester? = null,
+    themeMode: Int? = null,
+    download: TorrentDownload? = null,
+    mediaController: MediaController? = null,
+    activeBuffer: TorrentBufferState? = TorrentDownloadService.activeBufferState.collectAsStateWithLifecycle().value,
+    isCasting: Boolean = false,
+    activeRouteName: String = "",
+    torrentHandlingMode: TorrentHandlingMode = TorrentHandlingMode.LOCAL_PLAYBACK,
+    onPlayClick: (() -> Unit)? = null,
+    onDownloadClick: (() -> Unit)? = null,
+    onDeleteClick: (() -> Unit)? = null
 ) {
-    val activeBuffer by TorrentDownloadService.activeBufferState.collectAsState()
+    val context = LocalContext.current
+    val isTv = remember(context) { context.isTvDevice() }
+    val playbackTick = MediaControllerHelper.rememberPlaybackTick(mediaController)
     val torrentHash = torrent.downloadInfoHash().orEmpty()
-    val isActive = remember(activeBuffer, torrentHash) {
-        torrentHash.isNotBlank() && activeBuffer?.infoHash.equals(torrentHash, ignoreCase = true)
+
+    val visualState = remember(
+        torrentHash,
+        torrent.seeds,
+        torrent.peers,
+        download,
+        activeBuffer,
+        playbackTick,
+        mediaController?.isPlaying,
+        mediaController?.playbackState,
+        mediaController?.currentMediaItem,
+        mediaController?.currentMediaItem?.mediaId
+    ) {
+        TorrentCardActionHandler.resolveVisualState(
+            releaseHash = torrentHash,
+            releaseSeeds = torrent.seeds,
+            releasePeers = torrent.peers,
+            download = download,
+            activeBuffer = activeBuffer,
+            mediaController = mediaController
+        )
     }
 
-    val readyProgress = if (isActive) activeBuffer?.readyProgress ?: 0f else 0f
-    val downloadSpeed = if (isActive) activeBuffer?.downloadSpeedBytes ?: 0L else 0L
+    val statusSnapshot = remember(
+        download,
+        activeBuffer,
+        torrentHash,
+        visualState.isCurrentPlayerItem,
+        visualState.isPlaying,
+        isCasting,
+        activeRouteName
+    ) {
+        TorrentCardStatusResolver.resolve(
+            download = download,
+            activeBuffer = activeBuffer,
+            releaseHash = torrentHash,
+            isCurrentPlayerItem = visualState.isCurrentPlayerItem,
+            isPlaying = visualState.isPlaying,
+            isCasting = isCasting,
+            activeRouteName = activeRouteName
+        )
+    }
 
     val isConstrainedWidth = LocalConfiguration.current.screenWidthDp < 360
+    val isExternalMode = torrentHandlingMode == TorrentHandlingMode.EXTERNAL_CLIENT
 
     LiquidShimmerProgressSurface(
-        progress = readyProgress,
-        isActive = isActive,
-        onClick = onClick,
-        onLongClick = onLongClick,
+        progress = if (visualState.isDownloaded) 1.0f else visualState.readyProgress,
+        isActive = visualState.isActive,
+        onClick = null,
         containerColor = containerColor,
-        focusRequester = focusRequester,
+        isHighlighted = visualState.isCurrentPlayerItem,
         themeMode = themeMode,
         modifier = modifier
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(
                     horizontal = if (isConstrainedWidth) 10.dp else 14.dp,
                     vertical = if (isConstrainedWidth) 8.dp else 10.dp
                 ),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(end = if (isConstrainedWidth) 6.dp else 8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
                     text = torrent.title,
                     style = MaterialTheme.typography.bodyMedium,
@@ -832,46 +1013,414 @@ fun NextEpisodeTorrentShimmerCard(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    if (torrent.formattedSize.isNotBlank()) {
-                        Text(
-                            text = torrent.formattedSize,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
-                    if (isActive) {
-                        Text(
-                            text = "${(readyProgress * 100).toInt()}% · ${formatTransferRate(downloadSpeed)}",
-                            style = MaterialTheme.typography.bodySmall,
-                            fontWeight = FontWeight.Medium,
-                            color = MaterialTheme.colorScheme.primary,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    } else {
-                        Text(
-                            text = stringResource(R.string.torrent_seeds_count, torrent.seeds),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
+
+                CompactTorrentMetaRow(
+                    formattedSize = torrent.formattedSize,
+                    seeds = visualState.seeds,
+                    speedBytes = visualState.downloadSpeedBytes,
+                    hasLocalState = visualState.hasLocalState,
+                    isCloudDownloaded = false
+                )
+            }
+
+            if (statusSnapshot != null) {
+                TorrentStatusRows(status = statusSnapshot, isTv = isTv)
+                if (!visualState.isDownloaded) {
+                    LinearProgressIndicator(
+                        progress = { (statusSnapshot.progressPercent / 100f).coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth(),
+                        color = if (isTv) TvMaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.primary,
+                        trackColor = if (isTv) TvMaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.surfaceVariant
+                    )
                 }
             }
 
-            Icon(
-                imageVector = Icons.Default.Download,
-                contentDescription = stringResource(R.string.tv_download_torrent_desc),
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(24.dp)
+            TorrentActionButtonsRow(
+                isTv = isTv,
+                isExternalMode = isExternalMode,
+                hasLocalState = visualState.hasLocalState,
+                isCurrentPlayerItem = visualState.isCurrentPlayerItem,
+                isPlaying = visualState.isPlaying,
+                isCasting = isCasting,
+                isPlayable = visualState.isReady || visualState.isDownloaded,
+                isCompleted = visualState.isDownloaded,
+                isDownloading = visualState.isDownloading,
+                isPausedOrFailed = visualState.isPausedDownload || visualState.isFailedDownload,
+                canDelete = visualState.canDelete,
+                onPlayClick = onPlayClick ?: onClick,
+                onDownloadClick = onDownloadClick ?: onClick,
+                onDeleteClick = onDeleteClick ?: onLongClick,
+                firstActionFocusRequester = focusRequester,
+                focusUpTarget = focusUpTarget
+            )
+        }
+    }
+}
+
+@Composable
+private fun CompactTorrentMetaRow(
+    formattedSize: String,
+    seeds: Int,
+    speedBytes: Long,
+    hasLocalState: Boolean,
+    isCloudDownloaded: Boolean
+) {
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        if (formattedSize.isNotBlank()) {
+            Text(
+                text = formattedSize,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false
+            )
+        }
+
+        if (hasLocalState) {
+            if (speedBytes > 0L) {
+                Text(
+                    text = formatTransferRate(speedBytes),
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        } else {
+            Text(
+                text = stringResource(R.string.torrent_seeds_count, seeds),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary,
+                maxLines = 1,
+                softWrap = false
+            )
+            if (isCloudDownloaded) {
+                Icon(
+                    imageVector = Icons.Default.CloudDone,
+                    contentDescription = stringResource(R.string.downloaded_desc),
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+    }
+}
+
+// --- Previews ---
+
+private val previewRelease = TorrentRelease(
+    hash = "abcdef1234567890abcdef1234567890abcdef12",
+    title = "Inception.2010.1080p.BluRay.x264.AC3-GROUP",
+    qualityGroup = VideoQualityGroup.FHD_1080P,
+    resolutionLabel = "1080p",
+    videoCodec = "x264",
+    audioCodec = "AC3 5.1",
+    sizeBytes = 2_350_000_000L,
+    formattedSize = "2.2 GB",
+    seeds = 42,
+    peers = 11,
+    provider = "YTS"
+)
+
+@Preview(name = "Idle - Light", uiMode = Configuration.UI_MODE_NIGHT_NO, showBackground = true, widthDp = 360)
+@Preview(name = "Idle - Dark", uiMode = Configuration.UI_MODE_NIGHT_YES, showBackground = true, widthDp = 360)
+@Preview(name = "Idle - Fold 320", uiMode = Configuration.UI_MODE_NIGHT_YES, showBackground = true, widthDp = 320)
+@Composable
+private fun TorrentReleaseShimmerCardIdlePreview() {
+    LaTorrentolaTheme {
+        Surface {
+            TorrentReleaseShimmerCardContent(
+                release = previewRelease,
+                isDownloaded = false,
+                visualState = TorrentCardVisualState(
+                    isActive = false,
+                    isPlaying = false,
+                    isDownloaded = false,
+                    isReady = false,
+                    readyProgress = 0f,
+                    downloadSpeedBytes = 0L,
+                    seeds = 42,
+                    peers = 11,
+                    action = TorrentCardAction.START_DOWNLOAD,
+                    canDelete = false
+                ),
+                statusSnapshot = null,
+                isTv = false,
+                isCasting = false,
+                isExternalMode = false,
+                onPlayClick = {},
+                onDownloadClick = {},
+                onDeleteClick = {},
+                modifier = Modifier.padding(12.dp)
+            )
+        }
+    }
+}
+
+@Preview(name = "Downloading Partial - Light", uiMode = Configuration.UI_MODE_NIGHT_NO, showBackground = true, widthDp = 360)
+@Preview(name = "Downloading Partial - Dark", uiMode = Configuration.UI_MODE_NIGHT_YES, showBackground = true, widthDp = 360)
+@Preview(name = "Downloading Partial - Fold 340", uiMode = Configuration.UI_MODE_NIGHT_YES, showBackground = true, widthDp = 340)
+@Composable
+private fun TorrentReleaseShimmerCardDownloadingPreview() {
+    LaTorrentolaTheme {
+        Surface {
+            TorrentReleaseShimmerCardContent(
+                release = previewRelease,
+                isDownloaded = false,
+                visualState = TorrentCardVisualState(
+                    isActive = true,
+                    isPlaying = false,
+                    isDownloaded = false,
+                    isReady = false,
+                    readyProgress = 0.45f,
+                    downloadSpeedBytes = 3_400_000L,
+                    seeds = 31,
+                    peers = 8,
+                    action = TorrentCardAction.PAUSE_DOWNLOAD,
+                    canDelete = true,
+                    hasLocalState = true,
+                    effectiveState = TorrentDownloadService.STATE_DOWNLOADING,
+                    progressPercent = 45,
+                    isDownloading = true
+                ),
+                statusSnapshot = TorrentCardStatusSnapshot(
+                    playerKind = TorrentPlayerStatusKind.WAITING,
+                    transferKind = TorrentTransferStatusKind.DOWNLOADING,
+                    isCurrentPlayerItem = false,
+                    activeRouteName = "",
+                    progressPercent = 45,
+                    numSeeds = 31,
+                    numPeers = 8,
+                    downloadSpeedBytes = 3_400_000L
+                ),
+                isTv = false,
+                isCasting = false,
+                isExternalMode = false,
+                onPlayClick = {},
+                onDownloadClick = {},
+                onDeleteClick = {},
+                modifier = Modifier.padding(12.dp)
+            )
+        }
+    }
+}
+
+@Preview(name = "Paused Partial - Dark", uiMode = Configuration.UI_MODE_NIGHT_YES, showBackground = true, widthDp = 360)
+@Preview(name = "Failed - Light", uiMode = Configuration.UI_MODE_NIGHT_NO, showBackground = true, widthDp = 360)
+@Composable
+private fun TorrentReleaseShimmerCardPausedPreview() {
+    LaTorrentolaTheme {
+        Surface {
+            TorrentReleaseShimmerCardContent(
+                release = previewRelease,
+                isDownloaded = false,
+                visualState = TorrentCardVisualState(
+                    isActive = false,
+                    isPlaying = false,
+                    isDownloaded = false,
+                    isReady = false,
+                    readyProgress = 0.30f,
+                    downloadSpeedBytes = 0L,
+                    seeds = 12,
+                    peers = 3,
+                    action = TorrentCardAction.RESUME_DOWNLOAD,
+                    canDelete = true,
+                    hasLocalState = true,
+                    effectiveState = TorrentDownloadService.STATE_PAUSED,
+                    progressPercent = 30,
+                    isPausedDownload = true
+                ),
+                statusSnapshot = TorrentCardStatusSnapshot(
+                    playerKind = TorrentPlayerStatusKind.IDLE,
+                    transferKind = TorrentTransferStatusKind.PAUSED,
+                    isCurrentPlayerItem = false,
+                    activeRouteName = "",
+                    progressPercent = 30,
+                    numSeeds = 12,
+                    numPeers = 3
+                ),
+                isTv = false,
+                isCasting = false,
+                isExternalMode = false,
+                onPlayClick = {},
+                onDownloadClick = {},
+                onDeleteClick = {},
+                modifier = Modifier.padding(12.dp)
+            )
+        }
+    }
+}
+
+@Preview(name = "Completed Paused Player - Dark", uiMode = Configuration.UI_MODE_NIGHT_YES, showBackground = true, widthDp = 360)
+@Preview(name = "Completed Paused Player - Light", uiMode = Configuration.UI_MODE_NIGHT_NO, showBackground = true, widthDp = 360)
+@Composable
+private fun TorrentReleaseShimmerCardCompletedPausedPreview() {
+    LaTorrentolaTheme {
+        Surface {
+            TorrentReleaseShimmerCardContent(
+                release = previewRelease,
+                isDownloaded = true,
+                visualState = TorrentCardVisualState(
+                    isActive = true,
+                    isPlaying = false,
+                    isDownloaded = true,
+                    isReady = true,
+                    readyProgress = 1.0f,
+                    downloadSpeedBytes = 0L,
+                    seeds = 0,
+                    peers = 0,
+                    action = TorrentCardAction.PLAY_MEDIA,
+                    canDelete = true,
+                    isCurrentPlayerItem = true,
+                    hasLocalState = true,
+                    effectiveState = TorrentDownloadService.STATE_COMPLETED,
+                    progressPercent = 100
+                ),
+                statusSnapshot = TorrentCardStatusSnapshot(
+                    playerKind = TorrentPlayerStatusKind.PAUSED,
+                    transferKind = TorrentTransferStatusKind.COMPLETED,
+                    isCurrentPlayerItem = true,
+                    activeRouteName = "",
+                    progressPercent = 100,
+                    numSeeds = 0,
+                    numPeers = 0
+                ),
+                isTv = false,
+                isCasting = false,
+                isExternalMode = false,
+                onPlayClick = {},
+                onDownloadClick = {},
+                onDeleteClick = {},
+                modifier = Modifier.padding(12.dp)
+            )
+        }
+    }
+}
+
+@Preview(name = "Playing Casting - Dark", uiMode = Configuration.UI_MODE_NIGHT_YES, showBackground = true, widthDp = 360)
+@Composable
+private fun TorrentReleaseShimmerCardCastingPreview() {
+    LaTorrentolaTheme {
+        Surface {
+            TorrentReleaseShimmerCardContent(
+                release = previewRelease,
+                isDownloaded = true,
+                visualState = TorrentCardVisualState(
+                    isActive = true,
+                    isPlaying = true,
+                    isDownloaded = true,
+                    isReady = true,
+                    readyProgress = 1.0f,
+                    downloadSpeedBytes = 0L,
+                    seeds = 0,
+                    peers = 0,
+                    action = TorrentCardAction.PAUSE_MEDIA,
+                    canDelete = true,
+                    isCurrentPlayerItem = true,
+                    hasLocalState = true,
+                    effectiveState = TorrentDownloadService.STATE_COMPLETED,
+                    progressPercent = 100
+                ),
+                statusSnapshot = TorrentCardStatusSnapshot(
+                    playerKind = TorrentPlayerStatusKind.CASTING,
+                    transferKind = TorrentTransferStatusKind.COMPLETED,
+                    isCurrentPlayerItem = true,
+                    activeRouteName = "Living Room TV",
+                    progressPercent = 100,
+                    numSeeds = 0,
+                    numPeers = 0
+                ),
+                isTv = false,
+                isCasting = true,
+                isExternalMode = false,
+                onPlayClick = {},
+                onDownloadClick = {},
+                onDeleteClick = {},
+                modifier = Modifier.padding(12.dp)
+            )
+        }
+    }
+}
+
+@Preview(name = "External Client - Light", uiMode = Configuration.UI_MODE_NIGHT_NO, showBackground = true, widthDp = 360)
+@Composable
+private fun TorrentReleaseShimmerCardExternalPreview() {
+    LaTorrentolaTheme {
+        Surface {
+            TorrentReleaseShimmerCardContent(
+                release = previewRelease,
+                isDownloaded = false,
+                visualState = TorrentCardVisualState(
+                    isActive = false,
+                    isPlaying = false,
+                    isDownloaded = false,
+                    isReady = false,
+                    readyProgress = 0f,
+                    downloadSpeedBytes = 0L,
+                    seeds = 42,
+                    peers = 11,
+                    action = TorrentCardAction.START_DOWNLOAD,
+                    canDelete = false
+                ),
+                statusSnapshot = null,
+                isTv = false,
+                isCasting = false,
+                isExternalMode = true,
+                onPlayClick = {},
+                onDownloadClick = {},
+                onDeleteClick = {},
+                modifier = Modifier.padding(12.dp)
+            )
+        }
+    }
+}
+
+@Preview(name = "TV Completed Paused", device = "id:tv_1080p", uiMode = Configuration.UI_MODE_NIGHT_YES, showBackground = true)
+@Composable
+private fun TorrentReleaseShimmerCardTvPreview() {
+    TvLaTorrentolaTheme(themeMode = PreferenceManager.THEME_DARK) {
+        TvSurface {
+            TorrentReleaseShimmerCardContent(
+                release = previewRelease,
+                isDownloaded = true,
+                visualState = TorrentCardVisualState(
+                    isActive = true,
+                    isPlaying = false,
+                    isDownloaded = true,
+                    isReady = true,
+                    readyProgress = 1.0f,
+                    downloadSpeedBytes = 0L,
+                    seeds = 0,
+                    peers = 0,
+                    action = TorrentCardAction.PLAY_MEDIA,
+                    canDelete = true,
+                    isCurrentPlayerItem = true,
+                    hasLocalState = true,
+                    effectiveState = TorrentDownloadService.STATE_COMPLETED,
+                    progressPercent = 100
+                ),
+                statusSnapshot = TorrentCardStatusSnapshot(
+                    playerKind = TorrentPlayerStatusKind.PAUSED,
+                    transferKind = TorrentTransferStatusKind.COMPLETED,
+                    isCurrentPlayerItem = true,
+                    activeRouteName = "",
+                    progressPercent = 100,
+                    numSeeds = 0,
+                    numPeers = 0
+                ),
+                isTv = true,
+                isCasting = false,
+                isExternalMode = false,
+                themeMode = PreferenceManager.THEME_DARK,
+                onPlayClick = {},
+                onDownloadClick = {},
+                onDeleteClick = {},
+                modifier = Modifier.padding(24.dp)
             )
         }
     }

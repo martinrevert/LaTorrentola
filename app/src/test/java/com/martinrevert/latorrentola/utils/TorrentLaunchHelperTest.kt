@@ -1,12 +1,17 @@
 package com.martinrevert.latorrentola.utils
 
 import android.content.Context
+import android.content.Intent
+import android.os.StatFs
 import com.google.common.truth.Truth.assertThat
 import com.martinrevert.latorrentola.model.torrent.TorrentHandlingMode
+import com.martinrevert.latorrentola.service.TorrentBufferState
+import com.martinrevert.latorrentola.service.TorrentDownloadService
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkConstructor
-import android.os.StatFs
+import io.mockk.unmockkConstructor
+import io.mockk.verify
 import org.junit.Test
 import java.io.File
 
@@ -213,6 +218,125 @@ class TorrentLaunchHelperTest {
                 movieTitle = "Inception",
                 posterUrl = null
             )
+        }
+    }
+
+    @Test
+    fun `launch forwards autoOpenPlayer false to TorrentDownloadService intent`() {
+        val context = mockk<Context>(relaxed = true)
+        val filesDir = mockk<File>()
+        every { context.filesDir } returns filesDir
+        every { filesDir.absolutePath } returns "/mock/files/dir"
+        every { context.startService(any()) } returns null
+
+        mockkConstructor(StatFs::class)
+        every { anyConstructed<StatFs>().availableBytes } returns 2_000_000_000L
+
+        mockkConstructor(Intent::class)
+        try {
+            every { anyConstructed<Intent>().setAction(any()) } returns mockk(relaxed = true)
+            every { anyConstructed<Intent>().putExtra(any<String>(), any<String>()) } returns mockk(relaxed = true)
+            every { anyConstructed<Intent>().putExtra(any<String>(), any<Boolean>()) } returns mockk(relaxed = true)
+            every { anyConstructed<Intent>().putExtra(any<String>(), any<Int>()) } returns mockk(relaxed = true)
+
+            val result = TorrentLaunchHelper.launch(
+                context = context,
+                mode = TorrentHandlingMode.LOCAL_PLAYBACK,
+                magnetUri = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+                title = "Background Movie",
+                autoOpenPlayer = false
+            )
+
+            assertThat(result).isEqualTo(TorrentLaunchResult.Started)
+            verify {
+                anyConstructed<Intent>().putExtra(
+                    TorrentDownloadService.EXTRA_AUTO_OPEN_PLAYER,
+                    false
+                )
+            }
+        } finally {
+            TorrentDownloadService.updateBufferState(null)
+            unmockkConstructor(StatFs::class)
+            unmockkConstructor(Intent::class)
+        }
+    }
+
+    @Test
+    fun `launch forwards castWhenReady true to TorrentDownloadService intent`() {
+        val context = mockk<Context>(relaxed = true)
+        val filesDir = mockk<File>()
+        every { context.filesDir } returns filesDir
+        every { filesDir.absolutePath } returns "/mock/files/dir"
+        every { context.startService(any()) } returns null
+
+        mockkConstructor(StatFs::class)
+        every { anyConstructed<StatFs>().availableBytes } returns 2_000_000_000L
+
+        mockkConstructor(Intent::class)
+        try {
+            every { anyConstructed<Intent>().setAction(any()) } returns mockk(relaxed = true)
+            every { anyConstructed<Intent>().putExtra(any<String>(), any<String>()) } returns mockk(relaxed = true)
+            every { anyConstructed<Intent>().putExtra(any<String>(), any<Boolean>()) } returns mockk(relaxed = true)
+            every { anyConstructed<Intent>().putExtra(any<String>(), any<Int>()) } returns mockk(relaxed = true)
+
+            val result = TorrentLaunchHelper.launch(
+                context = context,
+                mode = TorrentHandlingMode.LOCAL_PLAYBACK,
+                magnetUri = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+                title = "Cast Movie",
+                autoOpenPlayer = true,
+                castWhenReady = true
+            )
+
+            assertThat(result).isEqualTo(TorrentLaunchResult.Started)
+            verify {
+                anyConstructed<Intent>().putExtra(
+                    TorrentDownloadService.EXTRA_CAST_WHEN_READY,
+                    true
+                )
+            }
+        } finally {
+            TorrentDownloadService.updateBufferState(null)
+            unmockkConstructor(StatFs::class)
+            unmockkConstructor(Intent::class)
+        }
+    }
+
+    @Test
+    fun `downloadLocally does not clobber already-matching activeBufferState`() {
+        val context = mockk<Context>(relaxed = true)
+        val hash = "0123456789abcdef0123456789abcdef01234567"
+        val existingState = TorrentBufferState(
+            infoHash = hash,
+            title = "Live Movie",
+            state = TorrentDownloadService.STATE_DOWNLOADING,
+            readyProgress = 0.72f,
+            totalProgress = 0.44f,
+            downloadSpeedBytes = 3_200_000L,
+            numSeeds = 28,
+            numPeers = 9
+        )
+        TorrentDownloadService.updateBufferState(existingState)
+
+        mockkConstructor(Intent::class)
+        try {
+            every { anyConstructed<Intent>().setAction(any()) } returns mockk(relaxed = true)
+            every { anyConstructed<Intent>().putExtra(any<String>(), any<String>()) } returns mockk(relaxed = true)
+            every { anyConstructed<Intent>().putExtra(any<String>(), any<Boolean>()) } returns mockk(relaxed = true)
+            every { anyConstructed<Intent>().putExtra(any<String>(), any<Int>()) } returns mockk(relaxed = true)
+
+            TorrentLaunchHelper.downloadLocally(
+                context = context,
+                magnetUri = "magnet:?xt=urn:btih:$hash",
+                title = "Live Movie",
+                castWhenReady = false,
+                autoOpenPlayer = true
+            )
+
+            assertThat(TorrentDownloadService.activeBufferState.value).isEqualTo(existingState)
+        } finally {
+            TorrentDownloadService.updateBufferState(null)
+            unmockkConstructor(Intent::class)
         }
     }
 }

@@ -149,6 +149,13 @@
     <string name="torrent_status_completed">Download completed · Seeds: %1$d | Peers: %2$d</string>
     <string name="torrent_status_paused">Paused by user (%1$d%%) · Seeds: %2$d | Peers: %3$d</string>
     <string name="torrent_status_failed">Download error</string>
+    <string name="torrent_action_download">Download torrent</string>
+    <string name="torrent_action_pause_download">Pause torrent download</string>
+    <string name="torrent_action_resume_download">Resume torrent download</string>
+    <string name="torrent_action_play_video">Play video</string>
+    <string name="torrent_action_pause_video">Pause video playback</string>
+    <string name="torrent_action_cast_video">Cast video</string>
+    <string name="torrent_action_delete">Delete torrent download</string>
     <string name="mini_player_casting">Casting on %1$s</string>
     <string name="mini_player_local">Playing on phone</string>
     <string name="action_stop">Stop</string>

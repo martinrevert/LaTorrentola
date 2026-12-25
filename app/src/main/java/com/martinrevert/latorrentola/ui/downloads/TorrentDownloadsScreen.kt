@@ -2,47 +2,27 @@
 
 package com.martinrevert.latorrentola.ui.downloads
 
-import android.content.ComponentName
 import android.content.Intent
+import android.content.res.Configuration
 import com.martinrevert.latorrentola.utils.MediaIdHelper
 import androidx.core.content.ContextCompat
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.CastConnected
-import androidx.compose.material.icons.filled.CheckCircleOutline
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.CloudDownload
-import androidx.compose.material.icons.filled.CloudOff
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.HourglassTop
-import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.PauseCircle
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.PlayCircle
-import androidx.compose.material.icons.filled.StopCircle
-import androidx.compose.material.icons.filled.TaskAlt
-import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material3.Card
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -71,36 +51,41 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
-import androidx.media3.session.SessionToken
-import com.martinrevert.latorrentola.utils.LocalNetworkPermissionHelper
 import com.martinrevert.latorrentola.utils.MediaControllerHelper
-import androidx.mediarouter.media.MediaRouter
-import androidx.tv.material3.ExperimentalTvMaterial3Api
-import androidx.tv.material3.IconButton as TvIconButton
-import androidx.tv.material3.Icon as TvIcon
 import androidx.tv.material3.SurfaceDefaults
 import androidx.tv.material3.Surface as TvSurface
 import com.martinrevert.latorrentola.R
 import com.martinrevert.latorrentola.model.torrent.TorrentDownload
-import com.martinrevert.latorrentola.service.PlaybackService
+import com.martinrevert.latorrentola.service.TorrentBufferState
 import com.martinrevert.latorrentola.service.TorrentDownloadService
 import com.martinrevert.latorrentola.ui.components.CastBottomSheet
 import com.martinrevert.latorrentola.ui.components.CastCodecWarningObserver
+import com.martinrevert.latorrentola.ui.components.DeleteTorrentDownloadsDialog
+import com.martinrevert.latorrentola.ui.components.TorrentActionButtonsRow
+import com.martinrevert.latorrentola.ui.components.TorrentCardStatusResolver
+import com.martinrevert.latorrentola.ui.components.TorrentCardStatusSnapshot
+import com.martinrevert.latorrentola.ui.components.TorrentPlayerStatusKind
+import com.martinrevert.latorrentola.ui.components.TorrentStatusRows
+import com.martinrevert.latorrentola.ui.components.TorrentTransferStatusKind
+import com.martinrevert.latorrentola.ui.components.formatTransferRate
+import com.martinrevert.latorrentola.ui.components.rememberCastRouteState
 import com.martinrevert.latorrentola.ui.player.LocalPlayerActivity
+import com.martinrevert.latorrentola.ui.theme.LaTorrentolaTheme
+import com.martinrevert.latorrentola.ui.theme.LightDarkPreviews
+import com.martinrevert.latorrentola.ui.theme.TvLaTorrentolaTheme
 import com.martinrevert.latorrentola.ui.theme.focusHighlight
 import com.martinrevert.latorrentola.ui.theme.hazeSheetBackdropBlur
 import com.martinrevert.latorrentola.utils.PlayerIntentUtils
+import com.martinrevert.latorrentola.utils.PreferenceManager
 import com.martinrevert.latorrentola.utils.isTvDevice
 import java.io.File
 
@@ -109,17 +94,24 @@ import java.io.File
  *
  * @param viewModel Room-backed torrent download state and control actions.
  * @param onBackClick Returns to the previous destination.
+ * @param themeMode Optional explicit theme mode override for isolated dialogs.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TorrentDownloadsScreen(
     viewModel: TorrentDownloadsViewModel = hiltViewModel(),
-    onBackClick: () -> Unit
+    onBackClick: () -> Unit,
+    themeMode: Int? = null
 ) {
     val downloads by viewModel.downloads.collectAsStateWithLifecycle()
+    val activeBuffer by TorrentDownloadService.activeBufferState.collectAsStateWithLifecycle()
     val context = LocalContext.current
-    val isTv = context.isTvDevice()
+    val effectiveThemeMode = remember(context, themeMode) {
+        themeMode ?: PreferenceManager(context).getTheme()
+    }
+    val isTv = remember(context) { context.isTvDevice() }
     var showCastBottomSheet by remember { mutableStateOf(false) }
+    var downloadToDelete by remember { mutableStateOf<TorrentDownload?>(null) }
 
     // Connect to MediaController to track active playback
     var mediaController by remember { mutableStateOf<MediaController?>(null) }
@@ -163,59 +155,10 @@ fun TorrentDownloadsScreen(
         }
     }
 
-    // Observe Cast connection state via MediaRouter (gated on Android 17 ACCESS_LOCAL_NETWORK)
-    val lifecycleOwner = LocalLifecycleOwner.current
-    val mediaRouter = remember { MediaRouter.getInstance(context) }
-    val selector = remember { LocalNetworkPermissionHelper.buildCastMediaRouteSelector() }
-    var hasLocalNetworkPermission by remember {
-        mutableStateOf(LocalNetworkPermissionHelper.hasLocalNetworkPermission(context))
-    }
-    var selectedRoute by remember { mutableStateOf(mediaRouter.selectedRoute) }
-    var isCasting by remember { mutableStateOf(!mediaRouter.selectedRoute.isDefault) }
-
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                hasLocalNetworkPermission = LocalNetworkPermissionHelper.hasLocalNetworkPermission(context)
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
-        }
-    }
-
-    DisposableEffect(hasLocalNetworkPermission) {
-        if (!hasLocalNetworkPermission) {
-            selectedRoute = mediaRouter.selectedRoute
-            isCasting = !mediaRouter.selectedRoute.isDefault
-            return@DisposableEffect onDispose {}
-        }
-        val callback = object : MediaRouter.Callback() {
-            override fun onRouteSelected(router: MediaRouter, route: MediaRouter.RouteInfo, reason: Int) {
-                selectedRoute = route
-                isCasting = !route.isDefault
-            }
-            override fun onRouteUnselected(router: MediaRouter, route: MediaRouter.RouteInfo, reason: Int) {
-                selectedRoute = router.selectedRoute
-                isCasting = !router.selectedRoute.isDefault
-            }
-            override fun onRouteChanged(router: MediaRouter, route: MediaRouter.RouteInfo) {
-                selectedRoute = router.selectedRoute
-                isCasting = !router.selectedRoute.isDefault
-            }
-        }
-        val flags = LocalNetworkPermissionHelper.resolveDiscoveryCallbackFlags(
-            hasPermission = true,
-            activeScan = false
-        )
-        mediaRouter.addCallback(selector, callback, flags)
-        selectedRoute = mediaRouter.selectedRoute
-        isCasting = !mediaRouter.selectedRoute.isDefault
-        onDispose {
-            mediaRouter.removeCallback(callback)
-        }
-    }
+    // Observe Cast connection state via shared Android 17-gated helper
+    val castRouteState = rememberCastRouteState()
+    val isCasting = castRouteState.isCasting
+    val activeRouteName = castRouteState.activeRouteName
 
     val coroutineScope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
@@ -311,28 +254,11 @@ fun TorrentDownloadsScreen(
                         val (detectedS, detectedE) = LocalPlayerActivity.extractSeasonAndEpisode(download.title)
                         val effSeason = download.seasonNumber ?: detectedS.takeIf { it > 0 }
                         val effEpisode = download.episodeNumber ?: detectedE.takeIf { it > 0 }
-
-                        val canonicalEpisodeId = if ((effSeason ?: 0) > 0 && (effEpisode ?: 0) > 0) {
-                            MediaIdHelper.forEpisode(
-                                imdbId = download.imdbId,
-                                seriesId = download.seriesId ?: 0,
-                                seasonNumber = effSeason ?: 0,
-                                episodeNumber = effEpisode ?: 0,
-                                title = download.title
-                            )
-                        } else null
-
-                        val hasMatchingEpisodeToken = effSeason != null && effEpisode != null &&
-                            activeMediaId.contains("_s${effSeason}_e${effEpisode}", ignoreCase = true)
-
-                        val isActive = (activeMediaTitle.isNotBlank() || activeMediaId.isNotBlank() || activeInfoHash.isNotBlank()) && (
-                            (activeInfoHash.isNotBlank() && activeInfoHash.equals(download.infoHash, ignoreCase = true)) ||
-                            activeMediaId == download.infoHash ||
-                            activeMediaId.contains(download.infoHash, ignoreCase = true) ||
-                            (download.movieId != null && download.movieId > 0 && activeMediaId == download.movieId.toString()) ||
-                            (canonicalEpisodeId != null && activeMediaId == canonicalEpisodeId) ||
-                            hasMatchingEpisodeToken ||
-                            activeMediaTitle.equals(download.title, ignoreCase = true)
+                        val isActive = isDownloadActiveInPlayer(
+                            download = download,
+                            activeInfoHash = activeInfoHash,
+                            activeMediaId = activeMediaId,
+                            activeMediaTitle = activeMediaTitle
                         )
                         val isPlayPending = download.infoHash in pendingPlayHashes
                         val isPauseResumePending = download.infoHash in pendingPauseResumeHashes
@@ -352,7 +278,15 @@ fun TorrentDownloadsScreen(
                                 pendingPlayHashes = pendingPlayHashes - hash
                             }
 
-                            val readyIntent = TorrentDownloadService.getReadyPlayerIntent(download.infoHash)
+                            val effectiveState = resolveEffectiveDownloadState(download, activeBuffer)
+                            val readyIntent = if (
+                                effectiveState == TorrentDownloadService.STATE_READY ||
+                                effectiveState == TorrentDownloadService.STATE_COMPLETED
+                            ) {
+                                TorrentDownloadService.getReadyPlayerIntent(download.infoHash)
+                            } else {
+                                null
+                            }
                             val completedFile = download.mediaPath?.let(::File)?.takeIf { it.isFile && it.canRead() }
 
                             if (isTv || cast) {
@@ -362,7 +296,7 @@ fun TorrentDownloadsScreen(
                                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                     }
                                     context.startActivity(launchIntent)
-                                } else if (download.state == TorrentDownloadService.STATE_COMPLETED && completedFile != null) {
+                                } else if (effectiveState == TorrentDownloadService.STATE_COMPLETED && completedFile != null) {
                                     val launchIntent = Intent(context, LocalPlayerActivity::class.java).apply {
                                         putExtra(LocalPlayerActivity.EXTRA_FILE_PATH, completedFile.absolutePath)
                                         putExtra(LocalPlayerActivity.EXTRA_INFO_HASH, download.infoHash)
@@ -394,13 +328,16 @@ fun TorrentDownloadsScreen(
                                     context.startActivity(launchIntent)
                                 } else {
                                     val serviceIntent = Intent(context, TorrentDownloadService::class.java).apply {
-                                        action = if (download.state == TorrentDownloadService.STATE_READY || download.state == TorrentDownloadService.STATE_COMPLETED) {
-                                            TorrentDownloadService.ACTION_PLAY_STREAM
-                                        } else {
-                                            TorrentDownloadService.ACTION_DOWNLOAD
+                                        action = when (effectiveState) {
+                                            TorrentDownloadService.STATE_READY,
+                                            TorrentDownloadService.STATE_COMPLETED -> TorrentDownloadService.ACTION_PLAY_STREAM
+                                            TorrentDownloadService.STATE_PAUSED,
+                                            TorrentDownloadService.STATE_FAILED -> TorrentDownloadService.ACTION_RESUME
+                                            else -> TorrentDownloadService.ACTION_DOWNLOAD
                                         }
                                         putExtra(TorrentDownloadService.EXTRA_INFO_HASH, download.infoHash)
                                         putExtra(TorrentDownloadService.EXTRA_CAST_WHEN_READY, cast)
+                                        putExtra(TorrentDownloadService.EXTRA_AUTO_OPEN_PLAYER, true)
                                         if (download.seriesId != null) putExtra(TorrentDownloadService.EXTRA_SERIES_ID, download.seriesId)
                                         if (effSeason != null) putExtra(TorrentDownloadService.EXTRA_SEASON_NUMBER, effSeason)
                                         if (effEpisode != null) putExtra(TorrentDownloadService.EXTRA_EPISODE_NUMBER, effEpisode)
@@ -421,13 +358,12 @@ fun TorrentDownloadsScreen(
                                 val currentMedia = mediaController?.currentMediaItem
                                 val curMediaId = currentMedia?.mediaId.orEmpty()
                                 val curInfoHash = currentMedia?.mediaMetadata?.extras?.getString(LocalPlayerActivity.EXTRA_INFO_HASH).orEmpty()
-                                val isAlreadyLoaded = (curInfoHash.isNotBlank() && curInfoHash.equals(download.infoHash, ignoreCase = true)) ||
-                                    curMediaId == download.infoHash ||
-                                    curMediaId.contains(download.infoHash, ignoreCase = true) ||
-                                    (download.movieId != null && download.movieId > 0 && curMediaId == download.movieId.toString()) ||
-                                    (canonicalEpisodeId != null && curMediaId == canonicalEpisodeId) ||
-                                    hasMatchingEpisodeToken ||
-                                    activeMediaTitle.equals(download.title, ignoreCase = true)
+                                val isAlreadyLoaded = isDownloadActiveInPlayer(
+                                    download = download,
+                                    activeInfoHash = curInfoHash,
+                                    activeMediaId = curMediaId,
+                                    activeMediaTitle = activeMediaTitle
+                                )
 
                                 if (isAlreadyLoaded) {
                                     mediaController?.play()
@@ -436,20 +372,23 @@ fun TorrentDownloadsScreen(
                                     mediaController?.setMediaItem(mediaItem)
                                     mediaController?.prepare()
                                     mediaController?.play()
-                                } else if (download.state == TorrentDownloadService.STATE_COMPLETED && completedFile != null) {
+                                } else if (effectiveState == TorrentDownloadService.STATE_COMPLETED && completedFile != null) {
                                     val mediaItem = PlayerIntentUtils.buildMediaItem(download, completedFile)
                                     mediaController?.setMediaItem(mediaItem)
                                     mediaController?.prepare()
                                     mediaController?.play()
                                 } else {
                                     val serviceIntent = Intent(context, TorrentDownloadService::class.java).apply {
-                                        action = if (download.state == TorrentDownloadService.STATE_READY || download.state == TorrentDownloadService.STATE_COMPLETED) {
-                                            TorrentDownloadService.ACTION_PLAY_STREAM
-                                        } else {
-                                            TorrentDownloadService.ACTION_DOWNLOAD
+                                        action = when (effectiveState) {
+                                            TorrentDownloadService.STATE_READY,
+                                            TorrentDownloadService.STATE_COMPLETED -> TorrentDownloadService.ACTION_PLAY_STREAM
+                                            TorrentDownloadService.STATE_PAUSED,
+                                            TorrentDownloadService.STATE_FAILED -> TorrentDownloadService.ACTION_RESUME
+                                            else -> TorrentDownloadService.ACTION_DOWNLOAD
                                         }
                                         putExtra(TorrentDownloadService.EXTRA_INFO_HASH, download.infoHash)
                                         putExtra(TorrentDownloadService.EXTRA_CAST_WHEN_READY, false)
+                                        putExtra(TorrentDownloadService.EXTRA_AUTO_OPEN_PLAYER, true)
                                         if (download.seriesId != null) putExtra(TorrentDownloadService.EXTRA_SERIES_ID, download.seriesId)
                                         if (effSeason != null) putExtra(TorrentDownloadService.EXTRA_SEASON_NUMBER, effSeason)
                                         if (effEpisode != null) putExtra(TorrentDownloadService.EXTRA_EPISODE_NUMBER, effEpisode)
@@ -470,11 +409,12 @@ fun TorrentDownloadsScreen(
 
                         TorrentDownloadItem(
                             download = download,
+                            activeBuffer = activeBuffer,
                             isTv = isTv,
                             isActive = isActive,
                             isPlaying = isMediaPlaying,
                             isCasting = isCasting,
-                            activeRouteName = selectedRoute.name,
+                            activeRouteName = activeRouteName,
                             isPlayPending = isPlayPending,
                             isPauseResumePending = isPauseResumePending,
                             isDeletePending = isDeletePending,
@@ -519,25 +459,7 @@ fun TorrentDownloadsScreen(
                                 }
                             },
                             onDelete = {
-                                val hash = download.infoHash
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                pendingDeleteHashes = pendingDeleteHashes + hash
-                                if (isActive) {
-                                    try {
-                                        mediaController?.stop()
-                                        mediaController?.clearMediaItems()
-                                        LocalPlayerActivity.finishBackgroundPlayer(exceptInfoHash = null)
-                                    } catch (_: Exception) {}
-                                }
-                                viewModel.delete(context, download)
-                                coroutineScope.launch {
-                                    val start = System.currentTimeMillis()
-                                    while (System.currentTimeMillis() - start < 3500) {
-                                        delay(150)
-                                        if (downloads.none { it.infoHash == hash }) break
-                                    }
-                                    pendingDeleteHashes = pendingDeleteHashes - hash
-                                }
+                                downloadToDelete = download
                             },
                             onPlay = playItem
                         )
@@ -557,7 +479,49 @@ fun TorrentDownloadsScreen(
 
     if (showCastBottomSheet) {
         CastBottomSheet(
-            onDismissRequest = { showCastBottomSheet = false }
+            onDismissRequest = { showCastBottomSheet = false },
+            themeMode = effectiveThemeMode
+        )
+    }
+
+    downloadToDelete?.let { target ->
+        DeleteTorrentDownloadsDialog(
+            mediaTitle = target.title,
+            themeMode = effectiveThemeMode,
+            onConfirmDelete = {
+                downloadToDelete = null
+                val hash = target.infoHash
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                pendingDeleteHashes = pendingDeleteHashes + hash
+                val curMedia = mediaController?.currentMediaItem
+                val curMediaId = curMedia?.mediaId.orEmpty()
+                val curInfoHash = curMedia?.mediaMetadata?.extras?.getString(LocalPlayerActivity.EXTRA_INFO_HASH).orEmpty()
+                val isTargetActive = isDownloadActiveInPlayer(
+                    download = target,
+                    activeInfoHash = curInfoHash,
+                    activeMediaId = curMediaId,
+                    activeMediaTitle = activeMediaTitle
+                )
+                if (isTargetActive) {
+                    try {
+                        mediaController?.stop()
+                        mediaController?.clearMediaItems()
+                        LocalPlayerActivity.finishBackgroundPlayer(onlyInfoHash = hash)
+                    } catch (_: Exception) {}
+                }
+                viewModel.delete(context, target)
+                coroutineScope.launch {
+                    val start = System.currentTimeMillis()
+                    while (System.currentTimeMillis() - start < 3500) {
+                        delay(150)
+                        if (downloads.none { it.infoHash == hash }) break
+                    }
+                    pendingDeleteHashes = pendingDeleteHashes - hash
+                }
+            },
+            onKeep = {
+                downloadToDelete = null
+            }
         )
     }
 }
@@ -580,6 +544,7 @@ fun TorrentDownloadsScreen(
 private fun TorrentDownloadItem(
     download: TorrentDownload,
     isTv: Boolean,
+    activeBuffer: TorrentBufferState? = null,
     isActive: Boolean = false,
     isPlaying: Boolean = false,
     isCasting: Boolean = false,
@@ -592,71 +557,30 @@ private fun TorrentDownloadItem(
     onDelete: () -> Unit,
     onPlay: (Boolean) -> Unit
 ) {
-    val completed = download.state == TorrentDownloadService.STATE_COMPLETED
-    val playable = completed || download.state == TorrentDownloadService.STATE_READY
-    val resumable = download.state == TorrentDownloadService.STATE_PAUSED ||
-        download.state == TorrentDownloadService.STATE_FAILED
+    val effectiveState = resolveEffectiveDownloadState(download, activeBuffer)
+    val completed = effectiveState == TorrentDownloadService.STATE_COMPLETED
+    val playable = completed || effectiveState == TorrentDownloadService.STATE_READY
+    val pausedOrFailed = effectiveState == TorrentDownloadService.STATE_PAUSED ||
+        effectiveState == TorrentDownloadService.STATE_FAILED
+    val isDownloading = !completed && !pausedOrFailed
 
-    // Evaluate Player Status (Row 1)
-    val (playerIcon, playerText, playerColor) = when {
-        isActive && isCasting -> Triple(
-            Icons.Default.CastConnected,
-            stringResource(R.string.player_status_label, stringResource(R.string.player_status_casting, activeRouteName.ifBlank { stringResource(R.string.cast_desc) })),
-            MaterialTheme.colorScheme.primary
-        )
-        isActive && isPlaying -> Triple(
-            Icons.Default.PlayCircle,
-            stringResource(R.string.player_status_label, stringResource(R.string.player_status_playing_local)),
-            MaterialTheme.colorScheme.primary
-        )
-        isActive && !isPlaying -> Triple(
-            Icons.Default.PauseCircle,
-            stringResource(R.string.player_status_label, stringResource(R.string.player_status_paused)),
-            MaterialTheme.colorScheme.secondary
-        )
-        download.state == TorrentDownloadService.STATE_READY || download.state == TorrentDownloadService.STATE_COMPLETED -> Triple(
-            Icons.Default.CheckCircleOutline,
-            stringResource(R.string.player_status_label, stringResource(R.string.player_status_ready)),
-            MaterialTheme.colorScheme.tertiary
-        )
-        download.state == TorrentDownloadService.STATE_BUFFERING || download.state == TorrentDownloadService.STATE_QUEUED || (download.state == TorrentDownloadService.STATE_DOWNLOADING && download.progressPercent < 10) -> Triple(
-            Icons.Default.HourglassTop,
-            stringResource(R.string.player_status_label, stringResource(R.string.player_status_waiting)),
-            MaterialTheme.colorScheme.secondary
-        )
-        else -> Triple(
-            Icons.Default.StopCircle,
-            stringResource(R.string.player_status_label, stringResource(R.string.player_status_idle)),
-            MaterialTheme.colorScheme.onSurfaceVariant
-        )
-    }
-
-    // Evaluate Torrent Download Status (Row 2)
-    val (torrentIcon, torrentText, torrentColor) = when {
-        download.state == TorrentDownloadService.STATE_PAUSED -> Triple(
-            Icons.Default.PauseCircle,
-            stringResource(R.string.torrent_status_label, stringResource(R.string.torrent_status_paused, download.progressPercent, download.numSeeds, download.numPeers)),
-            MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        download.state == TorrentDownloadService.STATE_FAILED -> Triple(
-            Icons.Default.ErrorOutline,
-            stringResource(R.string.torrent_status_label, stringResource(R.string.torrent_status_failed)),
-            MaterialTheme.colorScheme.error
-        )
-        download.state == TorrentDownloadService.STATE_COMPLETED || download.progressPercent == 100 -> Triple(
-            Icons.Default.TaskAlt,
-            stringResource(R.string.torrent_status_label, stringResource(R.string.torrent_status_completed, download.numSeeds, download.numPeers)),
-            MaterialTheme.colorScheme.primary
-        )
-        (download.state == TorrentDownloadService.STATE_DOWNLOADING || download.state == TorrentDownloadService.STATE_BUFFERING || download.state == TorrentDownloadService.STATE_QUEUED) && download.numSeeds == 0 && download.numPeers == 0 -> Triple(
-            Icons.Default.CloudOff,
-            stringResource(R.string.torrent_status_label, stringResource(R.string.torrent_status_stalled, 0, 0)),
-            MaterialTheme.colorScheme.error
-        )
-        else -> Triple(
-            Icons.Default.CloudDownload,
-            stringResource(R.string.torrent_status_label, stringResource(R.string.torrent_status_downloading, download.progressPercent, download.numSeeds, download.numPeers)),
-            MaterialTheme.colorScheme.primary
+    val statusSnapshot = remember(download, activeBuffer, isActive, isPlaying, isCasting, activeRouteName) {
+        TorrentCardStatusResolver.resolve(
+            download = download,
+            activeBuffer = activeBuffer,
+            releaseHash = download.infoHash,
+            isCurrentPlayerItem = isActive,
+            isPlaying = isPlaying,
+            isCasting = isCasting,
+            activeRouteName = activeRouteName
+        ) ?: TorrentCardStatusSnapshot(
+            playerKind = TorrentPlayerStatusKind.IDLE,
+            transferKind = TorrentTransferStatusKind.DOWNLOADING,
+            isCurrentPlayerItem = isActive,
+            activeRouteName = activeRouteName,
+            progressPercent = download.progressPercent.coerceIn(0, 100),
+            numSeeds = download.numSeeds,
+            numPeers = download.numPeers
         )
     }
 
@@ -670,252 +594,63 @@ private fun TorrentDownloadItem(
             Text(
                 text = download.title,
                 style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onSurface
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
             )
 
-            // Line 1: Player Status
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Icon(
-                    imageVector = playerIcon,
-                    contentDescription = null,
-                    tint = playerColor,
-                    modifier = Modifier.size(18.dp)
-                )
+            if (statusSnapshot.downloadSpeedBytes > 0L) {
                 Text(
-                    text = playerText,
+                    text = formatTransferRate(statusSnapshot.downloadSpeedBytes),
                     style = MaterialTheme.typography.bodySmall,
-                    color = playerColor,
-                    fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.primary
                 )
             }
 
-            // Line 2: Torrent Download Status
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Icon(
-                    imageVector = torrentIcon,
-                    contentDescription = null,
-                    tint = torrentColor,
-                    modifier = Modifier.size(18.dp)
-                )
-                Text(
-                    text = torrentText,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = torrentColor,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
+            TorrentStatusRows(
+                status = statusSnapshot,
+                isTv = isTv
+            )
 
             if (!completed) {
                 LinearProgressIndicator(
-                    progress = { download.progressPercent / 100f },
+                    progress = { (statusSnapshot.progressPercent / 100f).coerceIn(0f, 1f) },
                     modifier = Modifier.fillMaxWidth(),
                     color = MaterialTheme.colorScheme.primary,
                     trackColor = MaterialTheme.colorScheme.surfaceVariant
                 )
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (playable) {
-                    val iconVector = if (isActive) {
-                        if (isPlaying) Icons.Default.Pause else (if (isCasting) Icons.Default.Tv else Icons.Default.PlayArrow)
-                    } else {
-                        if (isCasting) Icons.Default.Tv else Icons.Default.PlayArrow
-                    }
-                    val iconTint = if (isActive || isCasting) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
-                    val playActionEnabled = !isPlayPending && !isDeletePending
-
-                    if (isTv) {
-                        TvIconButton(
-                            onClick = {
-                                if (playActionEnabled) {
-                                    if (shouldOpenFullscreenOnTvPlay(isTv = true, isActive = isActive, isPlaying = isPlaying)) {
-                                        onPlay(isCasting)
-                                    } else {
-                                        onToggleActivePlayback()
-                                    }
-                                }
-                            },
-                            modifier = Modifier.focusHighlight(shape = CircleShape)
-                        ) {
-                            AnimatedContent(
-                                targetState = isPlayPending,
-                                label = "PlayButtonMorph"
-                            ) { pending ->
-                                if (pending) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(18.dp),
-                                        strokeWidth = 2.dp,
-                                        color = iconTint
-                                    )
-                                } else {
-                                    TvIcon(
-                                        imageVector = iconVector,
-                                        contentDescription = stringResource(if (isActive && isPlaying) R.string.pause_desc else R.string.play_desc)
-                                    )
-                                }
-                            }
+            TorrentActionButtonsRow(
+                isTv = isTv,
+                isExternalMode = false,
+                hasLocalState = true,
+                isCurrentPlayerItem = isActive,
+                isPlaying = isPlaying,
+                isCasting = isCasting,
+                isPlayable = playable,
+                isCompleted = completed,
+                isDownloading = isDownloading,
+                isPausedOrFailed = pausedOrFailed,
+                canDelete = true,
+                isPlayPending = isPlayPending,
+                isDownloadPending = isPauseResumePending,
+                isDeletePending = isDeletePending,
+                onPlayClick = {
+                    if (isActive) {
+                        if (isTv && shouldOpenFullscreenOnTvPlay(isTv = true, isActive = true, isPlaying = isPlaying)) {
+                            onPlay(isCasting)
+                        } else {
+                            onToggleActivePlayback()
                         }
                     } else {
-                        IconButton(
-                            onClick = {
-                                if (playActionEnabled) {
-                                    if (isActive) onToggleActivePlayback() else onPlay(isCasting)
-                                }
-                            },
-                            enabled = playActionEnabled,
-                            modifier = Modifier.focusHighlight(shape = CircleShape)
-                        ) {
-                            AnimatedContent(
-                                targetState = isPlayPending,
-                                label = "PlayButtonMorph"
-                            ) { pending ->
-                                if (pending) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(18.dp),
-                                        strokeWidth = 2.dp,
-                                        color = iconTint
-                                    )
-                                } else {
-                                    Icon(
-                                        imageVector = iconVector,
-                                        contentDescription = stringResource(if (isActive && isPlaying) R.string.pause_desc else R.string.play_desc),
-                                        tint = iconTint
-                                    )
-                                }
-                            }
-                        }
+                        onPlay(isCasting)
                     }
-                }
-                if (!completed) {
-                    val pauseActionEnabled = !isPauseResumePending && !isDeletePending
-                    val pauseResumeDesc = stringResource(
-                        if (resumable) R.string.torrent_resume else R.string.pause_desc
-                    )
-                    val pauseResumeIcon = if (resumable) Icons.Default.PlayArrow else Icons.Default.Pause
-                    val pauseResumeColor = MaterialTheme.colorScheme.onSurfaceVariant
-
-                    if (isTv) {
-                        TvIconButton(
-                            onClick = {
-                                if (pauseActionEnabled) onPauseResume()
-                            },
-                            modifier = Modifier.focusHighlight(shape = CircleShape)
-                        ) {
-                            AnimatedContent(
-                                targetState = isPauseResumePending,
-                                label = "PauseResumeButtonMorph"
-                            ) { pending ->
-                                if (pending) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(18.dp),
-                                        strokeWidth = 2.dp,
-                                        color = pauseResumeColor
-                                    )
-                                } else {
-                                    TvIcon(
-                                        imageVector = pauseResumeIcon,
-                                        contentDescription = pauseResumeDesc
-                                    )
-                                }
-                            }
-                        }
-                    } else {
-                        IconButton(
-                            onClick = {
-                                if (pauseActionEnabled) onPauseResume()
-                            },
-                            enabled = pauseActionEnabled,
-                            modifier = Modifier.focusHighlight(shape = CircleShape)
-                        ) {
-                            AnimatedContent(
-                                targetState = isPauseResumePending,
-                                label = "PauseResumeButtonMorph"
-                            ) { pending ->
-                                if (pending) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(18.dp),
-                                        strokeWidth = 2.dp,
-                                        color = pauseResumeColor
-                                    )
-                                } else {
-                                    Icon(
-                                        imageVector = pauseResumeIcon,
-                                        contentDescription = pauseResumeDesc
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-                val deleteActionEnabled = !isDeletePending
-                val deleteColor = MaterialTheme.colorScheme.error
-
-                if (isTv) {
-                    TvIconButton(
-                        onClick = {
-                            if (deleteActionEnabled) onDelete()
-                        },
-                        modifier = Modifier.focusHighlight(shape = CircleShape)
-                    ) {
-                        AnimatedContent(
-                            targetState = isDeletePending,
-                            label = "DeleteButtonMorph"
-                        ) { pending ->
-                            if (pending) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    strokeWidth = 2.dp,
-                                    color = deleteColor
-                                )
-                            } else {
-                                TvIcon(
-                                    imageVector = Icons.Default.Delete,
-                                    contentDescription = stringResource(R.string.torrent_delete)
-                                )
-                            }
-                        }
-                    }
-                } else {
-                    IconButton(
-                        onClick = {
-                            if (deleteActionEnabled) onDelete()
-                        },
-                        enabled = deleteActionEnabled,
-                        modifier = Modifier.focusHighlight(shape = CircleShape)
-                    ) {
-                        AnimatedContent(
-                            targetState = isDeletePending,
-                            label = "DeleteButtonMorph"
-                        ) { pending ->
-                            if (pending) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    strokeWidth = 2.dp,
-                                    color = deleteColor
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Default.Delete,
-                                    contentDescription = stringResource(R.string.torrent_delete)
-                                )
-                            }
-                        }
-                    }
-                }
-            }
+                },
+                onDownloadClick = if (!completed) onPauseResume else null,
+                onDeleteClick = onDelete
+            )
         }
     }
 
@@ -923,7 +658,9 @@ private fun TorrentDownloadItem(
 
     if (isTv) {
         TvSurface(
-            modifier = Modifier.alpha(if (isDeletePending) 0.55f else 1f),
+            modifier = Modifier
+                .alpha(if (isDeletePending) 0.55f else 1f)
+                .then(if (activeBorder != null) Modifier.border(activeBorder, MaterialTheme.shapes.medium) else Modifier),
             shape = MaterialTheme.shapes.medium,
             colors = SurfaceDefaults.colors(
                 containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -934,9 +671,7 @@ private fun TorrentDownloadItem(
         }
     } else {
         Card(
-            modifier = Modifier
-                .focusHighlight(shape = MaterialTheme.shapes.medium)
-                .alpha(if (isDeletePending) 0.55f else 1f),
+            modifier = Modifier.alpha(if (isDeletePending) 0.55f else 1f),
             border = activeBorder,
             colors = CardDefaults.cardColors(
                 containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -948,11 +683,11 @@ private fun TorrentDownloadItem(
     }
 }
 
-@com.martinrevert.latorrentola.ui.theme.LightDarkPreviews
+@LightDarkPreviews
 @Composable
 private fun TorrentDownloadItemPreview() {
-    com.martinrevert.latorrentola.ui.theme.LaTorrentolaTheme {
-        androidx.compose.material3.Surface {
+    LaTorrentolaTheme {
+        Surface {
             TorrentDownloadItem(
                 download = TorrentDownload(
                     infoHash = "HASH1",
@@ -978,11 +713,42 @@ private fun TorrentDownloadItemPreview() {
     }
 }
 
-@androidx.compose.ui.tooling.preview.Preview(device = "id:tv_1080p")
+@Preview(name = "Fold 320 Completed Paused", uiMode = Configuration.UI_MODE_NIGHT_YES, showBackground = true, widthDp = 320)
+@Preview(name = "Light Completed Paused", uiMode = Configuration.UI_MODE_NIGHT_NO, showBackground = true, widthDp = 360)
+@Composable
+private fun TorrentDownloadItemCompletedPausedPreview() {
+    LaTorrentolaTheme {
+        Surface {
+            TorrentDownloadItem(
+                download = TorrentDownload(
+                    infoHash = "HASH2",
+                    magnetUri = "magnet:?",
+                    title = "Inception (2010) 1080p BluRay",
+                    state = TorrentDownloadService.STATE_COMPLETED,
+                    progressPercent = 100,
+                    mediaPath = "/movies/inception.mkv",
+                    castWhenReady = false,
+                    updatedAtMillis = System.currentTimeMillis(),
+                    numSeeds = 0,
+                    numPeers = 0
+                ),
+                isTv = false,
+                isActive = true,
+                isPlaying = false,
+                isCasting = false,
+                onPauseResume = {},
+                onDelete = {},
+                onPlay = {}
+            )
+        }
+    }
+}
+
+@Preview(device = "id:tv_1080p")
 @Composable
 private fun TorrentDownloadItemTvPreview() {
-    com.martinrevert.latorrentola.ui.theme.TvLaTorrentolaTheme {
-        androidx.tv.material3.Surface {
+    TvLaTorrentolaTheme(themeMode = PreferenceManager.THEME_DARK) {
+        TvSurface {
             TorrentDownloadItem(
                 download = TorrentDownload(
                     infoHash = "HASH1",
@@ -1006,6 +772,58 @@ private fun TorrentDownloadItemTvPreview() {
             )
         }
     }
+}
+
+internal fun resolveEffectiveDownloadState(
+    download: TorrentDownload,
+    activeBuffer: TorrentBufferState?
+): String {
+    val isBufferActive = activeBuffer != null &&
+        download.infoHash.isNotBlank() &&
+        activeBuffer.infoHash.equals(download.infoHash, ignoreCase = true)
+    val completed = download.state == TorrentDownloadService.STATE_COMPLETED ||
+        download.progressPercent >= 100 ||
+        (isBufferActive && (activeBuffer.state == TorrentDownloadService.STATE_COMPLETED || activeBuffer.totalProgress >= 1.0f))
+    return when {
+        completed -> TorrentDownloadService.STATE_COMPLETED
+        isBufferActive -> activeBuffer.state
+        else -> download.state
+    }
+}
+
+internal fun isDownloadActiveInPlayer(
+    download: TorrentDownload,
+    activeInfoHash: String,
+    activeMediaId: String,
+    activeMediaTitle: String
+): Boolean {
+    if (activeMediaTitle.isBlank() && activeMediaId.isBlank() && activeInfoHash.isBlank()) {
+        return false
+    }
+    val (detectedS, detectedE) = LocalPlayerActivity.extractSeasonAndEpisode(download.title)
+    val effSeason = download.seasonNumber ?: detectedS.takeIf { it > 0 }
+    val effEpisode = download.episodeNumber ?: detectedE.takeIf { it > 0 }
+    val canonicalEpisodeId = if ((effSeason ?: 0) > 0 && (effEpisode ?: 0) > 0) {
+        MediaIdHelper.forEpisode(
+            imdbId = download.imdbId,
+            seriesId = download.seriesId ?: 0,
+            seasonNumber = effSeason ?: 0,
+            episodeNumber = effEpisode ?: 0,
+            title = download.title
+        )
+    } else {
+        null
+    }
+    val hasMatchingEpisodeToken = effSeason != null && effEpisode != null &&
+        activeMediaId.contains("_s${effSeason}_e${effEpisode}", ignoreCase = true)
+
+    return (activeInfoHash.isNotBlank() && activeInfoHash.equals(download.infoHash, ignoreCase = true)) ||
+        activeMediaId == download.infoHash ||
+        activeMediaId.contains(download.infoHash, ignoreCase = true) ||
+        (download.movieId != null && download.movieId > 0 && activeMediaId == download.movieId.toString()) ||
+        (canonicalEpisodeId != null && activeMediaId == canonicalEpisodeId) ||
+        hasMatchingEpisodeToken ||
+        activeMediaTitle.equals(download.title, ignoreCase = true)
 }
 
 internal fun shouldOpenFullscreenOnTvPlay(isTv: Boolean, isActive: Boolean, isPlaying: Boolean): Boolean =

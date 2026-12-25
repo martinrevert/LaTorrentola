@@ -80,6 +80,7 @@ import com.martinrevert.latorrentola.model.torrent.TorrentRelease
 import com.martinrevert.latorrentola.model.torrent.VideoQualityGroup
 import com.martinrevert.latorrentola.ui.components.MovieTorrentShimmerCard
 import com.martinrevert.latorrentola.ui.components.TorrentReleaseShimmerCard
+import com.martinrevert.latorrentola.ui.components.rememberCastRouteState
 import com.martinrevert.latorrentola.model.TMDB.TmdbActorDetail
 import com.martinrevert.latorrentola.model.TMDB.TmdbCastCredit
 import com.martinrevert.latorrentola.model.TMDB.TmdbMovieResult
@@ -138,6 +139,7 @@ fun MovieDetailScreen(
     val allDownloads by viewModel.allDownloads.collectAsState()
     val mediaController by MediaControllerHelper.rememberMediaController()
     val activeBuffer by TorrentDownloadService.activeBufferState.collectAsState()
+    val castRouteState = rememberCastRouteState()
     var showActorSheet by remember { mutableStateOf(false) }
     val actorSheetState = rememberBottomSheetState(
         initialValue = SheetValue.Hidden,
@@ -168,6 +170,8 @@ fun MovieDetailScreen(
         allDownloads = allDownloads,
         mediaController = mediaController,
         activeBuffer = activeBuffer,
+        isCasting = castRouteState.isCasting,
+        activeRouteName = castRouteState.activeRouteName,
         torrentHandlingMode = torrentHandlingMode,
         isWideScreen = isWideScreen,
         isTv = isTv,
@@ -242,6 +246,8 @@ private fun MovieDetailScreenContent(
     allDownloads: List<TorrentDownload> = emptyList(),
     mediaController: MediaController? = null,
     activeBuffer: TorrentBufferState? = null,
+    isCasting: Boolean = false,
+    activeRouteName: String = "",
     torrentHandlingMode: TorrentHandlingMode = TorrentHandlingMode.EXTERNAL_CLIENT,
     isWideScreen: Boolean,
     isTv: Boolean,
@@ -266,6 +272,57 @@ private fun MovieDetailScreenContent(
     val scrollState = rememberScrollState()
     val insufficientStorageState = remember { mutableStateOf<Pair<Long, Long>?>(null) }
     var torrentToDelete by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+    val handlePlayRelease: (Movie, TorrentRelease) -> Unit = { movie, release ->
+        val moviePoster = movie.mediumCoverImage ?: movie.largeCoverImage
+        val matchingDownload = allDownloads.firstOrNull { it.infoHash.equals(release.hash, ignoreCase = true) }
+        TorrentCardActionHandler.performVideoPlayAction(
+            context = context,
+            releaseHash = release.hash,
+            releaseTitle = movie.title ?: release.title,
+            releaseMagnetUri = release.magnetUrl.orEmpty(),
+            releaseSizeBytes = release.sizeBytes,
+            download = matchingDownload,
+            activeBuffer = activeBuffer,
+            mediaController = mediaController,
+            torrentHandlingMode = torrentHandlingMode,
+            isCasting = isCasting,
+            movieId = movie.id,
+            posterUrl = moviePoster,
+            imdbId = movie.imdbCode,
+            onInsufficientStorage = { available, required ->
+                insufficientStorageState.value = Pair(available, required)
+            },
+            onDownloadStarted = {
+                onReleaseClick(movie, release)
+            }
+        )
+    }
+
+    val handleDownloadRelease: (Movie, TorrentRelease) -> Unit = { movie, release ->
+        val moviePoster = movie.mediumCoverImage ?: movie.largeCoverImage
+        val matchingDownload = allDownloads.firstOrNull { it.infoHash.equals(release.hash, ignoreCase = true) }
+        TorrentCardActionHandler.performTorrentDownloadAction(
+            context = context,
+            releaseHash = release.hash,
+            releaseTitle = movie.title ?: release.title,
+            releaseMagnetUri = release.magnetUrl.orEmpty(),
+            releaseSizeBytes = release.sizeBytes,
+            download = matchingDownload,
+            activeBuffer = activeBuffer,
+            mediaController = mediaController,
+            torrentHandlingMode = torrentHandlingMode,
+            movieId = movie.id,
+            posterUrl = moviePoster,
+            imdbId = movie.imdbCode,
+            onInsufficientStorage = { available, required ->
+                insufficientStorageState.value = Pair(available, required)
+            },
+            onDownloadStarted = {
+                onReleaseClick(movie, release)
+            }
+        )
+    }
 
     if (isTv) {
         when (uiState) {
@@ -298,36 +355,16 @@ private fun MovieDetailScreenContent(
                     downloadedHashes = downloadedHashes,
                     allDownloads = allDownloads,
                     mediaController = mediaController,
+                    activeBuffer = activeBuffer,
+                    isCasting = isCasting,
+                    activeRouteName = activeRouteName,
                     torrentHandlingMode = torrentHandlingMode,
                     onBackClick = onBackClick,
                     onShareClick = { onShareClick(uiState.movie) },
                     onFavoriteToggle = { onFavoriteToggle(uiState.movie) },
                     onTorrentClick = { onTorrentClick(uiState.movie, it) },
-                    onReleaseClick = { release ->
-                        val moviePoster = uiState.movie.mediumCoverImage ?: uiState.movie.largeCoverImage
-                        val matchingDownload = allDownloads.firstOrNull { it.infoHash.equals(release.hash, ignoreCase = true) }
-                        TorrentCardActionHandler.performCardClick(
-                            context = context,
-                            releaseHash = release.hash,
-                            releaseTitle = uiState.movie.title ?: release.title,
-                            releaseMagnetUri = release.magnetUrl.orEmpty(),
-                            releaseSizeBytes = release.sizeBytes,
-                            download = matchingDownload,
-                            activeBuffer = activeBuffer,
-                            mediaController = mediaController,
-                            isTv = true,
-                            torrentHandlingMode = torrentHandlingMode,
-                            movieId = uiState.movie.id,
-                            posterUrl = moviePoster,
-                            imdbId = uiState.movie.imdbCode,
-                            onInsufficientStorage = { available, required ->
-                                insufficientStorageState.value = Pair(available, required)
-                            },
-                            onDownloadStarted = {
-                                onReleaseClick(uiState.movie, release)
-                            }
-                        )
-                    },
+                    onPlayRelease = { release -> handlePlayRelease(uiState.movie, release) },
+                    onDownloadRelease = { release -> handleDownloadRelease(uiState.movie, release) },
                     onReleaseLongClick = { release ->
                         torrentToDelete = release.hash to (uiState.movie.title ?: release.title)
                     },
@@ -400,37 +437,18 @@ private fun MovieDetailScreenContent(
                     downloadedHashes = downloadedHashes,
                     allDownloads = allDownloads,
                     mediaController = mediaController,
+                    activeBuffer = activeBuffer,
+                    isCasting = isCasting,
+                    activeRouteName = activeRouteName,
                     torrentHandlingMode = torrentHandlingMode,
+                    themeMode = themeMode,
                     isWideScreen = isWideScreen,
                     onBackClick = onBackClick,
                     onShareClick = { onShareClick(uiState.movie) },
                     onFavoriteToggle = { onFavoriteToggle(uiState.movie) },
                     onTorrentClick = { onTorrentClick(uiState.movie, it) },
-                    onReleaseClick = { release ->
-                        val moviePoster = uiState.movie.mediumCoverImage ?: uiState.movie.largeCoverImage
-                        val matchingDownload = allDownloads.firstOrNull { it.infoHash.equals(release.hash, ignoreCase = true) }
-                        TorrentCardActionHandler.performCardClick(
-                            context = context,
-                            releaseHash = release.hash,
-                            releaseTitle = uiState.movie.title ?: release.title,
-                            releaseMagnetUri = release.magnetUrl.orEmpty(),
-                            releaseSizeBytes = release.sizeBytes,
-                            download = matchingDownload,
-                            activeBuffer = activeBuffer,
-                            mediaController = mediaController,
-                            isTv = isTv,
-                            torrentHandlingMode = torrentHandlingMode,
-                            movieId = uiState.movie.id,
-                            posterUrl = moviePoster,
-                            imdbId = uiState.movie.imdbCode,
-                            onInsufficientStorage = { available, required ->
-                                insufficientStorageState.value = Pair(available, required)
-                            },
-                            onDownloadStarted = {
-                                onReleaseClick(uiState.movie, release)
-                            }
-                        )
-                    },
+                    onPlayRelease = { release -> handlePlayRelease(uiState.movie, release) },
+                    onDownloadRelease = { release -> handleDownloadRelease(uiState.movie, release) },
                     onReleaseLongClick = { release ->
                         torrentToDelete = release.hash to (uiState.movie.title ?: release.title)
                     },
@@ -508,7 +526,8 @@ private fun MovieDetailScreenContent(
             },
             onKeep = {
                 torrentToDelete = null
-            }
+            },
+            themeMode = themeMode
         )
     }
 }
@@ -537,13 +556,18 @@ private fun HandheldMovieDetailContent(
     downloadedHashes: Set<String>,
     allDownloads: List<TorrentDownload>,
     mediaController: MediaController?,
+    activeBuffer: TorrentBufferState? = null,
+    isCasting: Boolean = false,
+    activeRouteName: String = "",
     torrentHandlingMode: TorrentHandlingMode,
+    themeMode: Int? = null,
     isWideScreen: Boolean,
     onBackClick: () -> Unit,
     onShareClick: () -> Unit,
     onFavoriteToggle: () -> Unit,
     onTorrentClick: (Torrent) -> Unit,
-    onReleaseClick: (TorrentRelease) -> Unit,
+    onPlayRelease: (TorrentRelease) -> Unit = {},
+    onDownloadRelease: (TorrentRelease) -> Unit = {},
     onReleaseLongClick: (TorrentRelease) -> Unit,
     onAddLanguageToFilter: (String) -> Unit,
     onCastClick: (String) -> Unit,
@@ -965,10 +989,16 @@ private fun HandheldMovieDetailContent(
                             TorrentReleaseShimmerCard(
                                 release = release,
                                 isDownloaded = downloadedHashes.contains(release.hash.lowercase()) || matchingDownload?.state == TorrentDownloadService.STATE_COMPLETED,
-                                onClick = { onReleaseClick(release) },
-                                onLongClick = { onReleaseLongClick(release) },
+                                onPlayClick = { onPlayRelease(release) },
+                                onDownloadClick = { onDownloadRelease(release) },
+                                onDeleteClick = { onReleaseLongClick(release) },
                                 download = matchingDownload,
                                 mediaController = mediaController,
+                                activeBuffer = activeBuffer,
+                                isCasting = isCasting,
+                                activeRouteName = activeRouteName,
+                                torrentHandlingMode = torrentHandlingMode,
+                                themeMode = themeMode,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(vertical = 4.dp)
@@ -978,12 +1008,19 @@ private fun HandheldMovieDetailContent(
                 }
             } else {
                 movie.torrents?.forEach { torrent ->
+                    val matchingDownload = allDownloads.firstOrNull { it.infoHash.equals(torrent.hash, ignoreCase = true) }
                     TorrentItem(
                         movie = movie,
                         torrent = torrent,
-                        isDownloaded = downloadedHashes.contains(torrent.hash),
+                        isDownloaded = downloadedHashes.contains(torrent.hash) || matchingDownload?.state == TorrentDownloadService.STATE_COMPLETED,
                         onTorrentClick = onTorrentClick,
                         handlingMode = torrentHandlingMode,
+                        download = matchingDownload,
+                        mediaController = mediaController,
+                        activeBuffer = activeBuffer,
+                        isCasting = isCasting,
+                        activeRouteName = activeRouteName,
+                        themeMode = themeMode,
                         onInsufficientStorage = onInsufficientStorage
                     )
                 }
@@ -1459,12 +1496,16 @@ private fun TvMovieDetailContent(
     downloadedHashes: Set<String>,
     allDownloads: List<TorrentDownload>,
     mediaController: MediaController?,
+    activeBuffer: TorrentBufferState? = null,
+    isCasting: Boolean = false,
+    activeRouteName: String = "",
     torrentHandlingMode: TorrentHandlingMode,
     onBackClick: () -> Unit,
     onShareClick: () -> Unit,
     onFavoriteToggle: () -> Unit,
     onTorrentClick: (Torrent) -> Unit,
-    onReleaseClick: (TorrentRelease) -> Unit,
+    onPlayRelease: (TorrentRelease) -> Unit = {},
+    onDownloadRelease: (TorrentRelease) -> Unit = {},
     onReleaseLongClick: (TorrentRelease) -> Unit,
     onAddLanguageToFilter: (String) -> Unit,
     onCastClick: (String) -> Unit,
@@ -2063,10 +2104,16 @@ private fun TvMovieDetailContent(
                                 TorrentReleaseShimmerCard(
                                     release = release,
                                     isDownloaded = downloadedHashes.contains(release.hash.lowercase()) || matchingDownload?.state == TorrentDownloadService.STATE_COMPLETED,
-                                    onClick = { onReleaseClick(release) },
-                                    onLongClick = { onReleaseLongClick(release) },
+                                    onPlayClick = { onPlayRelease(release) },
+                                    onDownloadClick = { onDownloadRelease(release) },
+                                    onDeleteClick = { onReleaseLongClick(release) },
                                     download = matchingDownload,
                                     mediaController = mediaController,
+                                    activeBuffer = activeBuffer,
+                                    isCasting = isCasting,
+                                    activeRouteName = activeRouteName,
+                                    torrentHandlingMode = torrentHandlingMode,
+                                    themeMode = themeMode,
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(vertical = 4.dp)
@@ -2076,12 +2123,19 @@ private fun TvMovieDetailContent(
                     }
                 } else {
                     movie.torrents?.forEach { torrent ->
+                        val matchingDownload = allDownloads.firstOrNull { it.infoHash.equals(torrent.hash, ignoreCase = true) }
                         TorrentItem(
                             movie = movie,
                             torrent = torrent,
-                            isDownloaded = downloadedHashes.contains(torrent.hash),
+                            isDownloaded = downloadedHashes.contains(torrent.hash) || matchingDownload?.state == TorrentDownloadService.STATE_COMPLETED,
                             onTorrentClick = onTorrentClick,
                             handlingMode = torrentHandlingMode,
+                            download = matchingDownload,
+                            mediaController = mediaController,
+                            activeBuffer = activeBuffer,
+                            isCasting = isCasting,
+                            activeRouteName = activeRouteName,
+                            themeMode = themeMode,
                             onInsufficientStorage = onInsufficientStorage
                         )
                     }
@@ -2169,10 +2223,15 @@ fun MovieDetailContent(
     downloadedHashes: Set<String>,
     allDownloads: List<TorrentDownload> = emptyList(),
     mediaController: MediaController? = null,
+    activeBuffer: TorrentBufferState? = null,
+    isCasting: Boolean = false,
+    activeRouteName: String = "",
     torrentHandlingMode: TorrentHandlingMode = TorrentHandlingMode.EXTERNAL_CLIENT,
     isWideScreen: Boolean,
     isTv: Boolean,
     onTorrentClick: (Torrent) -> Unit,
+    onPlayRelease: ((TorrentRelease) -> Unit)? = null,
+    onDownloadRelease: ((TorrentRelease) -> Unit)? = null,
     onReleaseClick: ((TorrentRelease) -> Unit)? = null,
     onReleaseLongClick: ((TorrentRelease) -> Unit)? = null,
     onAddLanguageToFilter: (String) -> Unit,
@@ -2308,14 +2367,18 @@ fun MovieDetailContent(
                             TorrentReleaseShimmerCard(
                                 release = release,
                                 isDownloaded = downloadedHashes.contains(release.hash.lowercase()) || matchingDownload?.state == TorrentDownloadService.STATE_COMPLETED,
-                                onClick = { onReleaseClick?.invoke(release) },
-                                onLongClick = { onReleaseLongClick?.invoke(release) },
+                                onPlayClick = (onPlayRelease ?: onReleaseClick)?.let { cb -> { cb(release) } },
+                                onDownloadClick = onDownloadRelease?.let { cb -> { cb(release) } },
+                                onDeleteClick = onReleaseLongClick?.let { cb -> { cb(release) } },
                                 download = matchingDownload,
                                 mediaController = mediaController,
+                                activeBuffer = activeBuffer,
+                                isCasting = isCasting,
+                                activeRouteName = activeRouteName,
+                                torrentHandlingMode = torrentHandlingMode,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(vertical = 4.dp)
-                                    .then(if (focusReq != null) Modifier.focusRequester(focusReq) else Modifier),
+                                    .padding(vertical = 4.dp),
                                 focusRequester = focusReq
                             )
                         }
@@ -2324,12 +2387,18 @@ fun MovieDetailContent(
             } else {
                 movie.torrents?.forEachIndexed { index, torrent ->
                     val isFirstItem = index == 0 && movie.ytTrailerCode.isNullOrEmpty()
+                    val matchingDownload = allDownloads.firstOrNull { it.infoHash.equals(torrent.hash, ignoreCase = true) }
                     TorrentItem(
                         movie = movie,
                         torrent = torrent,
-                        isDownloaded = downloadedHashes.contains(torrent.hash),
+                        isDownloaded = downloadedHashes.contains(torrent.hash) || matchingDownload?.state == TorrentDownloadService.STATE_COMPLETED,
                         onTorrentClick = onTorrentClick,
                         handlingMode = torrentHandlingMode,
+                        download = matchingDownload,
+                        mediaController = mediaController,
+                        activeBuffer = activeBuffer,
+                        isCasting = isCasting,
+                        activeRouteName = activeRouteName,
                         onInsufficientStorage = onInsufficientStorage,
                         focusRequester = when {
                             isTv && index == 0 && !movie.cast.isNullOrEmpty() ->
@@ -2674,12 +2743,19 @@ fun TorrentItem(
     onTorrentClick: (Torrent) -> Unit,
     focusRequester: FocusRequester? = null,
     handlingMode: TorrentHandlingMode = TorrentHandlingMode.EXTERNAL_CLIENT,
-    onInsufficientStorage: (available: Long, required: Long) -> Unit = { _, _ -> }
+    onInsufficientStorage: (available: Long, required: Long) -> Unit = { _, _ -> },
+    download: TorrentDownload? = null,
+    mediaController: MediaController? = null,
+    activeBuffer: TorrentBufferState? = null,
+    isCasting: Boolean = false,
+    activeRouteName: String = "",
+    themeMode: Int? = null,
+    onDeleteClick: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val resources = LocalResources.current
 
-    val onTorrentClickInternal = {
+    val launchTorrent: (Boolean) -> Unit = { autoOpenPlayer ->
         val hash = torrent.hash
         if (!hash.isNullOrBlank()) {
             try {
@@ -2687,7 +2763,19 @@ fun TorrentItem(
                 val magnetUri = TorrentLaunchHelper.buildMagnetUri(hash, title)
                 val moviePoster = movie.mediumCoverImage ?: movie.largeCoverImage
                 val sizeBytes = torrent.sizeBytes?.toLongOrNull()
-                when (val result = TorrentLaunchHelper.launch(context, handlingMode, magnetUri, title, movieId = movie.id, posterUrl = moviePoster, requiredSizeBytes = sizeBytes, imdbId = movie.imdbCode)) {
+                val result = TorrentLaunchHelper.launch(
+                    context = context,
+                    mode = handlingMode,
+                    magnetUri = magnetUri,
+                    title = title,
+                    movieId = movie.id,
+                    posterUrl = moviePoster,
+                    requiredSizeBytes = sizeBytes,
+                    imdbId = movie.imdbCode,
+                    autoOpenPlayer = autoOpenPlayer,
+                    castWhenReady = autoOpenPlayer && isCasting
+                )
+                when (result) {
                     TorrentLaunchResult.Started -> {
                         onTorrentClick(torrent)
                     }
@@ -2705,13 +2793,21 @@ fun TorrentItem(
     val buttonModifier = Modifier
         .fillMaxWidth()
         .padding(vertical = 4.dp)
-        .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
 
     MovieTorrentShimmerCard(
         movie = movie,
         torrent = torrent,
         isDownloaded = isDownloaded,
-        onClick = onTorrentClickInternal,
+        onPlayClick = { launchTorrent(true) },
+        onDownloadClick = { launchTorrent(false) },
+        onDeleteClick = onDeleteClick,
+        download = download,
+        mediaController = mediaController,
+        activeBuffer = activeBuffer,
+        isCasting = isCasting,
+        activeRouteName = activeRouteName,
+        torrentHandlingMode = handlingMode,
+        themeMode = themeMode,
         modifier = buttonModifier,
         focusRequester = focusRequester
     )

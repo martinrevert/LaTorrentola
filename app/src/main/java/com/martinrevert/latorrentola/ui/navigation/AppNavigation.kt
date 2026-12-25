@@ -455,7 +455,8 @@ fun AppNavigation(
             }
             entry<Route.Downloads> {
                 TorrentDownloadsScreen(
-                    onBackClick = popBackStack
+                    onBackClick = popBackStack,
+                    themeMode = themeMode
                 )
             }
             entry<Route.ExternalMedia> {

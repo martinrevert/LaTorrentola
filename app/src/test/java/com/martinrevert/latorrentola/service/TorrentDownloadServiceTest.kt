@@ -1,5 +1,6 @@
 package com.martinrevert.latorrentola.service
 
+import android.content.Intent
 import android.util.Log
 import com.google.common.truth.Truth.assertThat
 import com.martinrevert.latorrentola.model.torrent.TorrentDownload
@@ -45,6 +46,8 @@ class TorrentDownloadServiceTest {
             .isEqualTo("com.martinrevert.latorrentola.action.PLAY_TORRENT_STREAM")
         assertThat(TorrentDownloadService.EXTRA_INFO_HASH)
             .isEqualTo("torrent_info_hash")
+        assertThat(TorrentDownloadService.EXTRA_AUTO_OPEN_PLAYER)
+            .isEqualTo("torrent_auto_open_player")
     }
 
     @Test
@@ -125,6 +128,16 @@ class TorrentDownloadServiceTest {
     fun `getReadyPlayerIntent returns null for non-registered hash`() {
         val intent = TorrentDownloadService.getReadyPlayerIntent("non_existent_hash")
         assertThat(intent).isNull()
+    }
+
+    @Test
+    fun `getReadyPlayerIntent resolves uppercase hash case-insensitively`() {
+        val intent = Intent()
+        val lowerHash = "aabbccddeeff00112233445566778899aabbccdd"
+        TorrentDownloadService.registerTestReadyPlayerIntent(lowerHash, intent)
+
+        assertThat(TorrentDownloadService.getReadyPlayerIntent(lowerHash.uppercase())).isSameInstanceAs(intent)
+        assertThat(TorrentDownloadService.getReadyPlayerIntent("  ${lowerHash.uppercase()}  ")).isSameInstanceAs(intent)
     }
 
     @Test

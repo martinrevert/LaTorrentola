@@ -51,17 +51,21 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.media3.session.MediaController
 import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.Surface as TvSurface
 import com.martinrevert.latorrentola.R
 import com.martinrevert.latorrentola.model.EZTV.EztvTorrent
 import com.martinrevert.latorrentola.model.EZTV.downloadInfoHash
 import com.martinrevert.latorrentola.model.torrent.TorrentDownload
+import com.martinrevert.latorrentola.model.torrent.TorrentHandlingMode
 import com.martinrevert.latorrentola.model.torrent.TorrentRelease
 import com.martinrevert.latorrentola.model.torrent.VideoQualityGroup
 import com.martinrevert.latorrentola.model.torrent.groupByQuality
 import com.martinrevert.latorrentola.network.NextEpisodeEvaluation
 import com.martinrevert.latorrentola.network.SeriesContinuationState
+import com.martinrevert.latorrentola.service.TorrentBufferState
 import com.martinrevert.latorrentola.service.TorrentDownloadService
 import com.martinrevert.latorrentola.ui.theme.LaTorrentolaTheme
 import com.martinrevert.latorrentola.utils.TorrentCardActionHandler
@@ -105,7 +109,12 @@ fun NextEpisodeTorrentDialog(
     releasesByQuality: Map<VideoQualityGroup, List<TorrentRelease>>? = null,
     downloadedHashes: Set<String> = emptySet(),
     allDownloads: List<TorrentDownload> = emptyList(),
-    mediaController: androidx.media3.session.MediaController? = null,
+    mediaController: MediaController? = null,
+    activeBuffer: TorrentBufferState? = null,
+    isCasting: Boolean = false,
+    activeRouteName: String = "",
+    torrentHandlingMode: TorrentHandlingMode = TorrentHandlingMode.LOCAL_PLAYBACK,
+    onDownloadTorrent: ((TorrentRelease) -> Unit)? = null,
     onDeleteTorrent: ((TorrentRelease) -> Unit)? = null,
     themeMode: Int? = null
 ) {
@@ -155,6 +164,11 @@ fun NextEpisodeTorrentDialog(
 
     val isInspection = LocalInspectionMode.current
     val isPreAndroid12 = !isInspection && (Build.VERSION.SDK_INT < Build.VERSION_CODES.S)
+    val observedBuffer = if (activeBuffer == null && !isInspection) {
+        TorrentDownloadService.activeBufferState.collectAsStateWithLifecycle().value
+    } else {
+        activeBuffer
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -415,28 +429,22 @@ fun NextEpisodeTorrentDialog(
                                                     key = { release -> "${qualityGroup.name}_${release.hash.ifBlank { release.title }}_${release.provider}" }
                                                 ) { release ->
                                                     val isFirst = release == firstRelease
-                                                    val itemModifier = Modifier
-                                                        .then(if (isFirst) Modifier.focusRequester(firstItemFocusRequester) else Modifier)
-                                                        .then(
-                                                            if (isTv) {
-                                                                Modifier.focusProperties {
-                                                                    if (isFirst) up = closeButtonFocusRequester
-                                                                }
-                                                            } else {
-                                                                Modifier
-                                                            }
-                                                        )
-
                                                     val isTorrentDownloaded = downloadedHashes.contains(release.hash.lowercase())
                                                     val matchingDownload = allDownloads.firstOrNull { it.infoHash.equals(release.hash, ignoreCase = true) }
                                                     TorrentReleaseShimmerCard(
                                                         release = release,
                                                         isDownloaded = isTorrentDownloaded || matchingDownload?.state == TorrentDownloadService.STATE_COMPLETED,
-                                                        onClick = { onTorrentSelected(release) },
-                                                        onLongClick = { releaseToDelete = release },
+                                                        onPlayClick = { onTorrentSelected(release) },
+                                                        onDownloadClick = onDownloadTorrent?.let { cb -> { cb(release) } },
+                                                        onDeleteClick = { releaseToDelete = release },
                                                         download = matchingDownload,
                                                         mediaController = mediaController,
-                                                        modifier = itemModifier,
+                                                        activeBuffer = observedBuffer,
+                                                        isCasting = isCasting,
+                                                        activeRouteName = activeRouteName,
+                                                        torrentHandlingMode = torrentHandlingMode,
+                                                        focusRequester = if (isFirst) firstItemFocusRequester else null,
+                                                        focusUpTarget = if (isFirst) closeButtonFocusRequester else null,
                                                         themeMode = effectiveThemeMode
                                                     )
                                                 }
@@ -639,23 +647,6 @@ fun NextEpisodeTorrentDialog(
         },
         onDismiss = onDismiss,
         themeMode = themeMode
-    )
-}
-
-/**
- * Individual torrent card row within the next episode dialog.
- */
-@Composable
-private fun TorrentOptionItem(
-    torrent: EztvTorrent,
-    isTv: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    NextEpisodeTorrentShimmerCard(
-        torrent = torrent,
-        onClick = onClick,
-        modifier = modifier
     )
 }
 

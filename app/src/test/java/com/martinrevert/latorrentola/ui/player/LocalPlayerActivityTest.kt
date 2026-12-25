@@ -12,6 +12,7 @@ import androidx.media3.exoplayer.video.MediaCodecVideoDecoderException
 import com.google.common.truth.Truth.assertThat
 import com.martinrevert.latorrentola.model.TMDB.TmdbTvSummary
 import com.martinrevert.latorrentola.model.YTS.Movie
+import com.martinrevert.latorrentola.model.torrent.TorrentDownload
 import com.martinrevert.latorrentola.network.OpenSubtitleResult
 import com.martinrevert.latorrentola.service.TorrentDownloadService
 import com.martinrevert.latorrentola.ui.components.isObsoleteSurfaceError
@@ -1322,6 +1323,64 @@ class LocalPlayerActivityTest {
                 downloadSpeedBytes = 0L
             )
         ).isEmpty()
+    }
+
+    @Test
+    fun `isNextEpisodeAlreadyReady rejects partial sparse files and accepts active completed or ready intent`() {
+        val pausedSparse = TorrentDownload(
+            infoHash = "hash1",
+            magnetUri = "magnet:?",
+            title = "Show S01E02",
+            state = TorrentDownloadService.STATE_PAUSED,
+            progressPercent = 25,
+            mediaPath = "/sparse/ep2.mkv",
+            castWhenReady = false,
+            updatedAtMillis = 1000L
+        )
+        val downloadingSparse = pausedSparse.copy(state = TorrentDownloadService.STATE_DOWNLOADING)
+        val ready = pausedSparse.copy(state = TorrentDownloadService.STATE_READY)
+        val completed = pausedSparse.copy(state = TorrentDownloadService.STATE_COMPLETED, progressPercent = 100)
+
+        assertThat(
+            isNextEpisodeAlreadyReady(
+                isCurrentItem = false,
+                matchingDownload = pausedSparse,
+                readyIntentPresent = true,
+                completedFileReadable = true
+            )
+        ).isFalse()
+        assertThat(
+            isNextEpisodeAlreadyReady(
+                isCurrentItem = false,
+                matchingDownload = downloadingSparse,
+                readyIntentPresent = false,
+                completedFileReadable = true
+            )
+        ).isFalse()
+        assertThat(
+            isNextEpisodeAlreadyReady(
+                isCurrentItem = false,
+                matchingDownload = ready,
+                readyIntentPresent = true,
+                completedFileReadable = false
+            )
+        ).isTrue()
+        assertThat(
+            isNextEpisodeAlreadyReady(
+                isCurrentItem = false,
+                matchingDownload = completed,
+                readyIntentPresent = false,
+                completedFileReadable = true
+            )
+        ).isTrue()
+        assertThat(
+            isNextEpisodeAlreadyReady(
+                isCurrentItem = true,
+                matchingDownload = pausedSparse,
+                readyIntentPresent = false,
+                completedFileReadable = false
+            )
+        ).isTrue()
     }
 }
 

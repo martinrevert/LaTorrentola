@@ -91,6 +91,7 @@ import com.martinrevert.latorrentola.ui.components.MovieDetailPlaceholder
 import com.martinrevert.latorrentola.ui.components.TorrentReleaseShimmerCard
 import com.martinrevert.latorrentola.ui.components.WatchProgressBar
 import com.martinrevert.latorrentola.ui.components.WatchProgressOptionDialog
+import com.martinrevert.latorrentola.ui.components.rememberCastRouteState
 import com.martinrevert.latorrentola.ui.theme.LaTorrentolaTheme
 import com.martinrevert.latorrentola.ui.theme.LightDarkPreviews
 import com.martinrevert.latorrentola.ui.theme.TvLaTorrentolaTheme
@@ -138,6 +139,7 @@ fun TvEpisodeDetailScreen(
     val allDownloads by viewModel.allDownloads.collectAsStateWithLifecycle()
     val mediaController by MediaControllerHelper.rememberMediaController()
     val activeBuffer by TorrentDownloadService.activeBufferState.collectAsStateWithLifecycle()
+    val castRouteState = rememberCastRouteState()
     var torrentToDelete by remember { mutableStateOf<Pair<String, String>?>(null) }
     val context = LocalContext.current
     val effectiveThemeMode = remember(context, themeMode) {
@@ -335,11 +337,16 @@ fun TvEpisodeDetailScreen(
                         downloadedHashes = state.downloadedHashes,
                         allDownloads = allDownloads,
                         mediaController = mediaController,
+                        activeBuffer = activeBuffer,
+                        torrentHandlingMode = torrentHandlingMode,
+                        isCasting = castRouteState.isCasting,
+                        activeRouteName = castRouteState.activeRouteName,
+                        themeMode = effectiveThemeMode,
                         backButtonFocusRequester = backButtonFocusRequester,
                         firstTorrentFocusRequester = if (isTv) firstTorrentFocusRequester else null,
                         onBackClick = onBackClick,
                         onHeaderLongClick = { showOptionDialog = true },
-                        onReleaseClick = { release ->
+                        onPlayRelease = { release ->
                             val title = "%s S%02dE%02d %s".format(
                                 state.seriesName,
                                 state.episode.seasonNumber,
@@ -348,7 +355,7 @@ fun TvEpisodeDetailScreen(
                             )
                             val nextEpisodeInfo = viewModel.getNextEpisodeInfo()?.let { ArrayList(it.map { item -> item.toString() }) }
                             val matchingDownload = allDownloads.firstOrNull { it.infoHash.equals(release.hash, ignoreCase = true) }
-                            TorrentCardActionHandler.performCardClick(
+                            TorrentCardActionHandler.performVideoPlayAction(
                                 context = context,
                                 releaseHash = release.hash,
                                 releaseTitle = title,
@@ -357,7 +364,37 @@ fun TvEpisodeDetailScreen(
                                 download = matchingDownload,
                                 activeBuffer = activeBuffer,
                                 mediaController = mediaController,
-                                isTv = isTv,
+                                torrentHandlingMode = torrentHandlingMode,
+                                isCasting = castRouteState.isCasting,
+                                seriesId = seriesId,
+                                seasonNumber = state.episode.seasonNumber,
+                                episodeNumber = state.episode.episodeNumber,
+                                posterUrl = state.posterUrl,
+                                nextEpisodeInfo = nextEpisodeInfo,
+                                imdbId = state.imdbId,
+                                onInsufficientStorage = { available, required ->
+                                    insufficientStorageState.value = Pair(available, required)
+                                }
+                            )
+                        },
+                        onDownloadRelease = { release ->
+                            val title = "%s S%02dE%02d %s".format(
+                                state.seriesName,
+                                state.episode.seasonNumber,
+                                state.episode.episodeNumber,
+                                release.title
+                            )
+                            val nextEpisodeInfo = viewModel.getNextEpisodeInfo()?.let { ArrayList(it.map { item -> item.toString() }) }
+                            val matchingDownload = allDownloads.firstOrNull { it.infoHash.equals(release.hash, ignoreCase = true) }
+                            TorrentCardActionHandler.performTorrentDownloadAction(
+                                context = context,
+                                releaseHash = release.hash,
+                                releaseTitle = title,
+                                releaseMagnetUri = release.magnetUrl.orEmpty(),
+                                releaseSizeBytes = release.sizeBytes,
+                                download = matchingDownload,
+                                activeBuffer = activeBuffer,
+                                mediaController = mediaController,
                                 torrentHandlingMode = torrentHandlingMode,
                                 seriesId = seriesId,
                                 seasonNumber = state.episode.seasonNumber,
@@ -379,7 +416,8 @@ fun TvEpisodeDetailScreen(
                             )
                             torrentToDelete = release.hash to title
                         },
-                        onTorrentClick = { torrent ->
+                        onDownloadTorrent = { torrent ->
+                            val hash = torrent.downloadInfoHash().orEmpty()
                             val title = "%s S%02dE%02d %s".format(
                                 state.seriesName,
                                 state.episode.seasonNumber,
@@ -387,36 +425,84 @@ fun TvEpisodeDetailScreen(
                                 torrent.title
                             )
                             val magnetUri = torrent.magnetUrl.ifBlank {
-                                torrent.hash.takeIf(String::isNotBlank)?.let {
+                                hash.takeIf(String::isNotBlank)?.let {
                                     TorrentLaunchHelper.buildMagnetUri(it, title)
                                 }.orEmpty()
                             }
                             if (magnetUri.isNotBlank()) {
                                 val nextEpisodeInfo = viewModel.getNextEpisodeInfo()?.let { ArrayList(it.map { item -> item.toString() }) }
-                                val sizeBytes = torrent.sizeBytes?.toLongOrNull()
-                                when (
-                                    val result = TorrentLaunchHelper.launch(
-                                        context,
-                                        torrentHandlingMode,
-                                        magnetUri,
-                                        title,
-                                        nextEpisodeInfo,
-                                        seriesId = seriesId,
-                                        seasonNumber = state.episode.seasonNumber,
-                                        episodeNumber = state.episode.episodeNumber,
-                                        posterUrl = state.posterUrl,
-                                        requiredSizeBytes = sizeBytes,
-                                        imdbId = state.imdbId
-                                    )
-                                ) {
-                                    TorrentLaunchResult.Started -> {
-                                        // Launch started
+                                val matchingDownload = allDownloads.firstOrNull { hash.isNotBlank() && it.infoHash.equals(hash, ignoreCase = true) }
+                                TorrentCardActionHandler.performTorrentDownloadAction(
+                                    context = context,
+                                    releaseHash = hash,
+                                    releaseTitle = title,
+                                    releaseMagnetUri = magnetUri,
+                                    releaseSizeBytes = torrent.sizeBytes?.toLongOrNull(),
+                                    download = matchingDownload,
+                                    activeBuffer = activeBuffer,
+                                    mediaController = mediaController,
+                                    torrentHandlingMode = torrentHandlingMode,
+                                    seriesId = seriesId,
+                                    seasonNumber = state.episode.seasonNumber,
+                                    episodeNumber = state.episode.episodeNumber,
+                                    posterUrl = state.posterUrl,
+                                    nextEpisodeInfo = nextEpisodeInfo,
+                                    imdbId = state.imdbId,
+                                    onInsufficientStorage = { available, required ->
+                                        insufficientStorageState.value = Pair(available, required)
                                     }
-                                    is TorrentLaunchResult.InsufficientStorage -> {
-                                        insufficientStorageState.value = Pair(result.availableBytes, result.requiredBytes)
+                                )
+                            }
+                        },
+                        onDeleteTorrent = { torrent ->
+                            val hash = torrent.downloadInfoHash().orEmpty()
+                            if (hash.isNotBlank()) {
+                                val title = "%s S%02dE%02d %s".format(
+                                    state.seriesName,
+                                    state.episode.seasonNumber,
+                                    state.episode.episodeNumber,
+                                    torrent.title
+                                )
+                                torrentToDelete = hash to title
+                            }
+                        },
+                        onTorrentClick = { torrent ->
+                            val hash = torrent.downloadInfoHash().orEmpty()
+                            val title = "%s S%02dE%02d %s".format(
+                                state.seriesName,
+                                state.episode.seasonNumber,
+                                state.episode.episodeNumber,
+                                torrent.title
+                            )
+                            val magnetUri = torrent.magnetUrl.ifBlank {
+                                hash.takeIf(String::isNotBlank)?.let {
+                                    TorrentLaunchHelper.buildMagnetUri(it, title)
+                                }.orEmpty()
+                            }
+                            if (magnetUri.isNotBlank()) {
+                                val nextEpisodeInfo = viewModel.getNextEpisodeInfo()?.let { ArrayList(it.map { item -> item.toString() }) }
+                                val matchingDownload = allDownloads.firstOrNull { hash.isNotBlank() && it.infoHash.equals(hash, ignoreCase = true) }
+                                TorrentCardActionHandler.performVideoPlayAction(
+                                    context = context,
+                                    releaseHash = hash,
+                                    releaseTitle = title,
+                                    releaseMagnetUri = magnetUri,
+                                    releaseSizeBytes = torrent.sizeBytes?.toLongOrNull(),
+                                    download = matchingDownload,
+                                    activeBuffer = activeBuffer,
+                                    mediaController = mediaController,
+                                    torrentHandlingMode = torrentHandlingMode,
+                                    isCasting = castRouteState.isCasting,
+                                    seriesId = seriesId,
+                                    seasonNumber = state.episode.seasonNumber,
+                                    episodeNumber = state.episode.episodeNumber,
+                                    posterUrl = state.posterUrl,
+                                    nextEpisodeInfo = nextEpisodeInfo,
+                                    imdbId = state.imdbId,
+                                    onInsufficientStorage = { available, required ->
+                                        insufficientStorageState.value = Pair(available, required)
                                     }
-                                    else -> {}
-                                }
+                                )
                             }
                         }
                     )
@@ -469,7 +555,8 @@ fun TvEpisodeDetailScreen(
             },
             onKeep = {
                 torrentToDelete = null
-            }
+            },
+            themeMode = effectiveThemeMode
         )
     }
 }
@@ -491,12 +578,21 @@ private fun EpisodeDetailContent(
     downloadedHashes: Set<String> = emptySet(),
     allDownloads: List<TorrentDownload> = emptyList(),
     mediaController: MediaController? = null,
+    activeBuffer: TorrentBufferState? = null,
+    torrentHandlingMode: TorrentHandlingMode = TorrentHandlingMode.LOCAL_PLAYBACK,
+    isCasting: Boolean = false,
+    activeRouteName: String = "",
+    themeMode: Int? = null,
     backButtonFocusRequester: FocusRequester,
     firstTorrentFocusRequester: FocusRequester?,
     onBackClick: () -> Unit,
     onHeaderLongClick: (() -> Unit)? = null,
+    onPlayRelease: ((TorrentRelease) -> Unit)? = null,
+    onDownloadRelease: ((TorrentRelease) -> Unit)? = null,
     onReleaseClick: ((TorrentRelease) -> Unit)? = null,
     onReleaseLongClick: ((TorrentRelease) -> Unit)? = null,
+    onDownloadTorrent: ((EztvTorrent) -> Unit)? = null,
+    onDeleteTorrent: ((EztvTorrent) -> Unit)? = null,
     onTorrentClick: (EztvTorrent) -> Unit
 ) {
     val context = LocalContext.current
@@ -766,10 +862,16 @@ private fun EpisodeDetailContent(
                                                 TorrentReleaseShimmerCard(
                                                     release = release,
                                                     isDownloaded = isTorrentDownloaded || matchingDownload?.state == TorrentDownloadService.STATE_COMPLETED,
-                                                    onClick = { onReleaseClick?.invoke(release) },
-                                                    onLongClick = { onReleaseLongClick?.invoke(release) },
+                                                    onPlayClick = (onPlayRelease ?: onReleaseClick)?.let { cb -> { cb(release) } },
+                                                    onDownloadClick = onDownloadRelease?.let { cb -> { cb(release) } },
+                                                    onDeleteClick = onReleaseLongClick?.let { cb -> { cb(release) } },
                                                     download = matchingDownload,
-                                                    mediaController = mediaController
+                                                    mediaController = mediaController,
+                                                    activeBuffer = activeBuffer,
+                                                    isCasting = isCasting,
+                                                    activeRouteName = activeRouteName,
+                                                    torrentHandlingMode = torrentHandlingMode,
+                                                    themeMode = themeMode
                                                 )
                                             }
                                         }
@@ -791,15 +893,18 @@ private fun EpisodeDetailContent(
                                     TorrentReleaseShimmerCard(
                                         release = release,
                                         isDownloaded = isTorrentDownloaded || matchingDownload?.state == TorrentDownloadService.STATE_COMPLETED,
-                                        onClick = { onReleaseClick?.invoke(release) },
-                                        onLongClick = { onReleaseLongClick?.invoke(release) },
+                                        onPlayClick = (onPlayRelease ?: onReleaseClick)?.let { cb -> { cb(release) } },
+                                        onDownloadClick = onDownloadRelease?.let { cb -> { cb(release) } },
+                                        onDeleteClick = onReleaseLongClick?.let { cb -> { cb(release) } },
                                         download = matchingDownload,
                                         mediaController = mediaController,
-                                        modifier = if (isFirst && firstTorrentFocusRequester != null) {
-                                            Modifier
-                                                .focusRequester(firstTorrentFocusRequester)
-                                                .focusProperties { up = backButtonFocusRequester }
-                                        } else Modifier
+                                        activeBuffer = activeBuffer,
+                                        isCasting = isCasting,
+                                        activeRouteName = activeRouteName,
+                                        torrentHandlingMode = torrentHandlingMode,
+                                        themeMode = themeMode,
+                                        focusRequester = if (isFirst) firstTorrentFocusRequester else null,
+                                        focusUpTarget = if (isFirst) backButtonFocusRequester else null
                                     )
                                 }
                             }
@@ -816,16 +921,26 @@ private fun EpisodeDetailContent(
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     torrents.forEachIndexed { index, torrent ->
-                        val isTorrentDownloaded = torrent.downloadInfoHash()?.let(downloadedHashes::contains) == true
+                        val torrentHash = torrent.downloadInfoHash().orEmpty()
+                        val isTorrentDownloaded = torrentHash.isNotBlank() && downloadedHashes.contains(torrentHash)
+                        val matchingDownload = allDownloads.firstOrNull {
+                            torrentHash.isNotBlank() && it.infoHash.equals(torrentHash, ignoreCase = true)
+                        }
                         EpisodeTorrentShimmerCard(
                             torrent = torrent,
-                            isDownloaded = isTorrentDownloaded,
-                            onClick = { onTorrentClick(torrent) },
-                            modifier = if (index == 0 && firstTorrentFocusRequester != null) {
-                                Modifier
-                                    .focusRequester(firstTorrentFocusRequester)
-                                    .focusProperties { up = backButtonFocusRequester }
-                            } else Modifier
+                            isDownloaded = isTorrentDownloaded || matchingDownload?.state == TorrentDownloadService.STATE_COMPLETED,
+                            onPlayClick = { onTorrentClick(torrent) },
+                            onDownloadClick = onDownloadTorrent?.let { cb -> { cb(torrent) } },
+                            onDeleteClick = onDeleteTorrent?.let { cb -> { cb(torrent) } },
+                            download = matchingDownload,
+                            mediaController = mediaController,
+                            activeBuffer = activeBuffer,
+                            isCasting = isCasting,
+                            activeRouteName = activeRouteName,
+                            torrentHandlingMode = torrentHandlingMode,
+                            themeMode = themeMode,
+                            focusRequester = if (index == 0) firstTorrentFocusRequester else null,
+                            focusUpTarget = if (index == 0) backButtonFocusRequester else null
                         )
                     }
                 }

@@ -162,4 +162,49 @@ class TorrentDownloadsViewModelTest {
         assertThat(shouldOpenFullscreenOnTvPlay(isTv = false, isActive = true, isPlaying = false)).isFalse()
         assertThat(shouldOpenFullscreenOnTvPlay(isTv = false, isActive = true, isPlaying = true)).isFalse()
     }
+
+    @Test
+    fun `isDownloadActiveInPlayer matches infoHash, canonical episode id, movieId, and title`() {
+        val episodeDownload = TorrentDownload(
+            infoHash = "abc123",
+            magnetUri = "magnet:?",
+            title = "Breaking Bad S01E02 1080p",
+            state = TorrentDownloadService.STATE_COMPLETED,
+            progressPercent = 100,
+            mediaPath = "/ep.mkv",
+            castWhenReady = false,
+            updatedAtMillis = 1000L,
+            seriesId = 1396,
+            seasonNumber = 1,
+            episodeNumber = 2,
+            imdbId = "tt0903747"
+        )
+        val movieDownload = TorrentDownload(
+            infoHash = "def456",
+            magnetUri = "magnet:?",
+            title = "Inception (2010) 1080p",
+            state = TorrentDownloadService.STATE_COMPLETED,
+            progressPercent = 100,
+            mediaPath = "/movie.mkv",
+            castWhenReady = false,
+            updatedAtMillis = 1000L,
+            movieId = 550
+        )
+
+        assertThat(
+            isDownloadActiveInPlayer(episodeDownload, activeInfoHash = "ABC123", activeMediaId = "", activeMediaTitle = "")
+        ).isTrue()
+        assertThat(
+            isDownloadActiveInPlayer(episodeDownload, activeInfoHash = "", activeMediaId = "tt0903747_s1_e2", activeMediaTitle = "Different Display Title")
+        ).isTrue()
+        assertThat(
+            isDownloadActiveInPlayer(movieDownload, activeInfoHash = "", activeMediaId = "550", activeMediaTitle = "Inception")
+        ).isTrue()
+        assertThat(
+            isDownloadActiveInPlayer(movieDownload, activeInfoHash = "", activeMediaId = "tt9999999", activeMediaTitle = "Inception (2010) 1080p")
+        ).isTrue()
+        assertThat(
+            isDownloadActiveInPlayer(movieDownload, activeInfoHash = "other", activeMediaId = "tt9999999", activeMediaTitle = "Other Movie")
+        ).isFalse()
+    }
 }
