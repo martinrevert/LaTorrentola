@@ -1,5 +1,6 @@
 package com.martinrevert.latorrentola.service
 
+import android.app.ActivityManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -1037,9 +1038,15 @@ class TorrentDownloadService : Service() {
         }
 
         val isTv = isTvDevice()
+        val isLowRam = try {
+            (getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)?.isLowRamDevice == true
+        } catch (_: Exception) {
+            false
+        }
         val sessionStateFile = TorrentSessionConfig.resolveSessionStateFile(filesDir)
         val sessionParams = TorrentSessionConfig.buildSessionParams(
             isTv = isTv,
+            isLowRam = isLowRam,
             sessionStateFile = sessionStateFile
         )
         val manager = SessionManager()

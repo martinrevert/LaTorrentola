@@ -55,6 +55,16 @@ class TorrentSessionConfigTest {
         assertThat(sp.uploadRateLimit()).isEqualTo(0)
         assertThat(sp.getInteger(settings_pack.int_types.aio_threads.swigValue())).isEqualTo(2)
         assertThat(sp.getInteger(settings_pack.int_types.hashing_threads.swigValue())).isEqualTo(1)
+        assertThat(sp.getInteger(settings_pack.int_types.max_queued_disk_bytes.swigValue())).isEqualTo(8 * 1024 * 1024)
+    }
+
+    @Test
+    fun `buildSessionParams keeps 2 MB disk queue on low-RAM TV devices`() {
+        assumeTrue("Native libtorrent4j not available on host JVM", nativeLoaded)
+        val params = TorrentSessionConfig.buildSessionParams(isTv = true, isLowRam = true)
+        val sp = params.settings
+
+        assertThat(sp.getInteger(settings_pack.int_types.max_queued_disk_bytes.swigValue())).isEqualTo(2 * 1024 * 1024)
     }
 
     @Test
@@ -74,6 +84,7 @@ class TorrentSessionConfigTest {
         assertThat(sp.uploadRateLimit()).isEqualTo(0)
         assertThat(sp.getInteger(settings_pack.int_types.aio_threads.swigValue())).isEqualTo(2)
         assertThat(sp.getInteger(settings_pack.int_types.hashing_threads.swigValue())).isEqualTo(1)
+        assertThat(sp.getInteger(settings_pack.int_types.max_queued_disk_bytes.swigValue())).isEqualTo(4 * 1024 * 1024)
     }
 
     @Test

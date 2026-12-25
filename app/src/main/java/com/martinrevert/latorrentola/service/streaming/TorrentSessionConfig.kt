@@ -84,7 +84,13 @@ object TorrentSessionConfig {
         pack.downloadRateLimit(0)
 
         // 6. Memory & socket buffer watermarks for gigabit/Wi-Fi 6 throughput
-        val maxWatermark = if (isTv || isLowRam) 2 * 1024 * 1024 else 4 * 1024 * 1024
+        // On Android TV, allow an 8 MB disk write queue (2 MB on low-RAM) to absorb write stalls
+        // on external USB/NTFS storage without throttling libtorrent network requests.
+        val maxWatermark = when {
+            isLowRam -> 2 * 1024 * 1024
+            isTv -> 8 * 1024 * 1024
+            else -> 4 * 1024 * 1024
+        }
         pack.setInteger(settings_pack.int_types.send_buffer_low_watermark.swigValue(), 64 * 1024)
         pack.setInteger(settings_pack.int_types.send_buffer_watermark.swigValue(), 1024 * 1024)
         pack.setInteger(settings_pack.int_types.send_buffer_watermark_factor.swigValue(), 150)

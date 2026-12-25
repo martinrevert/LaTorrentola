@@ -474,4 +474,23 @@
     <string name="app_update_ready_to_install_message">Update verified and ready to install. Tap below to launch the installer.</string>
     <string name="app_update_error_checksum">SHA-256 integrity check failed. The downloaded file may be corrupted. Please retry.</string>
     <string name="app_update_error_download">Could not download the update. Please check your connection and retry.</string>
+
+    <!-- Stats for Nerds -->
+    <string name="stats_for_nerds_title_cast">Stats for Nerds (Google Cast)</string>
+    <string name="stats_for_nerds_title_exoplayer">Stats for Nerds (ExoPlayer)</string>
+    <string name="stats_for_nerds_device">Device: %1$s (%2$s)</string>
+    <string name="stats_for_nerds_state_playing">Playing</string>
+    <string name="stats_for_nerds_state_paused">Paused</string>
+    <string name="stats_for_nerds_state_buffering">Buffering</string>
+    <string name="stats_for_nerds_state_connected">Connected</string>
+    <string name="stats_for_nerds_local_network">Local network</string>
+    <string name="stats_for_nerds_status">Status: %1$s (%2$sx) · Vol: %3$d%% · IP: %4$s</string>
+    <string name="stats_for_nerds_format">Format: %1$s</string>
+    <string name="stats_for_nerds_format_url">Format: %1$s · URL: %2$s</string>
+    <string name="stats_for_nerds_subtitle">Subtitle: %1$s</string>
+    <string name="stats_for_nerds_subtitle_none">None / Native</string>
+    <string name="stats_for_nerds_video">Video: %1$dx%2$d @ %3$dfps (%4$s)</string>
+    <string name="stats_for_nerds_audio">Audio: %1$s (%2$d ch)</string>
+    <string name="stats_for_nerds_buffer">Buffer: %1$ds buffered</string>
+    <string name="stats_for_nerds_torrent">Torrent: %1$d%% verified%2$s · Seeds: %3$d | Peers: %4$d (%5$s)</string>
 </resources>

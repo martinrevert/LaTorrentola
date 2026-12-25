@@ -472,4 +472,23 @@
     <string name="app_update_ready_to_install_message">Actualización verificada y lista para instalar. Pulsa el botón para abrir el instalador.</string>
     <string name="app_update_error_checksum">Falló la verificación de integridad SHA-256. El archivo descargado podría estar incompleto o dañado. Reintenta la descarga.</string>
     <string name="app_update_error_download">No se pudo descargar la actualización. Verifica tu conexión a internet y vuelve a intentarlo.</string>
+
+    <!-- Stats for Nerds -->
+    <string name="stats_for_nerds_title_cast">Stats for Nerds (Google Cast)</string>
+    <string name="stats_for_nerds_title_exoplayer">Stats for Nerds (ExoPlayer)</string>
+    <string name="stats_for_nerds_device">Dispositivo: %1$s (%2$s)</string>
+    <string name="stats_for_nerds_state_playing">Reproduciendo</string>
+    <string name="stats_for_nerds_state_paused">Pausado</string>
+    <string name="stats_for_nerds_state_buffering">Cargando</string>
+    <string name="stats_for_nerds_state_connected">Conectado</string>
+    <string name="stats_for_nerds_local_network">Red local</string>
+    <string name="stats_for_nerds_status">Estado: %1$s (%2$sx) · Vol: %3$d%% · IP: %4$s</string>
+    <string name="stats_for_nerds_format">Formato: %1$s</string>
+    <string name="stats_for_nerds_format_url">Formato: %1$s · URL: %2$s</string>
+    <string name="stats_for_nerds_subtitle">Subtítulo: %1$s</string>
+    <string name="stats_for_nerds_subtitle_none">Ninguno / Nativo</string>
+    <string name="stats_for_nerds_video">Video: %1$dx%2$d @ %3$dfps (%4$s)</string>
+    <string name="stats_for_nerds_audio">Audio: %1$s (%2$d ch)</string>
+    <string name="stats_for_nerds_buffer">Búfer: %1$ds en búfer</string>
+    <string name="stats_for_nerds_torrent">Torrent: %1$d%% verificado%2$s · Seeds: %3$d | Peers: %4$d (%5$s)</string>
 </resources>

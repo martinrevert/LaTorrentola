@@ -263,6 +263,7 @@ import com.martinrevert.latorrentola.ui.components.PlaybackDecodingError
 import com.martinrevert.latorrentola.ui.components.PlaybackErrorDialog
 import com.martinrevert.latorrentola.ui.components.WatchProgressBar
 import com.martinrevert.latorrentola.ui.components.WatchProgressSlider
+import com.martinrevert.latorrentola.ui.components.formatTransferRate
 import com.martinrevert.latorrentola.ui.components.isStuckPlayerError
 import com.martinrevert.latorrentola.ui.components.isObsoleteSurfaceError
 import com.martinrevert.latorrentola.ui.components.resolvePlaybackDecodingError
@@ -6667,11 +6668,9 @@ fun StatsForNerdsOverlay(
 ) {
     val context = LocalContext.current
     val isCasting = controller.deviceInfo.playbackType == DeviceInfo.PLAYBACK_TYPE_REMOTE
-    var line1 by remember { mutableStateOf("") }
-    var line2 by remember { mutableStateOf("") }
-    var line3 by remember { mutableStateOf("") }
-    var line4 by remember { mutableStateOf("") }
-    var lineTorrent by remember { mutableStateOf("") }
+    var castSnapshot by remember { mutableStateOf<StatsForNerdsCastSnapshot?>(null) }
+    var localSnapshot by remember { mutableStateOf<StatsForNerdsLocalSnapshot?>(null) }
+    var torrentSnapshot by remember { mutableStateOf<StatsForNerdsTorrentSnapshot?>(null) }
 
     LaunchedEffect(controller, isCasting, torrentInfoHash) {
         while (true) {
@@ -6680,58 +6679,126 @@ fun StatsForNerdsOverlay(
                 val dev = castSession?.castDevice
                 val rmc = castSession?.remoteMediaClient
 
-                line1 = "Dispositivo: ${dev?.friendlyName ?: "Cast"} (${dev?.modelName ?: "Google Cast"})"
-                val stateStr = when (rmc?.playerState) {
-                    MediaStatus.PLAYER_STATE_PLAYING -> "Playing"
-                    MediaStatus.PLAYER_STATE_PAUSED -> "Paused"
-                    MediaStatus.PLAYER_STATE_BUFFERING -> "Buffering"
-                    else -> "Conectado"
-                }
-                val ip = dev?.inetAddress?.hostAddress ?: "Red local"
-                val speed = rmc?.mediaStatus?.playbackRate ?: 1.0
-                val vol = ((rmc?.mediaStatus?.streamVolume ?: 1.0) * 100).toInt()
-                line2 = "Estado: $stateStr (${speed}x) · Vol: $vol% · IP: $ip"
-
-                val contentUrl = rmc?.mediaInfo?.contentUrl ?: rmc?.mediaInfo?.contentId.orEmpty()
-                val mime = rmc?.mediaInfo?.contentType ?: "video/mp4"
-                line3 = if (contentUrl.isNotBlank()) "Formato: $mime · URL: $contentUrl" else "Formato: $mime"
-
                 val activeTrackIds = rmc?.mediaStatus?.activeTrackIds ?: longArrayOf()
                 val tracks = rmc?.mediaInfo?.mediaTracks.orEmpty()
                 val activeSub = tracks.firstOrNull { activeTrackIds.contains(it.id) && it.type == MediaTrack.TYPE_TEXT }
-                val subLabel = activeSub?.name ?: activeSub?.language ?: "Ninguno / Nativo"
-                line4 = "Subtítulo: $subLabel"
+                castSnapshot = StatsForNerdsCastSnapshot(
+                    deviceName = dev?.friendlyName ?: "Cast",
+                    deviceModel = dev?.modelName ?: "Google Cast",
+                    playerState = rmc?.playerState,
+                    playbackRate = rmc?.mediaStatus?.playbackRate ?: 1.0,
+                    volumePercent = ((rmc?.mediaStatus?.streamVolume ?: 1.0) * 100).toInt(),
+                    ipAddress = dev?.inetAddress?.hostAddress,
+                    mimeType = rmc?.mediaInfo?.contentType ?: "video/mp4",
+                    contentUrl = rmc?.mediaInfo?.contentUrl ?: rmc?.mediaInfo?.contentId.orEmpty(),
+                    subtitleLabel = activeSub?.name ?: activeSub?.language
+                )
+                localSnapshot = null
             } else {
                 val videoGroup = controller.currentTracks.groups.firstOrNull { it.type == C.TRACK_TYPE_VIDEO && it.isSelected }
                 val vFormat = videoGroup?.getTrackFormat(0)
-
                 val audioGroup = controller.currentTracks.groups.firstOrNull { it.type == C.TRACK_TYPE_AUDIO && it.isSelected }
                 val aFormat = audioGroup?.getTrackFormat(0)
-
                 val size = controller.videoSize
-                line1 = "Video: ${size.width}x${size.height} @ ${vFormat?.frameRate?.toInt() ?: 0}fps (${vFormat?.codecs ?: vFormat?.sampleMimeType ?: "N/A"})"
-                line2 = "Audio: ${aFormat?.sampleMimeType ?: "N/A"} (${aFormat?.channelCount ?: 0} ch)"
-                val buf = (controller.bufferedPosition - controller.currentPosition).coerceAtLeast(0L) / 1000L
-                line3 = "Buffer: ${buf}s buffered"
-                line4 = ""
+                localSnapshot = StatsForNerdsLocalSnapshot(
+                    videoWidth = size.width,
+                    videoHeight = size.height,
+                    videoFps = vFormat?.frameRate?.toInt() ?: 0,
+                    videoCodec = vFormat?.codecs ?: vFormat?.sampleMimeType ?: "N/A",
+                    audioMime = aFormat?.sampleMimeType ?: "N/A",
+                    audioChannels = aFormat?.channelCount ?: 0,
+                    bufferSeconds = (controller.bufferedPosition - controller.currentPosition).coerceAtLeast(0L) / 1000L
+                )
+                castSnapshot = null
             }
 
             if (torrentInfoHash.isNotBlank() && torrentDownloadDao != null) {
                 try {
                     val torrent = torrentDownloadDao.get(torrentInfoHash)
                     if (torrent != null) {
-                        lineTorrent = "Torrent: ${torrent.progressPercent}% verificado · Semillas: ${torrent.numSeeds} | Pares: ${torrent.numPeers} (${torrent.state})"
+                        val activeBuffer = TorrentDownloadService.activeBufferState.value
+                            ?.takeIf { it.infoHash.equals(torrentInfoHash, ignoreCase = true) }
+                        torrentSnapshot = StatsForNerdsTorrentSnapshot(
+                            progressPercent = torrent.progressPercent,
+                            numSeeds = torrent.numSeeds,
+                            numPeers = torrent.numPeers,
+                            state = torrent.state,
+                            downloadSpeedBytes = activeBuffer?.downloadSpeedBytes ?: 0L
+                        )
+                    } else {
+                        torrentSnapshot = null
                     }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     // Ignore non-cancellation errors
                 }
+            } else {
+                torrentSnapshot = null
             }
 
             delay(1.seconds)
         }
     }
+
+    val line1: String
+    val line2: String
+    val line3: String
+    val line4: String
+    if (isCasting) {
+        val snap = castSnapshot
+        if (snap != null) {
+            line1 = stringResource(R.string.stats_for_nerds_device, snap.deviceName, snap.deviceModel)
+            val stateStr = when (snap.playerState) {
+                MediaStatus.PLAYER_STATE_PLAYING -> stringResource(R.string.stats_for_nerds_state_playing)
+                MediaStatus.PLAYER_STATE_PAUSED -> stringResource(R.string.stats_for_nerds_state_paused)
+                MediaStatus.PLAYER_STATE_BUFFERING -> stringResource(R.string.stats_for_nerds_state_buffering)
+                else -> stringResource(R.string.stats_for_nerds_state_connected)
+            }
+            val ip = snap.ipAddress ?: stringResource(R.string.stats_for_nerds_local_network)
+            line2 = stringResource(R.string.stats_for_nerds_status, stateStr, snap.playbackRate.toString(), snap.volumePercent, ip)
+            line3 = if (snap.contentUrl.isNotBlank()) {
+                stringResource(R.string.stats_for_nerds_format_url, snap.mimeType, snap.contentUrl)
+            } else {
+                stringResource(R.string.stats_for_nerds_format, snap.mimeType)
+            }
+            val subLabel = snap.subtitleLabel ?: stringResource(R.string.stats_for_nerds_subtitle_none)
+            line4 = stringResource(R.string.stats_for_nerds_subtitle, subLabel)
+        } else {
+            line1 = ""
+            line2 = ""
+            line3 = ""
+            line4 = ""
+        }
+    } else {
+        val snap = localSnapshot
+        if (snap != null) {
+            line1 = stringResource(R.string.stats_for_nerds_video, snap.videoWidth, snap.videoHeight, snap.videoFps, snap.videoCodec)
+            line2 = stringResource(R.string.stats_for_nerds_audio, snap.audioMime, snap.audioChannels)
+            line3 = stringResource(R.string.stats_for_nerds_buffer, snap.bufferSeconds)
+            line4 = ""
+        } else {
+            line1 = ""
+            line2 = ""
+            line3 = ""
+            line4 = ""
+        }
+    }
+
+    val lineTorrent = torrentSnapshot?.let { snap ->
+        val speedSegment = formatStatsForNerdsSpeedSegment(
+            state = snap.state,
+            downloadSpeedBytes = snap.downloadSpeedBytes
+        )
+        stringResource(
+            R.string.stats_for_nerds_torrent,
+            snap.progressPercent,
+            speedSegment,
+            snap.numSeeds,
+            snap.numPeers,
+            snap.state
+        )
+    }.orEmpty()
 
     Surface(
         color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.88f),
@@ -6740,7 +6807,9 @@ fun StatsForNerdsOverlay(
     ) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(
-                text = if (isCasting) "Stats for Nerds (Google Cast)" else "Stats for Nerds (ExoPlayer)",
+                text = stringResource(
+                    if (isCasting) R.string.stats_for_nerds_title_cast else R.string.stats_for_nerds_title_exoplayer
+                ),
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.primary,
                 fontWeight = FontWeight.Bold
@@ -6751,6 +6820,51 @@ fun StatsForNerdsOverlay(
             if (line4.isNotBlank()) Text(line4, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface)
             if (lineTorrent.isNotBlank()) Text(lineTorrent, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
         }
+    }
+}
+
+private data class StatsForNerdsCastSnapshot(
+    val deviceName: String,
+    val deviceModel: String,
+    val playerState: Int?,
+    val playbackRate: Double,
+    val volumePercent: Int,
+    val ipAddress: String?,
+    val mimeType: String,
+    val contentUrl: String,
+    val subtitleLabel: String?
+)
+
+private data class StatsForNerdsLocalSnapshot(
+    val videoWidth: Int,
+    val videoHeight: Int,
+    val videoFps: Int,
+    val videoCodec: String,
+    val audioMime: String,
+    val audioChannels: Int,
+    val bufferSeconds: Long
+)
+
+private data class StatsForNerdsTorrentSnapshot(
+    val progressPercent: Int,
+    val numSeeds: Int,
+    val numPeers: Int,
+    val state: String,
+    val downloadSpeedBytes: Long
+)
+
+/**
+ * Formats the optional live transfer rate segment for Stats for Nerds.
+ * Shown for all active torrent states (including `0 KB/s` stalls) and omitted when completed at `0`.
+ */
+internal fun formatStatsForNerdsSpeedSegment(
+    state: String,
+    downloadSpeedBytes: Long
+): String {
+    return if (state != TorrentDownloadService.STATE_COMPLETED || downloadSpeedBytes > 0L) {
+        " · ${formatTransferRate(downloadSpeedBytes)}"
+    } else {
+        ""
     }
 }
 

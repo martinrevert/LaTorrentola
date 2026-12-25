@@ -13,6 +13,7 @@ import com.google.common.truth.Truth.assertThat
 import com.martinrevert.latorrentola.model.TMDB.TmdbTvSummary
 import com.martinrevert.latorrentola.model.YTS.Movie
 import com.martinrevert.latorrentola.network.OpenSubtitleResult
+import com.martinrevert.latorrentola.service.TorrentDownloadService
 import com.martinrevert.latorrentola.ui.components.isObsoleteSurfaceError
 import com.martinrevert.latorrentola.ui.components.isStuckPlayerError
 import com.martinrevert.latorrentola.ui.components.resolvePlaybackDecodingError
@@ -1297,6 +1298,30 @@ class LocalPlayerActivityTest {
         assertThat(resolvedFallback.isAudioError).isFalse()
         assertThat(resolvedFallback.isStallError).isTrue()
         assertThat(resolvedFallback.codecSummary).isNull()
+    }
+
+    @Test
+    fun `formatStatsForNerdsSpeedSegment shows rate for active states and omits when completed at zero`() {
+        assertThat(
+            formatStatsForNerdsSpeedSegment(
+                state = TorrentDownloadService.STATE_READY,
+                downloadSpeedBytes = (2.5 * 1024 * 1024).toLong()
+            )
+        ).isEqualTo(" · 2.5 MB/s")
+
+        assertThat(
+            formatStatsForNerdsSpeedSegment(
+                state = TorrentDownloadService.STATE_BUFFERING,
+                downloadSpeedBytes = 0L
+            )
+        ).isEqualTo(" · 0 KB/s")
+
+        assertThat(
+            formatStatsForNerdsSpeedSegment(
+                state = TorrentDownloadService.STATE_COMPLETED,
+                downloadSpeedBytes = 0L
+            )
+        ).isEmpty()
     }
 }
 
