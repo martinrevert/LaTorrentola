@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.focusGroup
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Cast
@@ -44,7 +45,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -53,6 +56,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
@@ -76,8 +80,11 @@ import com.martinrevert.latorrentola.ui.components.TorrentCardStatusSnapshot
 import com.martinrevert.latorrentola.ui.components.TorrentPlayerStatusKind
 import com.martinrevert.latorrentola.ui.components.TorrentStatusRows
 import com.martinrevert.latorrentola.ui.components.TorrentTransferStatusKind
+import com.martinrevert.latorrentola.ui.components.bringFullCardIntoViewOnChildRequest
 import com.martinrevert.latorrentola.ui.components.formatTransferRate
 import com.martinrevert.latorrentola.ui.components.rememberCastRouteState
+import com.martinrevert.latorrentola.ui.components.rememberTvCardChildFocus
+import com.martinrevert.latorrentola.ui.components.tvFocusedContrastBorder
 import com.martinrevert.latorrentola.ui.player.LocalPlayerActivity
 import com.martinrevert.latorrentola.ui.theme.LaTorrentolaTheme
 import com.martinrevert.latorrentola.ui.theme.LightDarkPreviews
@@ -234,19 +241,16 @@ fun TorrentDownloadsScreen(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxSize()
-                        .then(
-                            if (isTv) Modifier.padding(horizontal = 48.dp)
-                            else Modifier.padding(top = padding.calculateTopPadding())
-                        ),
-                    contentPadding = if (!isTv) {
+                        .then(if (!isTv) Modifier.padding(top = padding.calculateTopPadding()) else Modifier),
+                    contentPadding = if (isTv) {
+                        PaddingValues(horizontal = 48.dp, vertical = 12.dp)
+                    } else {
                         PaddingValues(
                             start = 16.dp,
                             end = 16.dp,
                             top = 8.dp,
                             bottom = padding.calculateBottomPadding() + 16.dp
                         )
-                    } else {
-                        PaddingValues(0.dp)
                     },
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
@@ -555,7 +559,8 @@ private fun TorrentDownloadItem(
     onToggleActivePlayback: () -> Unit = {},
     onPauseResume: () -> Unit,
     onDelete: () -> Unit,
-    onPlay: (Boolean) -> Unit
+    onPlay: (Boolean) -> Unit,
+    initialChildFocused: Boolean = false
 ) {
     val effectiveState = resolveEffectiveDownloadState(download, activeBuffer)
     val completed = effectiveState == TorrentDownloadService.STATE_COMPLETED
@@ -657,13 +662,35 @@ private fun TorrentDownloadItem(
     val activeBorder = if (isActive) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null
 
     if (isTv) {
+        val tvFocusState = rememberTvCardChildFocus(
+            isTv = true,
+            isActiveHighlighted = isActive,
+            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+            initialFocused = initialChildFocused
+        )
+        val effectiveBorder = when {
+            activeBorder != null -> activeBorder
+            tvFocusState.style.useFocusedBorder -> tvFocusedContrastBorder(MaterialTheme.colorScheme.onSurface)
+            else -> null
+        }
         TvSurface(
             modifier = Modifier
-                .alpha(if (isDeletePending) 0.55f else 1f)
-                .then(if (activeBorder != null) Modifier.border(activeBorder, MaterialTheme.shapes.medium) else Modifier),
+                .zIndex(tvFocusState.style.zIndex)
+                .bringFullCardIntoViewOnChildRequest()
+                .fillMaxWidth()
+                .onFocusChanged(tvFocusState.onFocusStateChanged)
+                .focusGroup()
+                .graphicsLayer {
+                    val scale = tvFocusState.scaleState.value
+                    scaleX = scale
+                    scaleY = scale
+                    alpha = if (isDeletePending) 0.55f else 1f
+                }
+                .then(if (effectiveBorder != null) Modifier.border(effectiveBorder, MaterialTheme.shapes.medium) else Modifier),
             shape = MaterialTheme.shapes.medium,
             colors = SurfaceDefaults.colors(
-                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                containerColor = tvFocusState.animatedContainerColor,
                 contentColor = MaterialTheme.colorScheme.onSurface
             )
         ) {
@@ -770,6 +797,72 @@ private fun TorrentDownloadItemTvPreview() {
                 onDelete = {},
                 onPlay = {}
             )
+        }
+    }
+}
+
+@Preview(name = "TV Child Focused - Dark", device = "id:tv_1080p", uiMode = Configuration.UI_MODE_NIGHT_YES, showBackground = true)
+@Composable
+private fun TorrentDownloadItemTvFocusedDarkPreview() {
+    TvLaTorrentolaTheme(themeMode = PreferenceManager.THEME_DARK) {
+        TvSurface {
+            Box(modifier = Modifier.padding(24.dp)) {
+                TorrentDownloadItem(
+                    download = TorrentDownload(
+                        infoHash = "HASH1",
+                        magnetUri = "magnet:?",
+                        title = "Inception (2010)",
+                        state = "DOWNLOADING",
+                        progressPercent = 50,
+                        mediaPath = null,
+                        castWhenReady = false,
+                        updatedAtMillis = System.currentTimeMillis(),
+                        numSeeds = 12,
+                        numPeers = 5
+                    ),
+                    isTv = true,
+                    isPlayPending = false,
+                    isPauseResumePending = false,
+                    isDeletePending = false,
+                    onPauseResume = {},
+                    onDelete = {},
+                    onPlay = {},
+                    initialChildFocused = true
+                )
+            }
+        }
+    }
+}
+
+@Preview(name = "TV Child Focused - Light", device = "id:tv_1080p", uiMode = Configuration.UI_MODE_NIGHT_NO, showBackground = true)
+@Composable
+private fun TorrentDownloadItemTvFocusedLightPreview() {
+    TvLaTorrentolaTheme(themeMode = PreferenceManager.THEME_LIGHT) {
+        TvSurface {
+            Box(modifier = Modifier.padding(24.dp)) {
+                TorrentDownloadItem(
+                    download = TorrentDownload(
+                        infoHash = "HASH1",
+                        magnetUri = "magnet:?",
+                        title = "Inception (2010)",
+                        state = "DOWNLOADING",
+                        progressPercent = 50,
+                        mediaPath = null,
+                        castWhenReady = false,
+                        updatedAtMillis = System.currentTimeMillis(),
+                        numSeeds = 12,
+                        numPeers = 5
+                    ),
+                    isTv = true,
+                    isPlayPending = false,
+                    isPauseResumePending = false,
+                    isDeletePending = false,
+                    onPauseResume = {},
+                    onDelete = {},
+                    onPlay = {},
+                    initialChildFocused = true
+                )
+            }
         }
     }
 }

@@ -3,6 +3,11 @@
 package com.martinrevert.latorrentola.ui.components
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -33,13 +38,26 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.State
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.FocusState
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.platform.LocalInspectionMode
+import androidx.compose.ui.relocation.BringIntoViewModifierNode
+import androidx.compose.ui.relocation.bringIntoView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -585,3 +603,150 @@ private fun UnifiedTorrentIconButton(
         }
     }
 }
+
+/**
+ * Pure visual style values computed for passive child-focus indication on non-clickable TV cards.
+ */
+@Immutable
+data class TvCardChildFocusStyle(
+    val scale: Float,
+    val zIndex: Float,
+    val useFocusedContainer: Boolean,
+    val useFocusedBorder: Boolean
+)
+
+/**
+ * Pure Kotlin resolver for Android TV child-focus styling on non-clickable torrent cards.
+ * Keeps handheld cards visually neutral and preserves primary borders on active playback cards.
+ */
+object TvCardChildFocusResolver {
+    const val UNFOCUSED_SCALE: Float = 1.0f
+    const val FOCUSED_SCALE: Float = 1.015f
+    const val FOCUSED_BORDER_ALPHA: Float = 0.45f
+    const val FOCUSED_BORDER_WIDTH_DP: Float = 1.5f
+    const val ANIMATION_DURATION_MS: Int = 150
+
+    /**
+     * Resolves scale, z-index, container lift, and subtle border visibility for a card container
+     * hosting focusable inner action buttons.
+     */
+    fun resolve(
+        isTv: Boolean,
+        hasChildFocus: Boolean,
+        isActiveHighlighted: Boolean
+    ): TvCardChildFocusStyle {
+        if (!isTv || !hasChildFocus) {
+            return TvCardChildFocusStyle(
+                scale = UNFOCUSED_SCALE,
+                zIndex = 0f,
+                useFocusedContainer = false,
+                useFocusedBorder = false
+            )
+        }
+        return TvCardChildFocusStyle(
+            scale = FOCUSED_SCALE,
+            zIndex = 1f,
+            useFocusedContainer = true,
+            useFocusedBorder = !isActiveHighlighted
+        )
+    }
+    /**
+     * Ignores synthetic `Inactive` attach callbacks while simulating initial focus in previews.
+     */
+    fun shouldAcceptFocusUpdate(isInPreview: Boolean, initialFocused: Boolean): Boolean =
+        !(isInPreview && initialFocused)
+}
+
+/**
+ * Animated state holder pairing passive child-focus styling with a stabilized focus listener
+ * for Android TV D-pad navigation; pair with [bringFullCardIntoViewOnChildRequest].
+ */
+@Stable
+internal class TvCardChildFocusState(
+    val style: TvCardChildFocusStyle,
+    val scaleState: State<Float>,
+    val animatedContainerColor: Color,
+    val onFocusStateChanged: (FocusState) -> Unit
+)
+
+/** Subtle contrast border distinguishing a D-pad-focused TV card from an active-playback card. */
+internal fun tvFocusedContrastBorder(onSurfaceColor: Color): BorderStroke = BorderStroke(
+    width = TvCardChildFocusResolver.FOCUSED_BORDER_WIDTH_DP.dp,
+    color = onSurfaceColor.copy(alpha = TvCardChildFocusResolver.FOCUSED_BORDER_ALPHA)
+)
+
+/**
+ * Tracks descendant focus passively on non-clickable Android TV cards, animating a subtle
+ * micro-scale and tonal lift with a stabilized focus callback to avoid recomposition invalidations.
+ */
+@Composable
+internal fun rememberTvCardChildFocus(
+    isTv: Boolean,
+    isActiveHighlighted: Boolean,
+    unfocusedContainerColor: Color,
+    focusedContainerColor: Color,
+    initialFocused: Boolean = false
+): TvCardChildFocusState {
+    var hasChildFocus by remember(initialFocused) { mutableStateOf(initialFocused) }
+    val style = TvCardChildFocusResolver.resolve(
+        isTv = isTv,
+        hasChildFocus = hasChildFocus,
+        isActiveHighlighted = isActiveHighlighted
+    )
+    val scaleState = animateFloatAsState(
+        targetValue = style.scale,
+        animationSpec = tween(
+            durationMillis = TvCardChildFocusResolver.ANIMATION_DURATION_MS,
+            easing = FastOutSlowInEasing
+        ),
+        label = "tvCardChildFocusScale"
+    )
+    val animatedContainerColor by animateColorAsState(
+        targetValue = if (style.useFocusedContainer) focusedContainerColor else unfocusedContainerColor,
+        animationSpec = tween(
+            durationMillis = TvCardChildFocusResolver.ANIMATION_DURATION_MS,
+            easing = FastOutSlowInEasing
+        ),
+        label = "tvCardChildFocusContainer"
+    )
+    val isInPreview = LocalInspectionMode.current
+    val onFocusStateChanged: (FocusState) -> Unit = remember(isInPreview, initialFocused) {
+        { focusState ->
+            if (TvCardChildFocusResolver.shouldAcceptFocusUpdate(isInPreview, initialFocused)) {
+                hasChildFocus = focusState.hasFocus
+            }
+        }
+    }
+
+    return TvCardChildFocusState(
+        style = style,
+        scaleState = scaleState,
+        animatedContainerColor = animatedContainerColor,
+        onFocusStateChanged = onFocusStateChanged
+    )
+}
+
+/**
+ * Intercepts descendant `bringIntoView` requests (e.g., when horizontal D-pad navigation moves
+ * between action buttons at the bottom of a card) and forwards the full card bounds instead so
+ * titles, badges, and status rows stay visible on Android TV.
+ */
+internal fun Modifier.bringFullCardIntoViewOnChildRequest(): Modifier =
+    this then FullCardBringIntoViewElement
+
+private object FullCardBringIntoViewElement : ModifierNodeElement<FullCardBringIntoViewNode>() {
+    override fun create() = FullCardBringIntoViewNode()
+    override fun update(node: FullCardBringIntoViewNode) {}
+    override fun equals(other: Any?): Boolean = other === this
+    override fun hashCode(): Int = System.identityHashCode(this)
+}
+
+private class FullCardBringIntoViewNode : Modifier.Node(), BringIntoViewModifierNode {
+    override suspend fun bringIntoView(
+        childCoordinates: LayoutCoordinates,
+        boundsProvider: () -> Rect?
+    ) {
+        bringIntoView(bounds = null)
+    }
+}
+

@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.focusGroup
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material3.Card
@@ -43,10 +44,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -55,6 +58,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import androidx.media3.session.MediaController
 import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.MaterialTheme as TvMaterialTheme
@@ -115,6 +119,43 @@ fun LiquidShimmerProgressSurface(
     enabled: Boolean = true,
     themeMode: Int? = null,
     isTvOverride: Boolean? = null,
+    content: @Composable BoxScope.() -> Unit
+) {
+    LiquidShimmerProgressSurfaceImpl(
+        progress = progress,
+        isActive = isActive,
+        modifier = modifier,
+        onClick = onClick,
+        onLongClick = onLongClick,
+        shape = shape,
+        containerColor = containerColor,
+        activeBorder = activeBorder,
+        isHighlighted = isHighlighted,
+        focusRequester = focusRequester,
+        enabled = enabled,
+        themeMode = themeMode,
+        isTvOverride = isTvOverride,
+        initialChildFocused = false,
+        content = content
+    )
+}
+
+@Composable
+internal fun LiquidShimmerProgressSurfaceImpl(
+    progress: Float,
+    isActive: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: (() -> Unit)? = null,
+    onLongClick: (() -> Unit)? = null,
+    shape: Shape = MaterialTheme.shapes.medium,
+    containerColor: Color? = null,
+    activeBorder: BorderStroke? = null,
+    isHighlighted: Boolean = false,
+    focusRequester: FocusRequester? = null,
+    enabled: Boolean = true,
+    themeMode: Int? = null,
+    isTvOverride: Boolean? = null,
+    initialChildFocused: Boolean = false,
     content: @Composable BoxScope.() -> Unit
 ) {
     val context = LocalContext.current
@@ -229,25 +270,49 @@ fun LiquidShimmerProgressSurface(
             val outlineBorderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
             val primaryColor = TvMaterialTheme.colorScheme.primary
             val primaryContainerColor = TvMaterialTheme.colorScheme.primaryContainer
-            val effectiveBorder = activeBorder ?: if (isHighlighted) {
-                BorderStroke(width = 2.dp, color = primaryColor)
-            } else {
-                BorderStroke(width = 1.dp, color = outlineBorderColor)
-            }
             if (onClick == null) {
+                val isActiveHighlighted = activeBorder != null || isHighlighted
+                val tvFocusState = rememberTvCardChildFocus(
+                    isTv = true,
+                    isActiveHighlighted = isActiveHighlighted,
+                    unfocusedContainerColor = surfaceContainerColor,
+                    focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    initialFocused = initialChildFocused
+                )
+                val focusedEffectiveBorder = when {
+                    activeBorder != null -> activeBorder
+                    isHighlighted -> BorderStroke(width = 2.dp, color = primaryColor)
+                    tvFocusState.style.useFocusedBorder -> tvFocusedContrastBorder(TvMaterialTheme.colorScheme.onSurface)
+                    else -> BorderStroke(width = 1.dp, color = outlineBorderColor)
+                }
                 TvSurface(
                     shape = shape,
                     colors = TvSurfaceDefaults.colors(
-                        containerColor = surfaceContainerColor,
+                        containerColor = tvFocusState.animatedContainerColor,
                         contentColor = TvMaterialTheme.colorScheme.onSurface
                     ),
-                    modifier = modifier
+                    modifier = Modifier
+                        .zIndex(tvFocusState.style.zIndex)
+                        .bringFullCardIntoViewOnChildRequest()
+                        .then(modifier)
                         .fillMaxWidth()
-                        .border(border = effectiveBorder, shape = shape)
+                        .onFocusChanged(tvFocusState.onFocusStateChanged)
+                        .focusGroup()
+                        .graphicsLayer {
+                            val scale = tvFocusState.scaleState.value
+                            scaleX = scale
+                            scaleY = scale
+                        }
+                        .border(border = focusedEffectiveBorder, shape = shape)
                 ) {
                     internalContent(primaryColor, primaryContainerColor)
                 }
             } else {
+                val effectiveBorder = activeBorder ?: if (isHighlighted) {
+                    BorderStroke(width = 2.dp, color = primaryColor)
+                } else {
+                    BorderStroke(width = 1.dp, color = outlineBorderColor)
+                }
                 val interactionSource = remember { MutableInteractionSource() }
                 TvSurface(
                     onClick = onClick,
@@ -739,14 +804,15 @@ internal fun TorrentReleaseShimmerCardContent(
     themeMode: Int? = null,
     containerColor: Color? = null,
     focusRequester: FocusRequester? = null,
-    focusUpTarget: FocusRequester? = null
+    focusUpTarget: FocusRequester? = null,
+    initialChildFocused: Boolean = false
 ) {
     val isConstrainedWidth = LocalConfiguration.current.screenWidthDp < 360
     val primaryColor = if (isTv) TvMaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.primary
     val shimmerProgress = if (visualState.isDownloaded) 1.0f else visualState.readyProgress
     val showCloudDownloadedBadge = isDownloaded && !visualState.hasLocalState
 
-    LiquidShimmerProgressSurface(
+    LiquidShimmerProgressSurfaceImpl(
         progress = shimmerProgress,
         isActive = visualState.isActive,
         onClick = null,
@@ -754,6 +820,7 @@ internal fun TorrentReleaseShimmerCardContent(
         isHighlighted = visualState.isCurrentPlayerItem,
         themeMode = themeMode,
         isTvOverride = isTv,
+        initialChildFocused = initialChildFocused,
         modifier = modifier
     ) {
         Column(
@@ -1425,3 +1492,74 @@ private fun TorrentReleaseShimmerCardTvPreview() {
         }
     }
 }
+
+@Preview(name = "TV Child Focused - Dark", device = "id:tv_1080p", uiMode = Configuration.UI_MODE_NIGHT_YES, showBackground = true)
+@Composable
+private fun TorrentReleaseShimmerCardTvFocusedDarkPreview() {
+    TvLaTorrentolaTheme(themeMode = PreferenceManager.THEME_DARK) {
+        TvSurface {
+            TorrentReleaseShimmerCardContent(
+                release = previewRelease,
+                isDownloaded = false,
+                visualState = TorrentCardVisualState(
+                    isActive = false,
+                    isPlaying = false,
+                    isDownloaded = false,
+                    isReady = false,
+                    readyProgress = 0f,
+                    downloadSpeedBytes = 0L,
+                    seeds = 42,
+                    peers = 11,
+                    action = TorrentCardAction.START_DOWNLOAD,
+                    canDelete = false
+                ),
+                statusSnapshot = null,
+                isTv = true,
+                isCasting = false,
+                isExternalMode = false,
+                themeMode = PreferenceManager.THEME_DARK,
+                onPlayClick = {},
+                onDownloadClick = {},
+                onDeleteClick = {},
+                initialChildFocused = true,
+                modifier = Modifier.padding(24.dp)
+            )
+        }
+    }
+}
+
+@Preview(name = "TV Child Focused - Light", device = "id:tv_1080p", uiMode = Configuration.UI_MODE_NIGHT_NO, showBackground = true)
+@Composable
+private fun TorrentReleaseShimmerCardTvFocusedLightPreview() {
+    TvLaTorrentolaTheme(themeMode = PreferenceManager.THEME_LIGHT) {
+        TvSurface {
+            TorrentReleaseShimmerCardContent(
+                release = previewRelease,
+                isDownloaded = false,
+                visualState = TorrentCardVisualState(
+                    isActive = false,
+                    isPlaying = false,
+                    isDownloaded = false,
+                    isReady = false,
+                    readyProgress = 0f,
+                    downloadSpeedBytes = 0L,
+                    seeds = 42,
+                    peers = 11,
+                    action = TorrentCardAction.START_DOWNLOAD,
+                    canDelete = false
+                ),
+                statusSnapshot = null,
+                isTv = true,
+                isCasting = false,
+                isExternalMode = false,
+                themeMode = PreferenceManager.THEME_LIGHT,
+                onPlayClick = {},
+                onDownloadClick = {},
+                onDeleteClick = {},
+                initialChildFocused = true,
+                modifier = Modifier.padding(24.dp)
+            )
+        }
+    }
+}
+

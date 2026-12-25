@@ -11,6 +11,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -402,6 +403,7 @@ fun NextEpisodeTorrentDialog(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .heightIn(min = 120.dp, max = if (isTv) 380.dp else 300.dp),
+                                        contentPadding = if (isTv) PaddingValues(horizontal = 8.dp, vertical = 6.dp) else PaddingValues(0.dp),
                                         verticalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
                                         effectiveReleasesByQuality.forEach { (qualityGroup, groupReleases) ->
