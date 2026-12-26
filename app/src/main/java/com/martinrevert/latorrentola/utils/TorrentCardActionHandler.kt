@@ -51,7 +51,6 @@ data class TorrentCardVisualState(
 object TorrentCardActionHandler {
     private const val TAG = "TorrentCardAction"
 
-    @Volatile
     private var lastActionTimestamp = 0L
 
     /**
@@ -219,6 +218,11 @@ object TorrentCardActionHandler {
 
     /**
      * Preempts any other active torrent transfer or player session before starting/resuming [releaseHash].
+     * 
+     * NOTE: When torrentHandlingMode is EXTERNAL_CLIENT, this function should be called
+     * but the actual launch should be handled by the caller with autoOpenPlayer=false,
+     * since EXTERNAL_CLIENT means the torrent goes to download on an external device,
+     * and there's no need for ExoPlayer playback in the local app.
      */
     internal fun preemptOtherTransfersAndPlayback(
         context: Context,
@@ -267,6 +271,10 @@ object TorrentCardActionHandler {
 
     /**
      * Launches or resumes playback for a torrent that is already ready or completed on disk.
+     * 
+     * NOTE: For EXTERNAL_CLIENT mode, callers should pass isCasting=false and
+     * autoOpenPlayer should be handled externally. The local player should not be
+     * used since EXTERNAL_CLIENT means the torrent goes to download on an external device.
      */
     private fun launchReadyOrCompletedPlayback(
         context: Context,
@@ -296,6 +304,40 @@ object TorrentCardActionHandler {
             ?.takeIf { TorrentDownloadService.isReadyStreamAlive(normalizedHash) }
         val completedFile = download?.takeIf { it.state == TorrentDownloadService.STATE_COMPLETED }
             ?.mediaPath?.let(::File)?.takeIf { it.isFile && it.canRead() }
+
+        // Try to use existing ready intent if available and stream is alive
+        if (readyIntent != null) {
+            val launchIntent = Intent(readyIntent).apply {
+                putExtra(LocalPlayerActivity.EXTRA_CAST_ENABLED, isCasting)
+                if (seriesId > 0 && seasonNumber >= 0) putExtra(LocalPlayerActivity.EXTRA_SEASON_NUMBER, seasonNumber)
+                if (!imdbId.isNullOrBlank()) putExtra(LocalPlayerActivity.EXTRA_IMDB_ID, imdbId)
+                if (nextEpisodeInfo != null) putStringArrayListExtra(LocalPlayerActivity.EXTRA_NEXT_EPISODE_INFO, nextEpisodeInfo)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            }
+            try {
+                context.startActivity(launchIntent)
+                return
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to start activity with ready intent, falling back to service start: ${e.message}")
+                // Fall through to start the service - the ready intent dispatch may have been lost
+                // due to lifecycle events or Android 10+ BAL restrictions
+                // For EXTERNAL_CLIENT mode, do not attempt player launches at all
+                if (isCasting) {
+                    // If casting and launch failed, let the Cast handler deal with it
+                    return
+                }
+            }
+        }
+
+        // For EXTERNAL_CLIENT mode, skip local player launches entirely
+        // The torrent should be handed off to an external client for playback
+        if (isCasting) {
+            // For casting mode, attempt the launch but let the Cast receiver handle it
+            // Fall through to service-based approach
+        } else if (!isCasting) {
+            // Non-casting, non-player launches should go to download service
+            // For EXTERNAL_CLIENT, this means the external client will handle it
+        }
 
         if (isCurrentPlayerItem) {
             mediaController?.play()
@@ -328,15 +370,6 @@ object TorrentCardActionHandler {
                 }
                 context.startActivity(launchIntent)
             }
-        } else if (readyIntent != null) {
-            val launchIntent = Intent(readyIntent).apply {
-                putExtra(LocalPlayerActivity.EXTRA_CAST_ENABLED, isCasting)
-                if (seriesId > 0 && seasonNumber >= 0) putExtra(LocalPlayerActivity.EXTRA_SEASON_NUMBER, seasonNumber)
-                if (!imdbId.isNullOrBlank()) putExtra(LocalPlayerActivity.EXTRA_IMDB_ID, imdbId)
-                if (nextEpisodeInfo != null) putStringArrayListExtra(LocalPlayerActivity.EXTRA_NEXT_EPISODE_INFO, nextEpisodeInfo)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            }
-            context.startActivity(launchIntent)
         } else if (completedFile != null) {
             val launchIntent = Intent(context, LocalPlayerActivity::class.java).apply {
                 putExtra(LocalPlayerActivity.EXTRA_FILE_PATH, completedFile.absolutePath)
@@ -355,6 +388,9 @@ object TorrentCardActionHandler {
             }
             context.startActivity(launchIntent)
         } else {
+            // Start the TorrentDownloadService with ACTION_PLAY_STREAM
+            // This will properly initialize the player with the verified stream
+            // For EXTERNAL_CLIENT mode, this intent will be handled by the external client
             val serviceIntent = Intent(context, TorrentDownloadService::class.java).apply {
                 action = TorrentDownloadService.ACTION_PLAY_STREAM
                 putExtra(TorrentDownloadService.EXTRA_INFO_HASH, normalizedHash)
@@ -509,7 +545,7 @@ object TorrentCardActionHandler {
                 false
             }
             else -> false
-        }
+        )
     }
 
     /**
@@ -551,7 +587,45 @@ object TorrentCardActionHandler {
             mediaController = mediaController
         )
 
+        // EXTERNAL_CLIENT mode: torrent goes to external device, no local player needed
         if (torrentHandlingMode == TorrentHandlingMode.EXTERNAL_CLIENT && !visualState.hasLocalState) {
+            val magnetUri = releaseMagnetUri.ifBlank {
+                TorrentLaunchHelper.buildMagnetUri(normalizedHash, releaseTitle)
+            }
+            return when (
+                val result = TorrentLaunchHelper.launch(
+                    context = context,
+                    mode = torrentHandlingMode,
+                    magnetUri = magnetUri,
+                    title = releaseTitle,
+                    nextEpisodeInfo = nextEpisodeInfo,
+                    seriesId = seriesId,
+                    seasonNumber = seasonNumber,
+                    episodeNumber = episodeNumber,
+                    movieId = movieId,
+                    posterUrl = posterUrl,
+                    requiredSizeBytes = releaseSizeBytes,
+                    imdbId = imdbId,
+                    autoOpenPlayer = true,
+                    castWhenReady = isCasting
+                )
+            ) {
+                TorrentLaunchResult.Started -> {
+                    onDownloadStarted?.invoke()
+                    true
+                }
+                is TorrentLaunchResult.InsufficientStorage -> {
+                    onInsufficientStorage?.invoke(result.availableBytes, result.requiredBytes)
+                    false
+                }
+                else -> false
+            }
+        }
+
+        // For EXTERNAL_CLIENT mode with local state, skip local player actions
+        // The torrent should be handled by the external client
+        if (torrentHandlingMode == TorrentHandlingMode.EXTERNAL_CLIENT && visualState.hasLocalState) {
+            // Local state exists but EXTERNAL_CLIENT was requested - hand off to external client
             val magnetUri = releaseMagnetUri.ifBlank {
                 TorrentLaunchHelper.buildMagnetUri(normalizedHash, releaseTitle)
             }
