@@ -316,6 +316,21 @@ class PreferenceManager @Inject constructor(
         sharedPreferences.edit { putString(KEY_LAST_SPLASH_DATE, isoLocalDate) }
     }
 
+    /** Returns the source playback key (`default` or `campaign:<id>:v<version>`) last played on [getLastSplashDate]. */
+    fun getLastSplashSourceKey(): String? =
+        sharedPreferences.getString(KEY_LAST_SPLASH_SOURCE_KEY, null)
+
+    /** Persists the source playback key last played on [getLastSplashDate]. */
+    fun setLastSplashSourceKey(sourceKey: String?) {
+        sharedPreferences.edit {
+            if (sourceKey == null) {
+                remove(KEY_LAST_SPLASH_SOURCE_KEY)
+            } else {
+                putString(KEY_LAST_SPLASH_SOURCE_KEY, sourceKey)
+            }
+        }
+    }
+
     /** Returns the serialized metadata JSON for the cached seasonal remote splash, if any. */
     fun getCachedSplashMetadataJson(): String? =
         sharedPreferences.getString(KEY_CACHED_SPLASH_METADATA_JSON, null)
@@ -381,6 +396,8 @@ class PreferenceManager @Inject constructor(
         private const val KEY_LOCAL_NETWORK_PERMISSION_REQUESTED = "local_network_permission_requested"
         /** Preference key storing the local ISO date (`YYYY-MM-DD`) when the splash last started. */
         private const val KEY_LAST_SPLASH_DATE = "last_splash_date"
+        /** Preference key storing the splash playback key (`default` or `campaign:<id>:v<version>`) last played. */
+        private const val KEY_LAST_SPLASH_SOURCE_KEY = "last_splash_source_key"
         /** Preference key storing the cached seasonal splash metadata JSON. */
         private const val KEY_CACHED_SPLASH_METADATA_JSON = "cached_splash_metadata_json"
 

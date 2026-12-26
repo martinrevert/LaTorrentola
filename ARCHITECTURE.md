@@ -1130,16 +1130,22 @@ After a torrent-backed movie/episode ends, the delete prompt (LocalPlayerActivit
 
 ---
 
-## 8. Daily Animated Startup Splash & Remote Manifest Contract
+## 8. Daily Animated Startup Splash & Multi-Campaign Remote Manifest Contract
 
-The app supports an optional once-per-day MP4 startup splash with audio shown before `Route.Login` (both handheld and Android TV), using a **cache-first** remote override strategy.
+The app plays a short MP4 startup splash with audio **at least once per calendar day** before `Route.Login` (both handheld and Android TV), using a **cache-first, multi-campaign** schedule with bounded cold-start resolution so newly published, extended, or reactivated campaigns never miss their scheduled days.
 
 ### Strict Isolation from APK Auto-Updates (`AppUpdateRepository`)
-* **Separate Endpoint**: Served at `${DEPLOY_PUBLIC_BASE_URL}/splash_manifest.json` (`BuildConfig.SPLASH_MANIFEST_URL` / `Constants.SPLASH_MANIFEST_URL`). `manifest.json` and `AppUpdateRepository.kt` are **never** modified or coupled to splash logic.
-* **Separate Storage & Preferences**: Downloads live under `filesDir/splash/`, metadata is persisted under `cached_splash_metadata_json`, and daily playback gating uses `last_splash_date` (`YYYY-MM-DD`). Any HTTP error, malformed JSON, timeout, checksum mismatch, or missing variant fails silently and never affects APK update checks, downloads, or SHA-256 verification.
+* **Separate Endpoints & Storage**: Public delivery lives at `${DEPLOY_PUBLIC_BASE_URL}/splash_manifest.json` (`BuildConfig.SPLASH_MANIFEST_URL` / `Constants.SPLASH_MANIFEST_URL`), persisted campaigns live in `splash_campaigns.json` on the server, and device downloads live under `filesDir/splash/`. `manifest.json` and `AppUpdateRepository.kt` are **never** modified or coupled to splash logic.
+* **Separate Preferences**: Local schedule catalog metadata is persisted under `cached_splash_metadata_json` (`CachedSplashCatalog`, with seamless migration from legacy single-object `CachedSplashMetadata`), and daily playback gating tracks both `last_splash_date` (`YYYY-MM-DD`) and `last_splash_source_key` (`default` vs `campaign:<id>:v<version>`). Any HTTP error, malformed JSON, timeout, checksum mismatch, or missing variant fails silently and never affects APK update checks or downloads.
+* **Daily Upgrade & Bounded Cold-Start Sync**:
+  * If a verified active campaign is already cached on disk, `MainActivity` launches `Route.Splash` immediately (`0 ms` network delay) and syncs future campaigns in the background.
+  * If no active campaign is cached locally yet on cold start (`BundledRawResource`), `MainActivity` enters `Route.Splash` showing the seamless `#6CE00E` launcher backdrop while awaiting `onActiveCampaignReady` for up to `COLD_START_SYNC_WAIT_MS` (`1,500 ms`) without cancelling the background download on timeout.
+  * `shouldPlayForSource(source, todayIsoDate)` guarantees at least one playback per calendar day: if `default` played earlier on the same day before a newly active/updated campaign finished downloading, the active campaign upgrades and plays once that same day; once that exact campaign (`campaign:<id>:v<version>`) has played today, it does not replay until tomorrow. `default` never replays on a day when any splash has already played.
+  * `MainActivity.onResume()` triggers a throttled background refresh (`RESUME_REFRESH_THROTTLE_MS` = `15 min` or calendar date rollover) so long-lived processes stay synchronized across midnight.
+  * On `onSplashError`, `invalidateCachedSplashIfCorrupt(source)` re-verifies on-disk SHA-256 and deletes **only** a corrupted/missing campaign file, preserving intact active and pre-fetched future campaigns against transient ExoPlayer/Surface errors.
 * **Deferred Overlays**: While `isSplashActive == true`, `MainActivity` defers rendering `AppUpdateDialog` and the Android 13+ notification permission prompt until `onSplashFinished()` fires, while still running `checkForMandatoryUpdateIfNeeded()` in parallel.
 
-### Diagram 16: Cache-First Daily Animated Splash Lifecycle
+### Diagram 16: Cache-First Multi-Campaign Daily Animated Splash Lifecycle
 ```mermaid
 sequenceDiagram
     participant MA as MainActivity
@@ -1147,73 +1153,90 @@ sequenceDiagram
     participant PM as PreferenceManager
     participant NAV as "AppNavigation (NavDisplay)"
     participant SPL as "AnimatedSplashScreen (ExoPlayer)"
-    participant SRV as "Deployment Server (splash_manifest.json)"
+    participant SRV as "Deployment Server (splash_manifest.json v2)"
 
-    MA->>SCR: "shouldPlayToday() (YYYY-MM-DD)"
-    alt Already played today
-        SCR-->>MA: false
-        MA->>NAV: "initialRoute = Route.Login"
-    else Eligible today
-        MA->>SCR: "resolvePlayableSplash(isTv)"
-        SCR->>PM: Read cached_splash_metadata_json
-        alt Valid active remote file matching SHA-256
+    MA->>SCR: "resolvePlayableSplash(isTv) + shouldPlayForSource()"
+    SCR->>PM: Read cached_splash_metadata_json (CachedSplashCatalog)
+    alt Active verified campaign cached & eligible today
+        SCR-->>MA: CachedRemoteFile (0ms startup)
+        MA->>NAV: "initialRoute = Route.Splash"
+    else No active campaign cached yet & eligible today
+        SCR-->>MA: BundledRawResource
+        MA->>SRV: "Background IO: GET splash_manifest.json (FORCE_NETWORK)"
+        MA->>MA: "Await onActiveCampaignReady up to 1500ms (seamless #6CE00E curtain)"
+        alt Active campaign synced within 1500ms
             SCR-->>MA: CachedRemoteFile
-        else Bundled res/raw exists
-            SCR-->>MA: BundledRawResource
-        else No video available yet
-            SCR-->>MA: null (do NOT mark last_splash_date)
+        else Offline / no active campaign / slow network
+            SCR-->>MA: BundledRawResource (download continues in background)
         end
-        MA->>NAV: "initialRoute = Route.Splash (if non-null)"
-        NAV->>SPL: Launch standalone ExoPlayer + prefetchHomeCatalog()
-        SPL->>PM: "onSplashStarted() -> markPlayedToday()"
-        SPL->>SPL: "Fade veil 1->0 on first frame (180ms)"
-        SPL->>NAV: "STATE_ENDED / error / 12s timeout -> resetTo(Route.Login)"
+        MA->>NAV: "Render AnimatedSplashScreen"
+    else Already played matching source today
+        SCR-->>MA: Skip splash
+        MA->>NAV: "initialRoute = Route.Login"
     end
-    MA->>SRV: "Background IO: GET splash_manifest.json (FORCE_NETWORK)"
-    SRV-->>SCR: SplashManifest JSON
-    SCR->>SCR: "Validate schedule & strict device variant (mobile vs tv)"
-    alt New valid HTTPS asset for this device
-        SCR->>SRV: "GET variant MP4 (<= 15 MB)"
-        SCR->>SCR: "Verify SHA-256 & replace filesDir/splash/ asset"
-        SCR->>PM: Persist cached_splash_metadata_json
-    end
+    NAV->>SPL: Launch standalone ExoPlayer + prefetchHomeCatalog()
+    SPL->>PM: "onSplashStarted(source) -> markPlayed(today, playbackKey)"
+    SPL->>SPL: "Fade veil 1->0 on first frame (180ms)"
+    SPL->>NAV: "STATE_ENDED / error / 12s timeout -> resetTo(Route.Login)"
+    SCR->>SRV: "Pre-fetch upcoming campaigns[] in background (SHA-256 verified)"
+    SCR->>PM: Persist updated CachedSplashCatalog & prune unreferenced files
 ```
 
-### Server Payload Contract (`splash_manifest.json`)
-Reference specification for building the server-side upload and maintenance form:
+### Server Payload Contract (`splash_manifest.json`, Schema v2)
+Backward-compatible multi-campaign schema (top-level legacy fields mirror the active or next upcoming campaign for older clients; updated clients consume `campaigns[]` in full):
 
 ```json
 {
-  "version": 1,
-  "id": "halloween_2026",
+  "schemaVersion": 2,
+  "generatedAtEpochMs": 1798311600000,
+  "version": 6,
+  "id": "Fiestas",
   "enabled": true,
   "backgroundColorHex": "#6CE00E",
-  "startAtEpochMs": 1792886400000,
-  "endAtEpochMs": 1793577599000,
-  "mobileAssetUrl": "https://your-server/splash/halloween_2026_mobile.mp4",
+  "startAtEpochMs": 1798203360000,
+  "endAtEpochMs": 1800795360000,
+  "mobileAssetUrl": "https://your-server/splash/Fiestas_v6_mobile.mp4",
   "mobileSha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-  "tvAssetUrl": "https://your-server/splash/halloween_2026_tv.mp4",
-  "tvSha256": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+  "tvAssetUrl": "https://your-server/splash/Fiestas_v6_tv.mp4",
+  "tvSha256": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+  "campaigns": [
+    {
+      "id": "Fiestas",
+      "name": "Fiestas 2026",
+      "version": 6,
+      "enabled": true,
+      "backgroundColorHex": "#6CE00E",
+      "startAtEpochMs": 1798203360000,
+      "endAtEpochMs": 1800795360000,
+      "mobileAssetUrl": "https://your-server/splash/Fiestas_v6_mobile.mp4",
+      "mobileSha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "tvAssetUrl": "https://your-server/splash/Fiestas_v6_tv.mp4",
+      "tvSha256": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+    }
+  ]
 }
 ```
 
 | Field | Type | Required | Validation & Client Behavior |
 | :--- | :--- | :--- | :--- |
-| `version` | `Int` | Yes | Incremental integer (`>= 1`). Increment whenever replacing a video so clients re-download. |
+| `schemaVersion` | `Int` | Optional (default `1`) | Set to `2` when `campaigns` array is present. Clients seamlessly fall back to legacy top-level fields when `campaigns == null`. |
+| `campaigns` | `List<SplashCampaign>?` | Recommended (v2) | Ordered list of all active and upcoming enabled non-overlapping campaigns. Clients download the active campaign first and pre-fetch future campaigns for offline date transitions. |
+| `version` | `Int` | Yes | Incremental integer (`>= 1`). Increment whenever replacing a video or reactivating a campaign. Clients reuse on-disk MP4s matching SHA-256 without re-downloading. |
 | `id` | `String` | Yes | Unique slug (`[A-Za-z0-9_-]`), e.g. `halloween_2026`, `navidad_2026`. |
-| `enabled` | `Boolean` | Yes | Master switch. When `false`, clients clear cached remote assets and fall back to default. |
+| `name` | `String?` | No | Human-readable display label shown in the Splash Studio Campaign Manager. |
+| `enabled` | `Boolean` | Yes | Enables/disables the campaign. Disabled campaigns are omitted from `campaigns[]` and do not block date ranges. |
 | `backgroundColorHex` | `String?` | No | Hex `#RRGGBB` or `#AARRGGBB` for backdrop outside video. Defaults to `#6CE00E` (`@color/ic_launcher_background`) when omitted or invalid. |
-| `startAtEpochMs` | `Long` | Yes | UTC Unix epoch timestamp (milliseconds) when the splash becomes eligible. |
-| `endAtEpochMs` | `Long` | Yes | UTC Unix epoch timestamp (milliseconds) when the splash expires (`endAtEpochMs > startAtEpochMs`). |
+| `startAtEpochMs` | `Long` | Yes | UTC Unix epoch timestamp (milliseconds) when the campaign becomes eligible. |
+| `endAtEpochMs` | `Long` | Yes | UTC Unix epoch timestamp (milliseconds) when the campaign expires (`endAtEpochMs > startAtEpochMs`). |
 | `mobileAssetUrl` | `String?` | Recommended | Absolute **HTTPS** URL for the mobile MP4 (`1080x1920` 9:16 or `1080x1080` 1:1 centered). Max 15 MB. |
 | `mobileSha256` | `String?` | Required if `mobileAssetUrl` set | Lowercase 64-character hex SHA-256 digest of the mobile MP4 file. |
 | `tvAssetUrl` | `String?` | Recommended | Absolute **HTTPS** URL for the Android TV / landscape MP4 (`1280x720` 16:9). Max 15 MB. |
 | `tvSha256` | `String?` | Required if `tvAssetUrl` set | Lowercase 64-character hex SHA-256 digest of the TV MP4 file. |
 
 * **Recommended HTTP Headers**:
-  * `splash_manifest.json`: `Cache-Control: no-store` (or short `max-age`) so form updates propagate immediately.
+  * `splash_manifest.json`: `Cache-Control: no-store` (or short `max-age`) so campaign updates propagate immediately.
   * Immutable MP4 assets (versioned filenames): long `Cache-Control` is safe.
-* **Strict Device-Variant Isolation**: TV clients (`isTvDevice() == true`) strictly consume `tvAssetUrl` + `tvSha256` and never download the mobile variant (and vice versa). If a device's variant is missing, it clears its cached remote asset and falls back to `res/raw/splash_default_<tv|mobile>.mp4` (resolved dynamically via `getIdentifier`), or skips directly to `Route.Login` without consuming `last_splash_date`.
+* **Strict Device-Variant Isolation & Safe Binary Streaming**: TV clients (`isTvDevice() == true`) strictly consume `tvAssetUrl` + `tvSha256` and never download the mobile variant (and vice versa). Binary MP4 downloads strip `HttpLoggingInterceptor` and disable HTTP disk cache via `okHttpClient.newBuilder()` so debug builds never buffer 15 MB binary bodies in memory and the 30 MB API cache is never polluted.
 * **Standalone Playback & Smooth Transitions**:
   * `AnimatedSplashScreen` creates an isolated `ExoPlayer` (`AUDIO_CONTENT_TYPE_MOVIE` / `USAGE_MEDIA`, `handleAudioFocus = true`, `REPEAT_MODE_OFF`) and releases it in `DisposableEffect.onDispose`, never touching `PlaybackService` or `MediaController`.
   * Uses `RESIZE_MODE_FIT` / `ContentScale.Fit` over `@color/ic_launcher_background` (`#6CE00E`) unless overridden.
@@ -1225,18 +1248,23 @@ Reference specification for building the server-side upload and maintenance form
   * Audio: AAC-LC `48 kHz` stereo normalized around `-16 LUFS`.
   * Mobile: `1080x1920` (9:16) or `1080x1080` (1:1 centered); TV/Landscape: `1280x720` (16:9).
 
-### Splash Studio Companion Service (Portainer Stack 28 — `splash-admin`)
-The server-side upload and campaign-scheduling dashboard lives in [server/splash-admin/](file:///C:/Users/marti/StudioProjects/LaTorrentola/server/splash-admin/) and runs as a companion container inside **Portainer Stack `28` (`apks`, `endpointId: 2`)** on OMV6 (`192.168.86.29`, `aarch64`):
+### Splash Studio Companion Service & Campaign Manager (Portainer Stack 28 — `splash-admin`)
+The server-side upload and multi-campaign scheduling dashboard ("Mantenedor de Campañas") lives in [server/splash-admin/](file:///C:/Users/marti/StudioProjects/LaTorrentola/server/splash-admin/) and runs as a companion container inside **Portainer Stack `28` (`apks`, `endpointId: 2`)** on OMV6 (`192.168.86.29`, `aarch64`):
 * **Runtime & Footprint**: Pure Node.js 22 Alpine ARM64 (`zero` external npm dependencies) + `ffmpeg`/`ffprobe` for MP4 inspection, running as `user: "1000:1000"` (`PUID`/`PGID` matching `apk-server`).
 * **Network Exposure**: LAN-only management UI on **`http://192.168.86.29:60001`** (`60001:8000`). Public read-only delivery of `splash_manifest.json` and `/splash/*.mp4` continues automatically through untouched `apk-server` (`:60000` / `https://apks.martinrevert.com.ar/apks`).
-* **Shared Volume Isolation**: Mounts `/data/compose/27/apks:/data/apks`. The ONLY root file ever written by `splash-admin` is `splash_manifest.json` (atomic `.tmp` + `renameSync`). All MP4 uploads, staging files, and cleanups happen strictly inside `/data/apks/splash/`. `manifest.json`, `*.apk`, and `*.apk.sha256` are read-only (`apkHealth` status badge) and never modified or removed.
+* **Shared Volume Isolation & Persistent Campaign Registry**: Mounts `/data/compose/27/apks:/data/apks`. Writes ONLY `splash_campaigns.json` (persistent registry of all active, scheduled, paused, and expired campaigns—including optional admin-only `mobilePrompt` and `tvPrompt` generation prompts up to 8,000 chars per variant, kept private and excluded from public `splash_manifest.json`—auto-migrated seamlessly from legacy `splash_manifest.json`) and `splash_manifest.json` (atomic `.tmp` + `renameSync`). All MP4 uploads, staging files, and cleanups happen strictly inside `/data/apks/splash/`. Expired and paused campaigns retain their MP4 files and prompts on disk so they can be reactivated or reused without re-uploading; files are deleted only when a campaign is explicitly deleted or its variant video is replaced/cleared. `manifest.json`, `*.apk`, and `*.apk.sha256` are read-only (`apkHealth` status badge) and never modified or removed.
+* **Strict Non-Overlapping Enforcement & Explicit Force Override**: Unlimited future campaigns are supported, and only one enabled campaign may occupy any timestamp (`startA <= endB && startB <= endA` rejected with HTTP `409 Conflict` listing all conflicting campaigns, mirrored by live client-side validation and a 1-click "Próximo hueco libre" slot calculator). When business urgency requires replacing an active or scheduled campaign, the UI displays an explicit confirmation dialog detailing the displaced campaign's end date/time and, upon confirmation (`forceOverride: true`), atomically truncates earlier-started campaigns to `newStart - 1` or pauses later-starting covered campaigns while preserving all MP4 files on disk so zero overlap ever reaches `splash_manifest.json`.
 * **Key Endpoints**:
   * `GET /health` — liveness probe (`{ ok: true }`).
   * `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me` — constant-time credential verification + `HttpOnly; SameSite=Strict` HMAC-SHA256 session cookie.
-  * `GET /api/splash/state` — current status (`UNCONFIGURED` / `DISABLED` / `SCHEDULED` / `ACTIVE` / `EXPIRED`), manifest, `ffprobe` metadata, and read-only `apkHealth`.
+  * `GET /api/splash/state` & `GET /api/splash/campaigns` — global status, full sorted campaign list (`ACTIVE` / `SCHEDULED` / `DISABLED` / `EXPIRED`), `splash_manifest.json` v2, `ffprobe` metadata, and read-only `apkHealth`.
+  * `POST /api/splash/campaigns` — creates a new campaign (validates unique slug, dates, non-overlapping enabled ranges, atomic dual-variant staging promotion) and republishes `splash_manifest.json`.
+  * `PUT /api/splash/campaigns/:id` — updates an existing campaign's metadata, dates, enabled state, or MP4 variants.
+  * `POST /api/splash/campaigns/:id/reactivate` — reactivates an expired or paused campaign with new non-overlapping dates, increments `version`, and preserves its saved MP4 files.
+  * `POST /api/splash/campaigns/:id/toggle` — enables/pauses a campaign (validating non-overlapping ranges when enabling).
+  * `DELETE /api/splash/campaigns/:id` — permanently removes a campaign, republishes `splash_manifest.json`, and deletes its unreferenced MP4 files from `/splash/`.
   * `POST /api/splash/upload/:variant` (`mobile` | `tv`) — streaming upload with MP4 `ftyp` magic-byte check, `15 MB` cap, live SHA-256 computation, and `ffprobe` codec/resolution/duration warnings.
-  * `POST /api/splash/publish` — validates slug, version, hex backdrop (`#6CE00E` default), and UTC schedule, promotes staged MP4s (`<id>_v<version>_<variant>.mp4`), atomically writes `splash_manifest.json`, and deletes unreferenced files inside `/splash/` only.
-  * `POST /api/splash/disable` — sets `enabled: false` and increments `version`.
+  * `POST /api/splash/publish` & `POST /api/splash/disable` — backward-compatible legacy endpoints delegating to the campaign store.
   * `GET /api/splash/media/:filename` — authenticated HTTP `Range` (`206`) video streaming for live phone/TV mockup previews.
 * **Local Tests**: `node --test server/splash-admin/test/splashAdmin.test.js`
 * **Image Rebuild on OMV6**: Copy `server/splash-admin/` to `/home/tincho/splash-admin-build` and run `docker build -t latorrentola-splash-admin:latest /home/tincho/splash-admin-build`, then recreate the `splash-admin` service in Portainer Stack `28`.

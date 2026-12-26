@@ -19,13 +19,19 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.res.colorResource
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.runtime.metadata
 import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.ui.NavDisplay
+import com.martinrevert.latorrentola.R
 import com.martinrevert.latorrentola.model.TMDB.TmdbCastCredit
 import com.martinrevert.latorrentola.model.TMDB.TmdbTvEpisode
 import com.martinrevert.latorrentola.model.YTS.Movie
@@ -238,7 +244,8 @@ fun AppNavigation(
     initialSearchQuery: String? = null,
     onInitialDataHandled: () -> Unit = {},
     splashSource: SplashVideoSource? = null,
-    onSplashStarted: () -> Unit = {},
+    isSplashPending: Boolean = false,
+    onSplashStarted: (SplashVideoSource) -> Unit = {},
     onSplashFinished: () -> Unit = {},
     onSplashError: (SplashVideoSource) -> Unit = {}
 ) {
@@ -248,7 +255,9 @@ fun AppNavigation(
     val preferenceManager = remember(context) { PreferenceManager(context) }
     val themeMode by preferenceManager.themeFlow.collectAsStateWithLifecycle(initialValue = preferenceManager.getTheme())
 
-    val initialRoute: Route = remember { if (splashSource != null) Route.Splash else Route.Login }
+    val initialRoute: Route = remember {
+        if (splashSource != null || isSplashPending) Route.Splash else Route.Login
+    }
     val backStack = rememberNavBackStack(initialRoute)
     NavBackStackHandler.ensureNotEmpty(backStack, initialRoute)
 
@@ -301,7 +310,7 @@ fun AppNavigation(
                     AnimatedSplashScreen(
                         source = splashSource,
                         themeMode = themeMode,
-                        onSplashStarted = onSplashStarted,
+                        onSplashStarted = { onSplashStarted(splashSource) },
                         onSplashError = onSplashError,
                         onSplashFinished = {
                             onSplashFinished()
@@ -309,6 +318,12 @@ fun AppNavigation(
                                 NavBackStackHandler.resetTo(backStack, Route.Login)
                             }
                         }
+                    )
+                } else if (isSplashPending) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(colorResource(id = R.color.ic_launcher_background))
                     )
                 } else {
                     LaunchedEffect(Unit) {

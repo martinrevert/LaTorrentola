@@ -29,7 +29,7 @@
         <div id="loginError" class="alert alert-error hidden" role="alert"></div>
         <button id="loginSubmit" type="submit" class="btn btn-primary btn-block">Ingresar</button>
       </form>
-      <p class="login-footnote">Gestiona <code>splash_manifest.json</code> y <code>/splash/*.mp4</code> sin modificar actualizaciones APK.</p>
+      <p class="login-footnote">Gestiona campañas de splash (<code>splash_campaigns.json</code> y <code>splash_manifest.json</code>) sin modificar actualizaciones APK.</p>
     </div>
   </section>
 
@@ -43,7 +43,7 @@
             <h1>La Torrentola · Splash Studio</h1>
             <span id="statusBadge" class="pill pill-neutral">SIN CONFIGURAR</span>
           </div>
-          <p class="muted small">Consola de carga y programación de splash animado MP4 (Móvil &amp; Android TV)</p>
+          <p class="muted small">Mantenedor de campañas de splash animado MP4 (Móvil &amp; Android TV) · Sin límite de campañas futuras · Sin solapamientos</p>
         </div>
       </div>
       <div class="topbar-actions">
@@ -56,22 +56,69 @@
       </div>
     </header>
 
-    <main class="studio-grid">
-      <!-- LEFT COLUMN: METADATA & UPLOAD FORM -->
+    <!-- CAMPAIGN MANAGER PANEL -->
+    <section class="panel stack-md" id="campaignManagerPanel">
+      <div class="panel-header">
+        <div>
+          <div class="manager-title-row">
+            <h2>Mantenedor de campañas</h2>
+            <div id="campaignStatsRow" class="stats-row"></div>
+          </div>
+          <p class="muted small">Programá campañas futuras sin límite (solo una activa a la vez). Las campañas vencidas conservan sus videos para reactivarlas cuando quieras hasta que las elimines.</p>
+        </div>
+        <div class="manager-actions">
+          <button id="newCampaignBtn" type="button" class="btn btn-primary">+ Nueva campaña</button>
+        </div>
+      </div>
+
+      <!-- UPCOMING SCHEDULE TIMELINE -->
+      <div id="scheduleTimelineWrap" class="timeline-card hidden">
+        <div class="timeline-header">
+          <span class="small"><strong>Calendario publicado</strong> (activa y futuras habilitadas)</span>
+          <span class="muted small">Fuera de estas ventanas se muestra el video default en <code>res/raw/</code></span>
+        </div>
+        <div id="scheduleTimeline" class="timeline-strip"></div>
+      </div>
+
+      <!-- FILTER TABS -->
+      <div class="filter-tabs" role="tablist" aria-label="Filtrar campañas">
+        <button type="button" class="tab-btn active" data-filter="ALL">Todas</button>
+        <button type="button" class="tab-btn" data-filter="ACTIVE">Activa</button>
+        <button type="button" class="tab-btn" data-filter="SCHEDULED">Programadas</button>
+        <button type="button" class="tab-btn" data-filter="DISABLED">Pausadas</button>
+        <button type="button" class="tab-btn" data-filter="EXPIRED">Vencidas</button>
+      </div>
+
+      <!-- CAMPAIGN LIST -->
+      <div id="campaignList" class="campaign-list"></div>
+    </section>
+
+    <main class="studio-grid" id="editorSection">
+      <!-- LEFT COLUMN: CAMPAIGN EDITOR & UPLOAD FORM -->
       <section class="panel stack-lg">
         <div class="panel-header">
           <div>
-            <h2>Configuración de campaña</h2>
-            <p class="muted small">El archivo <code>splash_manifest.json</code> se escribe de forma atómica.</p>
+            <div class="editor-title-row">
+              <h2 id="editorHeading">Nueva campaña</h2>
+              <span id="editorModeBadge" class="pill pill-scheduled">CREACIÓN</span>
+            </div>
+            <p id="editorSubheading" class="muted small">Se valida ausencia de solapamientos y se actualiza <code>splash_manifest.json</code> de forma atómica.</p>
           </div>
-          <button id="disableBtn" type="button" class="btn btn-danger-outline btn-sm">Desactivar (default)</button>
+          <div class="editor-header-actions">
+            <button id="cancelEditBtn" type="button" class="btn btn-ghost btn-sm hidden">Volver a nueva campaña</button>
+          </div>
         </div>
 
-        <form id="publishForm" class="stack-lg" novalidate>
-          <div class="form-row-2">
+        <form id="campaignForm" class="stack-lg" novalidate>
+          <div class="form-row-3">
+            <label class="field">
+              <span>Nombre visible</span>
+              <input id="inputName" type="text" maxlength="120" placeholder="Fiestas de Fin de Año" />
+              <small class="field-hint">Etiqueta descriptiva para el mantenedor.</small>
+            </label>
             <label class="field">
               <span>ID de campaña (slug)</span>
-              <input id="inputId" type="text" maxlength="64" placeholder="navidad_2026" required />
+              <input id="inputId" type="text" maxlength="64" placeholder="fiestas_2026" required />
               <small id="idHint" class="field-hint">Solo letras, números, "-" o "_".</small>
             </label>
             <div class="field">
@@ -83,14 +130,14 @@
                   <span>Auto +1</span>
                 </label>
               </div>
-              <small class="field-hint">Se incrementa para forzar re-descarga en los clientes.</small>
+              <small class="field-hint">Fuerza re-descarga si cambiás el video.</small>
             </div>
           </div>
 
           <div class="toggle-card">
             <div>
-              <strong>Splash especial habilitado</strong>
-              <p class="muted small">Si está desactivado, los clientes vuelven al video default en <code>res/raw/</code>.</p>
+              <strong>Campaña habilitada</strong>
+              <p class="muted small">Si está pausada, se conserva guardada con sus videos pero no se publica ni bloquea fechas.</p>
             </div>
             <label class="switch">
               <input id="inputEnabled" type="checkbox" checked />
@@ -115,10 +162,11 @@
             <div class="section-label-row">
               <span>Vigencia programada (hora local → UTC epoch ms)</span>
               <div class="preset-row">
-                <button type="button" class="btn btn-chip" data-preset="1">Hoy (24h)</button>
+                <button type="button" class="btn btn-chip" data-preset="today">Hoy (hasta 23:59)</button>
+                <button type="button" class="btn btn-chip" data-preset="3">3 días</button>
                 <button type="button" class="btn btn-chip" data-preset="7">7 días</button>
                 <button type="button" class="btn btn-chip" data-preset="30">30 días</button>
-                <button type="button" class="btn btn-chip" data-preset="365">1 año</button>
+                <button type="button" class="btn btn-chip btn-chip-accent" id="btnNextFreeSlot">Próximo hueco libre</button>
               </div>
             </div>
             <div class="form-row-2">
@@ -133,6 +181,7 @@
                 <small id="endEpochText" class="mono muted">—</small>
               </label>
             </div>
+            <div id="overlapStatusBanner" class="overlap-banner hidden" role="status"></div>
           </div>
 
           <!-- DUAL UPLOAD CARDS -->
@@ -159,6 +208,23 @@
               </div>
 
               <div id="metaMobile" class="asset-meta hidden"></div>
+
+              <details class="prompt-drawer" id="promptDrawerMobile">
+                <summary class="prompt-summary">
+                  <span class="prompt-summary-label">
+                    <span>Prompt del video móvil</span>
+                    <span id="mobilePromptChip" class="chip chip-muted">Opcional</span>
+                  </span>
+                  <button id="copyMobilePromptSummaryBtn" type="button" class="btn btn-chip hidden" data-copy-input="inputMobilePrompt" data-copy-label="Prompt móvil">Copiar</button>
+                </summary>
+                <div class="prompt-body stack-sm">
+                  <textarea id="inputMobilePrompt" aria-label="Prompt del video móvil" class="prompt-textarea" rows="4" maxlength="8000" placeholder="Pegá acá el prompt que usaste para generar el video móvil (Veo, Sora, Kling, Runway, etc.)…"></textarea>
+                  <div class="prompt-footer">
+                    <span id="mobilePromptCount" class="mono muted small">0 / 8000</span>
+                    <button id="copyMobilePromptBtn" type="button" class="btn btn-chip" data-copy-input="inputMobilePrompt" data-copy-label="Prompt móvil">Copiar prompt</button>
+                  </div>
+                </div>
+              </details>
 
               <div class="upload-card-footer">
                 <button id="clearMobileBtn" type="button" class="btn btn-ghost btn-sm hidden">Quitar variante móvil</button>
@@ -188,6 +254,23 @@
 
               <div id="metaTv" class="asset-meta hidden"></div>
 
+              <details class="prompt-drawer" id="promptDrawerTv">
+                <summary class="prompt-summary">
+                  <span class="prompt-summary-label">
+                    <span>Prompt del video Android TV</span>
+                    <span id="tvPromptChip" class="chip chip-muted">Opcional</span>
+                  </span>
+                  <button id="copyTvPromptSummaryBtn" type="button" class="btn btn-chip hidden" data-copy-input="inputTvPrompt" data-copy-label="Prompt TV">Copiar</button>
+                </summary>
+                <div class="prompt-body stack-sm">
+                  <textarea id="inputTvPrompt" aria-label="Prompt del video Android TV" class="prompt-textarea" rows="4" maxlength="8000" placeholder="Pegá acá el prompt que usaste para generar el video Android TV (16:9)…"></textarea>
+                  <div class="prompt-footer">
+                    <span id="tvPromptCount" class="mono muted small">0 / 8000</span>
+                    <button id="copyTvPromptBtn" type="button" class="btn btn-chip" data-copy-input="inputTvPrompt" data-copy-label="Prompt TV">Copiar prompt</button>
+                  </div>
+                </div>
+              </details>
+
               <div class="upload-card-footer">
                 <button id="clearTvBtn" type="button" class="btn btn-ghost btn-sm hidden">Quitar variante TV</button>
               </div>
@@ -197,8 +280,8 @@
           <div id="formError" class="alert alert-error hidden" role="alert"></div>
 
           <div class="submit-row">
-            <button id="publishBtn" type="submit" class="btn btn-primary btn-lg">Publicar splash_manifest.json</button>
-            <span class="muted small">Podés publicar solo móvil, solo TV, o ambas variantes.</span>
+            <button id="saveCampaignBtn" type="submit" class="btn btn-primary btn-lg">Crear y publicar campaña</button>
+            <span class="muted small">Podés cargar solo móvil, solo TV, o ambas variantes.</span>
           </div>
         </form>
       </section>
@@ -248,7 +331,7 @@
 
         <div class="json-card stack-sm">
           <div class="preview-header">
-            <span>Payload <code>splash_manifest.json</code></span>
+            <span>Payload <code>splash_manifest.json</code> (v2)</span>
             <div class="preview-controls">
               <button id="copyJsonBtn" type="button" class="btn btn-chip">Copiar JSON</button>
               <a id="manifestLink" href="#" target="_blank" rel="noopener" class="btn btn-chip hidden">Ver URL pública</a>
@@ -258,6 +341,26 @@
         </div>
       </aside>
     </main>
+  </div>
+
+  <!-- OVERRIDE CONFIRMATION DIALOG -->
+  <div id="overrideModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="overrideModalTitle">
+    <div class="modal-card stack-md">
+      <div class="modal-header">
+        <div class="modal-title-row">
+          <span class="pill pill-expired">REEMPLAZO FORZADO</span>
+          <h2 id="overrideModalTitle">Reemplazar campaña vigente</h2>
+        </div>
+        <button id="overrideModalClose" type="button" class="btn btn-ghost btn-sm" aria-label="Cerrar">✕</button>
+      </div>
+      <p id="overrideModalMessage" class="modal-message"></p>
+      <div id="overrideConflictList" class="modal-conflict-list"></div>
+      <p class="muted small">Los videos MP4 de las campañas desplazadas se conservan en disco para reactivarlas más adelante. Nunca quedarán dos campañas solapadas.</p>
+      <div class="modal-actions">
+        <button id="overrideCancelBtn" type="button" class="btn btn-ghost">Cancelar</button>
+        <button id="overrideConfirmBtn" type="button" class="btn btn-warn">Aceptar y reemplazar</button>
+      </div>
+    </div>
   </div>
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>

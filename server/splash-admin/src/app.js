@@ -140,6 +140,14 @@ function serveVideoWithRange(req, res, filePath) {
   fs.createReadStream(filePath).pipe(res);
 }
 
+function decodePathParam(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new HttpError(400, 'Parámetro de ruta inválido.');
+  }
+}
+
 export function createApp({
   dataDir,
   publicBaseUrl,
@@ -225,6 +233,68 @@ export function createApp({
         return;
       }
 
+      // Campaign Manager CRUD API
+      if (method === 'GET' && pathname === '/api/splash/campaigns') {
+        requireAuth(req);
+        store.cleanupStaleStaging();
+        const state = await store.getState();
+        sendJson(res, 200, {
+          serverTimeMs: state.serverTimeMs,
+          status: state.status,
+          activeCampaignId: state.activeCampaignId,
+          nextCampaignId: state.nextCampaignId,
+          campaigns: state.campaigns
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/splash/campaigns') {
+        requireAuth(req);
+        const body = await readJsonBody(req);
+        const updatedState = await store.createCampaign(body);
+        sendJson(res, 201, updatedState);
+        return;
+      }
+
+      const reactivateMatch = /^\/api\/splash\/campaigns\/([^/]+)\/reactivate$/.exec(pathname);
+      if (method === 'POST' && reactivateMatch) {
+        requireAuth(req);
+        const id = decodePathParam(reactivateMatch[1]);
+        const body = await readJsonBody(req);
+        const updatedState = await store.reactivateCampaign(id, body);
+        sendJson(res, 200, updatedState);
+        return;
+      }
+
+      const toggleMatch = /^\/api\/splash\/campaigns\/([^/]+)\/toggle$/.exec(pathname);
+      if (method === 'POST' && toggleMatch) {
+        requireAuth(req);
+        const id = decodePathParam(toggleMatch[1]);
+        const body = await readJsonBody(req);
+        const updatedState = await store.toggleCampaign(id, body.enabled, {
+          forceOverride: Boolean(body.forceOverride)
+        });
+        sendJson(res, 200, updatedState);
+        return;
+      }
+
+      const campaignItemMatch = /^\/api\/splash\/campaigns\/([^/]+)$/.exec(pathname);
+      if (campaignItemMatch) {
+        requireAuth(req);
+        const id = decodePathParam(campaignItemMatch[1]);
+        if (method === 'PUT') {
+          const body = await readJsonBody(req);
+          const updatedState = await store.updateCampaign(id, body);
+          sendJson(res, 200, updatedState);
+          return;
+        }
+        if (method === 'DELETE') {
+          const updatedState = await store.deleteCampaign(id);
+          sendJson(res, 200, updatedState);
+          return;
+        }
+      }
+
       const uploadMatch = /^\/api\/splash\/upload\/(mobile|tv)$/.exec(pathname);
       if (method === 'POST' && uploadMatch) {
         requireAuth(req);
@@ -253,6 +323,7 @@ export function createApp({
         return;
       }
 
+      // Backward-compatible legacy publish / disable endpoints
       if (method === 'POST' && pathname === '/api/splash/publish') {
         requireAuth(req);
         const body = await readJsonBody(req);
@@ -271,12 +342,7 @@ export function createApp({
       const mediaMatch = /^\/api\/splash\/media\/([^/]+)$/.exec(pathname);
       if (method === 'GET' && mediaMatch) {
         requireAuth(req);
-        let decodedName;
-        try {
-          decodedName = decodeURIComponent(mediaMatch[1]);
-        } catch {
-          throw new HttpError(400, 'Nombre de archivo inválido.');
-        }
+        const decodedName = decodePathParam(mediaMatch[1]);
         const safePath = store.resolveSafeSplashFile(decodedName, { allowStaging: true });
         serveVideoWithRange(req, res, safePath);
         return;
@@ -285,7 +351,10 @@ export function createApp({
       sendJson(res, 404, { error: 'Ruta no encontrada.' });
     } catch (err) {
       if (err instanceof HttpError) {
-        sendJson(res, err.statusCode, { error: err.message });
+        const payload = err.details
+          ? { error: err.message, ...err.details }
+          : { error: err.message };
+        sendJson(res, err.statusCode, payload);
         return;
       }
       sendJson(res, 500, { error: 'Error interno del servidor.' });

@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.Log
 import com.martinrevert.latorrentola.utils.AppLogger
 import androidx.activity.compose.setContent
@@ -51,9 +52,12 @@ import dagger.hilt.android.AndroidEntryPoint
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
 import java.io.File
+import kotlin.time.Duration.Companion.milliseconds
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
 
 /**
@@ -114,15 +118,20 @@ class MainActivity : FragmentActivity() {
     private var canInstallUnknownApps by mutableStateOf(false)
     /** True while the user is in system settings granting unknown app installation permission. */
     private var awaitingInstallPermissionReturn by mutableStateOf(false)
-    /** Local splash source resolved once on cold start when eligible to play today. */
-    private var initialSplashSource: SplashVideoSource? = null
+    /** Local splash source resolved on cold start when eligible to play today. */
+    private var initialSplashSource by mutableStateOf<SplashVideoSource?>(null)
+    /** True while waiting briefly for an in-flight cold-start splash sync before falling back to bundled raw. */
+    private var isResolvingSplash by mutableStateOf(false)
     /** True while the startup splash video is actively playing to defer modal overlays. */
     private var isSplashActive by mutableStateOf(false)
+    private var pendingPostSplashRefresh = false
     /** Ensures the notification permission prompt is triggered at most once per Activity lifecycle. */
     private var hasAskedNotificationPermission = false
     private var checkUpdateJob: Job? = null
     private var downloadApkJob: Job? = null
     private var splashRefreshJob: Job? = null
+    private var lastSplashRefreshElapsedMs: Long = 0L
+    private var lastSplashRefreshDate: String? = null
 
     /** Requests notification permission and updates the default FCM topic subscription. */
     private val requestPermissionLauncher = registerForActivityResult(
@@ -144,14 +153,42 @@ class MainActivity : FragmentActivity() {
         handleIntent(intent)
 
         val isTvOnCreate = isTvDevice()
-        if (savedInstanceState == null && splashConfigRepository.shouldPlayToday()) {
-            val resolvedSplash = splashConfigRepository.resolvePlayableSplash(isTv = isTvOnCreate)
-            if (resolvedSplash != null) {
-                initialSplashSource = resolvedSplash
-                isSplashActive = true
+        if (savedInstanceState == null) {
+            val localSplash = splashConfigRepository.resolvePlayableSplash(isTv = isTvOnCreate)
+            if (localSplash != null && splashConfigRepository.shouldPlayForSource(localSplash)) {
+                if (localSplash is SplashVideoSource.CachedRemoteFile) {
+                    initialSplashSource = localSplash
+                    isSplashActive = true
+                    // Defer remote sync until splash playback ends so filesDir/splash/ is not renamed/deleted under ExoPlayer.
+                    pendingPostSplashRefresh = true
+                } else {
+                    isSplashActive = true
+                    isResolvingSplash = true
+                    val activeReady = CompletableDeferred<Unit>()
+                    refreshSplashConfigInBackground(
+                        isTv = isTvOnCreate,
+                        onActiveCampaignReady = { activeReady.complete(Unit) }
+                    )
+                    lifecycleScope.launch {
+                        withTimeoutOrNull(SplashConfigRepository.COLD_START_SYNC_WAIT_MS.milliseconds) {
+                            activeReady.await()
+                        }
+                        val refreshed = splashConfigRepository.resolvePlayableSplash(isTv = isTvOnCreate)
+                        val chosen = if (refreshed != null && splashConfigRepository.shouldPlayForSource(refreshed)) {
+                            refreshed
+                        } else {
+                            localSplash
+                        }
+                        initialSplashSource = chosen
+                        isResolvingSplash = false
+                    }
+                }
+            } else {
+                refreshSplashConfigInBackground(isTvOnCreate)
             }
+        } else {
+            refreshSplashConfigInBackground(isTvOnCreate)
         }
-        refreshSplashConfigInBackground(isTvOnCreate)
 
         if (!isSplashActive) {
             askNotificationPermissionOnce()
@@ -203,19 +240,24 @@ class MainActivity : FragmentActivity() {
                             searchQueryToOpen = null
                         },
                         splashSource = initialSplashSource,
-                        onSplashStarted = {
-                            splashConfigRepository.markPlayedToday()
+                        isSplashPending = isResolvingSplash,
+                        onSplashStarted = { source ->
+                            splashConfigRepository.markPlayed(source)
                         },
                         onSplashError = { source ->
                             if (source is SplashVideoSource.CachedRemoteFile) {
                                 lifecycleScope.launch {
-                                    splashConfigRepository.invalidateCachedSplash()
+                                    splashConfigRepository.invalidateCachedSplashIfCorrupt(source)
                                 }
                             }
                         },
                         onSplashFinished = {
                             isSplashActive = false
                             askNotificationPermissionOnce()
+                            if (pendingPostSplashRefresh) {
+                                pendingPostSplashRefresh = false
+                                refreshSplashConfigInBackground(isTv)
+                            }
                         }
                     )
                     if (!isTv) {
@@ -265,6 +307,9 @@ class MainActivity : FragmentActivity() {
         }
         lifecycleScope.launch(Dispatchers.IO) {
             userLibraryRepository.syncWatchHistoryDelta(force = false)
+        }
+        if (!isSplashActive) {
+            refreshSplashConfigInBackgroundIfStale(isTvDevice())
         }
     }
 
@@ -410,10 +455,37 @@ class MainActivity : FragmentActivity() {
     }
 
     /** Checks the isolated remote splash manifest on IO without blocking startup or affecting APK updates. */
-    private fun refreshSplashConfigInBackground(isTv: Boolean) {
-        if (splashRefreshJob?.isActive == true) return
+    private fun refreshSplashConfigInBackground(
+        isTv: Boolean,
+        onActiveCampaignReady: (() -> Unit)? = null
+    ) {
+        if (splashRefreshJob?.isActive == true) {
+            onActiveCampaignReady?.invoke()
+            return
+        }
+        lastSplashRefreshElapsedMs = SystemClock.elapsedRealtime()
+        lastSplashRefreshDate = SplashConfigRepository.currentLocalDateIso()
         splashRefreshJob = lifecycleScope.launch(Dispatchers.IO) {
-            splashConfigRepository.refreshFromRemoteIfNeeded(isTv = isTv)
+            try {
+                splashConfigRepository.refreshFromRemoteIfNeeded(
+                    isTv = isTv,
+                    onActiveCampaignReady = onActiveCampaignReady
+                )
+            } finally {
+                onActiveCampaignReady?.invoke()
+            }
+        }
+    }
+
+    /** Refreshes the remote splash manifest on foreground resume when stale or after midnight rollover. */
+    private fun refreshSplashConfigInBackgroundIfStale(isTv: Boolean) {
+        val today = SplashConfigRepository.currentLocalDateIso()
+        val elapsedSinceLast = SystemClock.elapsedRealtime() - lastSplashRefreshElapsedMs
+        val isNewDay = lastSplashRefreshDate != today
+        val isStale = lastSplashRefreshElapsedMs == 0L ||
+            elapsedSinceLast >= SplashConfigRepository.RESUME_REFRESH_THROTTLE_MS
+        if (isNewDay || isStale) {
+            refreshSplashConfigInBackground(isTv)
         }
     }
 
