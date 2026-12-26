@@ -53,8 +53,8 @@ class TorrentSessionConfigTest {
         assertThat(sp.getInteger(settings_pack.int_types.piece_timeout.swigValue())).isEqualTo(10)
         assertThat(sp.activeSeeds()).isEqualTo(0)
         assertThat(sp.uploadRateLimit()).isEqualTo(0)
-        assertThat(sp.getInteger(settings_pack.int_types.aio_threads.swigValue())).isEqualTo(2)
-        assertThat(sp.getInteger(settings_pack.int_types.hashing_threads.swigValue())).isEqualTo(1)
+        assertThat(sp.getInteger(settings_pack.int_types.aio_threads.swigValue())).isEqualTo(1)
+        assertThat(sp.getInteger(settings_pack.int_types.hashing_threads.swigValue())).isEqualTo(0)
         assertThat(sp.getInteger(settings_pack.int_types.max_queued_disk_bytes.swigValue())).isEqualTo(8 * 1024 * 1024)
     }
 
@@ -82,8 +82,8 @@ class TorrentSessionConfigTest {
         assertThat(sp.getInteger(settings_pack.int_types.send_buffer_watermark.swigValue())).isEqualTo(1024 * 1024)
         assertThat(sp.activeSeeds()).isEqualTo(0)
         assertThat(sp.uploadRateLimit()).isEqualTo(0)
-        assertThat(sp.getInteger(settings_pack.int_types.aio_threads.swigValue())).isEqualTo(2)
-        assertThat(sp.getInteger(settings_pack.int_types.hashing_threads.swigValue())).isEqualTo(1)
+        assertThat(sp.getInteger(settings_pack.int_types.aio_threads.swigValue())).isEqualTo(1)
+        assertThat(sp.getInteger(settings_pack.int_types.hashing_threads.swigValue())).isEqualTo(0)
         assertThat(sp.getInteger(settings_pack.int_types.max_queued_disk_bytes.swigValue())).isEqualTo(4 * 1024 * 1024)
     }
 

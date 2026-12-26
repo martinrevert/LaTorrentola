@@ -31,10 +31,15 @@ class StreamingPiecePlanner(
         const val SEQUENTIAL_WINDOW_PIECES = 48
         const val SEEK_JUMP_THRESHOLD_PIECES = 16
         const val CRITICAL_HEAD_PIECES = 4
+        const val RESUME_CRITICAL_PIECES = 8
         const val IMMEDIATE_DEADLINE_MS = 150
         const val LOOKAHEAD_BASE_DEADLINE_MS = 400
         const val LOOKAHEAD_STEP_DEADLINE_MS = 100
         const val MAX_DEADLINE_MS = 3000
+        const val ADAPTIVE_CUSHION_MIN_BYTES = 64L * 1024L * 1024L // 64 MB contiguous ahead to relax rarest-first
+        const val ADAPTIVE_CUSHION_REENTER_BYTES = 20L * 1024L * 1024L // 20 MB hysteresis re-entry threshold
+        const val ADAPTIVE_CUSHION_SMALL_FILE_RATIO = 0.15 // 15% contiguous ahead for smaller files
+        const val ADAPTIVE_RAREST_FIRST_PROGRESS_THRESHOLD = 0.70f // Relax to full rarest-first in late stage (>=70%)
 
         /**
          * Calculates proportional, adaptive startup buffer size based on file size.
@@ -101,6 +106,32 @@ class StreamingPiecePlanner(
      */
     fun isTailProbe(rangeStart: Long, rangeEnd: Long): Boolean {
         return fileLength > tailBytes && rangeStart > 0L && rangeStart >= fileLength - tailBytes
+    }
+
+    /**
+     * Decides whether pieces outside the active sequential window can be relaxed from
+     * protective [Priority.LOW] (spare-bandwidth rarest-first) to [Priority.DEFAULT]
+     * (full rarest-first).
+     *
+     * Uses hysteresis so the session does not thrash between modes near the cushion boundary.
+     */
+    fun shouldRelaxToFullRarestFirst(
+        contiguousVerifiedAheadBytes: Long,
+        totalProgress: Float,
+        currentlyRelaxed: Boolean,
+        remainingBytesAhead: Long = fileLength
+    ): Boolean {
+        if (totalProgress >= ADAPTIVE_RAREST_FIRST_PROGRESS_THRESHOLD) return true
+        if (remainingBytesAhead <= 0L || contiguousVerifiedAheadBytes >= remainingBytesAhead) return true
+        val rawTarget = maxOf(startupBufferBytes, (fileLength * ADAPTIVE_CUSHION_SMALL_FILE_RATIO).toLong())
+        val boundedTarget = if (fileLength > 0L) minOf(fileLength, rawTarget) else rawTarget
+        val targetCushionBytes = minOf(ADAPTIVE_CUSHION_MIN_BYTES, boundedTarget)
+        val reenterBytes = minOf(ADAPTIVE_CUSHION_REENTER_BYTES, maxOf(1L, targetCushionBytes / 2L))
+        return if (!currentlyRelaxed) {
+            contiguousVerifiedAheadBytes >= targetCushionBytes
+        } else {
+            contiguousVerifiedAheadBytes >= reenterBytes
+        }
     }
 
     /**

@@ -5,7 +5,6 @@ package com.martinrevert.latorrentola.ui.downloads
 import android.content.Intent
 import android.content.res.Configuration
 import android.os.Bundle
-import android.util.Log
 import com.martinrevert.latorrentola.utils.MediaIdHelper
 import com.martinrevert.latorrentola.utils.TorrentCardActionHandler
 import androidx.core.content.ContextCompat
@@ -267,11 +266,6 @@ fun TorrentDownloadsScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     items(downloads, key = TorrentDownload::infoHash) { download ->
-                        // TV focus: track first visible item position
-                        var itemIndex by remember { mutableIntStateOf(0) }
-                        LaunchedEffect(key = download) {
-                            itemIndex.value = items(downloads, key = TorrentDownload::infoHash) { it -> (it.infoHash) }.indexOf(download.infoHash)
-                        }
                         val episodeMeta = resolveEffectiveEpisodeMetadata(download)
                         val effSeason = episodeMeta.seasonNumber.takeIf { episodeMeta.isEpisode }
                         val effEpisode = episodeMeta.episodeNumber.takeIf { episodeMeta.isEpisode && it > 0 }
@@ -338,16 +332,12 @@ fun TorrentDownloadsScreen(
                                     mediaController?.play()
                                 }
                                 if (readyIntent != null) {
-                                    try {
-                                        val launchIntent = Intent(readyIntent).apply {
-                                            putExtra(LocalPlayerActivity.EXTRA_CAST_ENABLED, cast)
-                                            if (isActive && !isTv) putExtra(LocalPlayerActivity.EXTRA_FROM_PIP, true)
-                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                        }
-                                        context.startActivity(launchIntent)
-                                    } catch (e: Exception) {
-                                        Log.w("TorrentDownloadsScreen", "Failed to start activity with ready intent, falling back to service: ${e.message}")
+                                    val launchIntent = Intent(readyIntent).apply {
+                                        putExtra(LocalPlayerActivity.EXTRA_CAST_ENABLED, cast)
+                                        if (isActive && !isTv) putExtra(LocalPlayerActivity.EXTRA_FROM_PIP, true)
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                     }
+                                    context.startActivity(launchIntent)
                                 } else if (effectiveState == TorrentDownloadService.STATE_COMPLETED && completedFile != null) {
                                     val launchIntent = Intent(context, LocalPlayerActivity::class.java).apply {
                                         putExtra(LocalPlayerActivity.EXTRA_FILE_PATH, completedFile.absolutePath)
@@ -1032,47 +1022,27 @@ internal fun enrichReadyIntent(
     effEpisode: Int?
 ): Intent = Intent(readyIntent).apply {
     val seriesId = download.seriesId ?: 0
-    // Set series ID if not already set in intent and we have a valid series ID
-    val intentSeriesId = getIntExtra(LocalPlayerActivity.EXTRA_SERIES_ID, -1)
-    if (seriesId > 0 && intentSeriesId <= 0) {
+    if (seriesId > 0 && getIntExtra(LocalPlayerActivity.EXTRA_SERIES_ID, 0) <= 0) {
         putExtra(LocalPlayerActivity.EXTRA_SERIES_ID, seriesId)
     }
-
-    // Set episode number if not already set and we have a valid episode number
-    val intentEpisode = getIntExtra(LocalPlayerActivity.EXTRA_EPISODE_NUMBER, -1)
-    if (effEpisode != null && effEpisode > 0 && intentEpisode <= 0) {
+    val existingEpisode = getIntExtra(LocalPlayerActivity.EXTRA_EPISODE_NUMBER, 0)
+    val existingSeason = getIntExtra(LocalPlayerActivity.EXTRA_SEASON_NUMBER, -1)
+    if (effEpisode != null && effEpisode > 0 && existingEpisode <= 0) {
         putExtra(LocalPlayerActivity.EXTRA_EPISODE_NUMBER, effEpisode)
     }
-
-    // Set season number if not already set and we have valid season/episode info
-    // Rule: override if (new season > 0) OR (new season == 0 AND new episode > 0 AND old season < 0 OR old season == 0 AND old episode <= 0)
-    val intentSeason = getIntExtra(LocalPlayerActivity.EXTRA_SEASON_NUMBER, -1)
-    val intentEpisodeOld = getIntExtra(LocalPlayerActivity.EXTRA_EPISODE_NUMBER, -1)
-    if (effSeason != null) {
-        val shouldSetSeason = effSeason > 0 ||
-            (effSeason == 0 && effEpisode != null && effEpisode > 0 &&
-                (intentSeason < 0 || (intentSeason == 0 && intentEpisodeOld <= 0)))
-        if (shouldSetSeason) {
-            putExtra(LocalPlayerActivity.EXTRA_SEASON_NUMBER, effSeason)
-        }
+    if (effSeason != null && (effSeason > 0 || (effSeason == 0 && (effEpisode ?: existingEpisode) > 0)) &&
+        (existingSeason < 0 || (existingSeason == 0 && existingEpisode <= 0))
+    ) {
+        putExtra(LocalPlayerActivity.EXTRA_SEASON_NUMBER, effSeason)
     }
-
-    // Set movie ID if not already set in intent
-    val intentMovieId = getIntExtra(LocalPlayerActivity.EXTRA_MOVIE_ID, -1)
     val movieId = download.movieId ?: 0
-    if (movieId > 0 && intentMovieId <= 0) {
+    if (movieId > 0 && getIntExtra(LocalPlayerActivity.EXTRA_MOVIE_ID, 0) <= 0) {
         putExtra(LocalPlayerActivity.EXTRA_MOVIE_ID, movieId)
     }
-
-    // Set IMDb ID if not already set in intent
-    val intentImdbId = getStringExtra(LocalPlayerActivity.EXTRA_IMDB_ID)
-    if (!download.imdbId.isNullOrBlank() && (intentImdbId == null || intentImdbId.isNullOrBlank())) {
+    if (!download.imdbId.isNullOrBlank() && getStringExtra(LocalPlayerActivity.EXTRA_IMDB_ID).isNullOrBlank()) {
         putExtra(LocalPlayerActivity.EXTRA_IMDB_ID, download.imdbId)
     }
-
-    // Set poster URL if not already set in intent
-    val intentPosterUrl = getStringExtra(LocalPlayerActivity.EXTRA_POSTER_URL)
-    if (!download.posterUrl.isNullOrBlank() && (intentPosterUrl == null || intentPosterUrl.isNullOrBlank())) {
+    if (!download.posterUrl.isNullOrBlank() && getStringExtra(LocalPlayerActivity.EXTRA_POSTER_URL).isNullOrBlank()) {
         putExtra(LocalPlayerActivity.EXTRA_POSTER_URL, download.posterUrl)
     }
 }
@@ -1129,3 +1099,4 @@ internal fun isDownloadActiveInPlayer(
 
 internal fun shouldOpenFullscreenOnTvPlay(isTv: Boolean, isActive: Boolean, isPlaying: Boolean): Boolean =
     isTv && (!isActive || !isPlaying)
+

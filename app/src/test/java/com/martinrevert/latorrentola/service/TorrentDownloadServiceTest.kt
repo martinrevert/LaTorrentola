@@ -1,13 +1,18 @@
 package com.martinrevert.latorrentola.service
 
+import android.content.Context
 import android.content.Intent
 import android.util.Log
 import com.google.common.truth.Truth.assertThat
 import com.martinrevert.latorrentola.MainActivity
 import com.martinrevert.latorrentola.database.TorrentDownloadDao
 import com.martinrevert.latorrentola.model.torrent.TorrentDownload
+import com.martinrevert.latorrentola.service.streaming.StreamingPiecePlanner
 import com.martinrevert.latorrentola.service.streaming.VerifiedPieceTracker
 import com.martinrevert.latorrentola.ui.player.LocalPlayerActivity
+import org.libtorrent4j.Priority
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import io.mockk.Runs
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -614,5 +619,246 @@ class TorrentDownloadServiceTest {
             unmockkConstructor(Intent::class)
             Dispatchers.resetMain()
         }
+    }
+
+    @Test
+    fun `clearPendingReadyStreamIntentForHash only clears matching hash`() {
+        val hashA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        val hashB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        val intentA = mockk<Intent>(relaxed = true) {
+            every { getStringExtra(LocalPlayerActivity.EXTRA_INFO_HASH) } returns hashA
+        }
+
+        TorrentDownloadService.setPendingReadyStreamIntentForTesting(intentA)
+
+        TorrentDownloadService.clearPendingReadyStreamIntentForHash(hashB)
+        assertThat(TorrentDownloadService.pendingReadyStreamIntent.value).isSameInstanceAs(intentA)
+
+        TorrentDownloadService.clearPendingReadyStreamIntentForHash(hashA.uppercase())
+        assertThat(TorrentDownloadService.pendingReadyStreamIntent.value).isNull()
+    }
+
+    @Test
+    fun `clearPendingReadyStreamIntentExcept clears non-matching and null cases`() {
+        val hashA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        val hashB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        val intentA = mockk<Intent>(relaxed = true) {
+            every { getStringExtra(LocalPlayerActivity.EXTRA_INFO_HASH) } returns hashA
+        }
+
+        TorrentDownloadService.setPendingReadyStreamIntentForTesting(intentA)
+
+        // Same hash is preserved
+        TorrentDownloadService.clearPendingReadyStreamIntentExcept(hashA)
+        assertThat(TorrentDownloadService.pendingReadyStreamIntent.value).isSameInstanceAs(intentA)
+
+        // Different hash clears stale pending intent
+        TorrentDownloadService.clearPendingReadyStreamIntentExcept(hashB)
+        assertThat(TorrentDownloadService.pendingReadyStreamIntent.value).isNull()
+
+        // Null exceptHash clears everything
+        TorrentDownloadService.setPendingReadyStreamIntentForTesting(intentA)
+        TorrentDownloadService.clearPendingReadyStreamIntentExcept(null)
+        assertThat(TorrentDownloadService.pendingReadyStreamIntent.value).isNull()
+    }
+
+    @Test
+    fun `ACTION_STOP_STREAM clears matching pendingReadyStreamIntent`() {
+        val hashA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        val intentA = mockk<Intent>(relaxed = true) {
+            every { getStringExtra(LocalPlayerActivity.EXTRA_INFO_HASH) } returns hashA
+        }
+        TorrentDownloadService.setPendingReadyStreamIntentForTesting(intentA)
+
+        val service = spyk(TorrentDownloadService())
+        every { service.requestStopSelf(any()) } just Runs
+        val stopIntent = mockk<Intent>(relaxed = true) {
+            every { action } returns TorrentDownloadService.ACTION_STOP_STREAM
+            every { getStringExtra(TorrentDownloadService.EXTRA_INFO_HASH) } returns hashA
+        }
+
+        service.onStartCommand(stopIntent, 0, 55)
+
+        assertThat(TorrentDownloadService.pendingReadyStreamIntent.value).isNull()
+        verify(exactly = 1) { service.requestStopSelf(55) }
+    }
+
+    @Test
+    fun `RESUME_CRITICAL_PIECES provides sufficient cushion to avoid resume stall timeouts`() {
+        assertThat(StreamingPiecePlanner.RESUME_CRITICAL_PIECES)
+            .isAtLeast(8)
+    }
+
+    @Test
+    fun `transitionToPostStartupStreaming skips state reset on serverNeedsRestart when already readyNotified`() {
+        val tracker = VerifiedPieceTracker(totalPieces = 100, fileOffset = 0L, pieceLength = 512 * 1024)
+        val planner = StreamingPiecePlanner(
+            fileOffset = 0L,
+            fileLength = 50L * 1024L * 1024L,
+            pieceLength = 512 * 1024,
+            firstPiece = 0,
+            lastPiece = 99,
+            isMkv = true
+        )
+        val lastPlayheadByte = AtomicLong(25L * 1024L * 1024L)
+        val isRarestFirstRelaxed = AtomicBoolean(true)
+        var unsetCalled = false
+        var seqRange: Pair<Int, Int>? = null
+        val appliedPriorities = mutableMapOf<Int, Priority>()
+        val appliedDeadlines = mutableMapOf<Int, Int>()
+
+        val result = TorrentDownloadService.transitionToPostStartupStreaming(
+            readyNotified = true,
+            planner = planner,
+            tracker = tracker,
+            firstPiece = 0,
+            lastPiece = 99,
+            fileLength = 50L * 1024L * 1024L,
+            pieceLength = 512 * 1024,
+            resumePositionMs = 0L,
+            durationMs = 0L,
+            lastPlayheadByte = lastPlayheadByte,
+            isRarestFirstRelaxed = isRarestFirstRelaxed,
+            unsetSequentialDownload = { unsetCalled = true },
+            setSequentialRange = { s, e -> seqRange = s to e },
+            setPiecePriority = { p, prio -> appliedPriorities[p] = prio },
+            setPieceDeadline = { p, deadline -> appliedDeadlines[p] = deadline }
+        )
+
+        assertThat(result).isNull()
+        assertThat(lastPlayheadByte.get()).isEqualTo(25L * 1024L * 1024L)
+        assertThat(isRarestFirstRelaxed.get()).isTrue()
+        assertThat(unsetCalled).isFalse()
+        assertThat(seqRange).isNull()
+        assertThat(appliedPriorities).isEmpty()
+        assertThat(appliedDeadlines).isEmpty()
+    }
+
+    @Test
+    fun `transitionToPostStartupStreaming elevates unverified post-startup sequential window above Priority LOW`() {
+        val pieceLength = 512 * 1024
+        val fileLength = 50L * 1024L * 1024L
+        val tracker = VerifiedPieceTracker(totalPieces = 100, fileOffset = 0L, pieceLength = pieceLength)
+        val planner = StreamingPiecePlanner(
+            fileOffset = 0L,
+            fileLength = fileLength,
+            pieceLength = pieceLength,
+            firstPiece = 0,
+            lastPiece = 99,
+            isMkv = true
+        )
+        // Mark startup head verified so pieces after startupPieceEnd are the next unverified window pieces
+        for (p in 0..planner.startupPieceEnd) {
+            tracker.markPieceVerified(p)
+        }
+        val lastPlayheadByte = AtomicLong(1234L)
+        val isRarestFirstRelaxed = AtomicBoolean(true)
+        var unsetCalled = false
+        var seqRange: Pair<Int, Int>? = null
+        val appliedPriorities = mutableMapOf<Int, Priority>()
+        val appliedDeadlines = mutableMapOf<Int, Int>()
+
+        val result = TorrentDownloadService.transitionToPostStartupStreaming(
+            readyNotified = false,
+            planner = planner,
+            tracker = tracker,
+            firstPiece = 0,
+            lastPiece = 99,
+            fileLength = fileLength,
+            pieceLength = pieceLength,
+            resumePositionMs = 0L,
+            durationMs = 0L,
+            lastPlayheadByte = lastPlayheadByte,
+            isRarestFirstRelaxed = isRarestFirstRelaxed,
+            unsetSequentialDownload = { unsetCalled = true },
+            setSequentialRange = { s, e -> seqRange = s to e },
+            setPiecePriority = { p, prio -> appliedPriorities[p] = prio },
+            setPieceDeadline = { p, deadline -> appliedDeadlines[p] = deadline }
+        )
+
+        assertThat(result).isEqualTo(0 to StreamingPiecePlanner.SEQUENTIAL_WINDOW_PIECES)
+        assertThat(lastPlayheadByte.get()).isEqualTo(0L)
+        assertThat(isRarestFirstRelaxed.get()).isFalse()
+        assertThat(unsetCalled).isTrue()
+        assertThat(seqRange).isEqualTo(0 to StreamingPiecePlanner.SEQUENTIAL_WINDOW_PIECES)
+        val firstUnverifiedAfterStartup = planner.startupPieceEnd + 1
+        assertThat(appliedPriorities[firstUnverifiedAfterStartup]).isEqualTo(Priority.TOP_PRIORITY)
+        assertThat(appliedPriorities[firstUnverifiedAfterStartup + StreamingPiecePlanner.CRITICAL_HEAD_PIECES])
+            .isEqualTo(Priority.SIX)
+        assertThat(appliedDeadlines).containsKey(firstUnverifiedAfterStartup)
+    }
+
+    @Test
+    fun `buildAdaptivePiecePriorities batches full array while preserving non-target IGNORE, active window, and tail probe`() {
+        val verified = setOf(10, 11, 20)
+        val priorities = TorrentDownloadService.buildAdaptivePiecePriorities(
+            totalPieces = 30,
+            firstPiece = 5,
+            lastPiece = 24,
+            activeWindowStart = 10,
+            activeWindowEnd = 18,
+            activeTailProbeStart = 22,
+            nonWindowPriority = Priority.DEFAULT,
+            isPieceVerified = { it in verified }
+        )
+
+        assertThat(priorities).hasLength(30)
+        // Non-target files stay IGNORE
+        for (p in 0..4) assertThat(priorities[p]).isEqualTo(Priority.IGNORE)
+        for (p in 25..29) assertThat(priorities[p]).isEqualTo(Priority.IGNORE)
+        // Non-window target pieces adopt targetPriority
+        for (p in 5..9) assertThat(priorities[p]).isEqualTo(Priority.DEFAULT)
+        assertThat(priorities[19]).isEqualTo(Priority.DEFAULT)
+        assertThat(priorities[21]).isEqualTo(Priority.DEFAULT)
+        // Unverified active window pieces preserve TOP_PRIORITY (first 4) then SIX
+        for (p in 12..15) assertThat(priorities[p]).isEqualTo(Priority.TOP_PRIORITY)
+        for (p in 16..18) assertThat(priorities[p]).isEqualTo(Priority.SIX)
+        // Unverified tail-probe pieces preserve TOP_PRIORITY
+        for (p in 22..24) assertThat(priorities[p]).isEqualTo(Priority.TOP_PRIORITY)
+    }
+
+    @Test
+    fun `deleteTorrentSynchronously clears matching pendingReadyStreamIntent and leaves others intact`() = runTest {
+        val hashA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        val hashB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        val intentA = mockk<Intent>(relaxed = true) {
+            every { getStringExtra(LocalPlayerActivity.EXTRA_INFO_HASH) } returns hashA
+        }
+        val context = mockk<Context>(relaxed = true)
+        val dao = mockk<TorrentDownloadDao>(relaxed = true)
+        every { context.filesDir } returns tempFolder.root
+        coEvery { dao.get(any()) } returns null
+
+        TorrentDownloadService.setPendingReadyStreamIntentForTesting(intentA)
+        TorrentDownloadService.deleteTorrentSynchronously(context, hashB, dao)
+        assertThat(TorrentDownloadService.pendingReadyStreamIntent.value).isSameInstanceAs(intentA)
+
+        TorrentDownloadService.deleteTorrentSynchronously(context, hashA, dao)
+        assertThat(TorrentDownloadService.pendingReadyStreamIntent.value).isNull()
+    }
+
+    @Test
+    fun `openReadyPlayer clears matching pendingReadyStreamIntent when purging stale dead server`() = runTest {
+        val hash = "cccccccccccccccccccccccccccccccccccccccc"
+        val staleIntent = mockk<Intent>(relaxed = true) {
+            every { getStringExtra(LocalPlayerActivity.EXTRA_INFO_HASH) } returns hash
+        }
+        val deadServer = mockk<VerifiedTorrentHttpServer>(relaxed = true) {
+            every { isAlive() } returns false
+            every { isMediaFileAvailable() } returns false
+        }
+        TorrentDownloadService.registerTestReadyPlayerIntent(hash, staleIntent)
+        TorrentDownloadService.registerTestStreamServer(hash, deadServer)
+        TorrentDownloadService.setPendingReadyStreamIntentForTesting(staleIntent)
+
+        val service = spyk(TorrentDownloadService())
+        val dao = mockk<TorrentDownloadDao>(relaxed = true)
+        coEvery { dao.get(hash) } returns null
+        service.torrentDownloadDao = dao
+
+        service.openReadyPlayer(infoHash = hash, castWhenReady = false)
+
+        assertThat(TorrentDownloadService.pendingReadyStreamIntent.value).isNull()
+        assertThat(TorrentDownloadService.getReadyPlayerIntent(hash)).isNull()
     }
 }

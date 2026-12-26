@@ -665,4 +665,37 @@ class QualityChoiceDialogDpadTest {
             .assert(hasContentDescription("Play video").not())
             .assert(hasContentDescription("Close").not())
     }
+
+    @Test
+    fun statusOnlyContinuationDialog_usesOnlyHeaderCloseButton_andFocusesItOnTv() {
+        val endedEvaluation = NextEpisodeEvaluation(
+            seriesId = 1396,
+            seriesName = "Breaking Bad",
+            state = SeriesContinuationState.SERIES_ENDED,
+            nextSeasonNumber = 5,
+            nextEpisodeNumber = 16,
+            nextEpisodeName = "Felina"
+        )
+
+        composeTestRule.setContent {
+            NextEpisodeTorrentDialog(
+                seriesName = "Breaking Bad",
+                seasonNumber = 5,
+                episodeNumber = 16,
+                episodeName = "Felina",
+                releases = emptyList(),
+                isLoading = false,
+                error = null,
+                onTorrentSelected = {},
+                onDismiss = {},
+                evaluation = endedEvaluation,
+                themeMode = PreferenceManager.THEME_DARK
+            )
+        }
+
+        advanceInitialFocus()
+        composeTestRule.onNodeWithContentDescription("Close").assertIsFocused()
+        composeTestRule.onNodeWithText("Got it").assertDoesNotExist()
+        composeTestRule.onNodeWithText("Close").assertDoesNotExist()
+    }
 }

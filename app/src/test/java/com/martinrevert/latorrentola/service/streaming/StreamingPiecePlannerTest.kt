@@ -234,4 +234,178 @@ class StreamingPiecePlannerTest {
         assertThat(StreamingPiecePlanner.calculateInitialTailBytes(huge4kRemux))
             .isEqualTo(StreamingPiecePlanner.INITIAL_TAIL_PROBE_BYTES)
     }
+
+    @Test
+    fun `shouldRelaxToFullRarestFirst enforces cushion, hysteresis, and late-stage release`() {
+        val fileLength = 650L * 1024L * 1024L
+        val planner = StreamingPiecePlanner(
+            fileOffset = 0L,
+            fileLength = fileLength,
+            pieceLength = 512 * 1024,
+            firstPiece = 0,
+            lastPiece = 1299,
+            isMkv = true
+        )
+        val mb = 1024L * 1024L
+
+        // Below 64 MB cushion and below 70% total progress -> stay in protective LOW mode
+        assertThat(
+            planner.shouldRelaxToFullRarestFirst(
+                contiguousVerifiedAheadBytes = 30L * mb,
+                totalProgress = 0.25f,
+                currentlyRelaxed = false
+            )
+        ).isFalse()
+
+        // Reaching 64 MB contiguous cushion -> relax to full rarest-first (DEFAULT)
+        assertThat(
+            planner.shouldRelaxToFullRarestFirst(
+                contiguousVerifiedAheadBytes = 64L * mb,
+                totalProgress = 0.25f,
+                currentlyRelaxed = false
+            )
+        ).isTrue()
+
+        // Hysteresis: while relaxed, stay relaxed above 20 MB re-entry threshold
+        assertThat(
+            planner.shouldRelaxToFullRarestFirst(
+                contiguousVerifiedAheadBytes = 25L * mb,
+                totalProgress = 0.30f,
+                currentlyRelaxed = true
+            )
+        ).isTrue()
+
+        // Hysteresis: drop below 20 MB (e.g. seek into sparse area) -> re-engage protective LOW
+        assertThat(
+            planner.shouldRelaxToFullRarestFirst(
+                contiguousVerifiedAheadBytes = 10L * mb,
+                totalProgress = 0.30f,
+                currentlyRelaxed = true
+            )
+        ).isFalse()
+
+        // Late stage (>= 70% total progress) -> always relax to finish rare tail pieces quickly
+        assertThat(
+            planner.shouldRelaxToFullRarestFirst(
+                contiguousVerifiedAheadBytes = 0L,
+                totalProgress = 0.70f,
+                currentlyRelaxed = false
+            )
+        ).isTrue()
+    }
+
+    @Test
+    fun `shouldRelaxToFullRarestFirst scales target cushion down for smaller files`() {
+        val smallFileLength = 200L * 1024L * 1024L // 15% = 30 MB
+        val planner = StreamingPiecePlanner(
+            fileOffset = 0L,
+            fileLength = smallFileLength,
+            pieceLength = 256 * 1024,
+            firstPiece = 0,
+            lastPiece = 799,
+            isMkv = true
+        )
+        val mb = 1024L * 1024L
+
+        assertThat(
+            planner.shouldRelaxToFullRarestFirst(
+                contiguousVerifiedAheadBytes = 25L * mb,
+                totalProgress = 0.15f,
+                currentlyRelaxed = false
+            )
+        ).isFalse()
+
+        assertThat(
+            planner.shouldRelaxToFullRarestFirst(
+                contiguousVerifiedAheadBytes = 30L * mb,
+                totalProgress = 0.20f,
+                currentlyRelaxed = false
+            )
+        ).isTrue()
+
+        // Re-entry threshold scales to half of target cushion (15 MB)
+        assertThat(
+            planner.shouldRelaxToFullRarestFirst(
+                contiguousVerifiedAheadBytes = 16L * mb,
+                totalProgress = 0.20f,
+                currentlyRelaxed = true
+            )
+        ).isTrue()
+        assertThat(
+            planner.shouldRelaxToFullRarestFirst(
+                contiguousVerifiedAheadBytes = 14L * mb,
+                totalProgress = 0.20f,
+                currentlyRelaxed = true
+            )
+        ).isFalse()
+    }
+
+    @Test
+    fun `shouldRelaxToFullRarestFirst relaxes when fileLength is smaller than startupBufferBytes`() {
+        val mb = 1024L * 1024L
+        val tinyFileLength = 5L * mb // smaller than 8 MB MIN_STARTUP_BUFFER_BYTES
+        val planner = StreamingPiecePlanner(
+            fileOffset = 0L,
+            fileLength = tinyFileLength,
+            pieceLength = 256 * 1024,
+            firstPiece = 0,
+            lastPiece = 19,
+            isMkv = false
+        )
+
+        // Partial verification below file length stays protected
+        assertThat(
+            planner.shouldRelaxToFullRarestFirst(
+                contiguousVerifiedAheadBytes = 2L * mb,
+                totalProgress = 0.40f,
+                currentlyRelaxed = false,
+                remainingBytesAhead = tinyFileLength
+            )
+        ).isFalse()
+
+        // Reaching full file length relaxes even though fileLength < 8 MB startupBufferBytes
+        assertThat(
+            planner.shouldRelaxToFullRarestFirst(
+                contiguousVerifiedAheadBytes = tinyFileLength,
+                totalProgress = 0.40f,
+                currentlyRelaxed = false,
+                remainingBytesAhead = tinyFileLength
+            )
+        ).isTrue()
+    }
+
+    @Test
+    fun `shouldRelaxToFullRarestFirst relaxes when contiguous verification reaches EOF near end of large file`() {
+        val mb = 1024L * 1024L
+        val largeFileLength = 2048L * mb
+        val planner = StreamingPiecePlanner(
+            fileOffset = 0L,
+            fileLength = largeFileLength,
+            pieceLength = 1024 * 1024,
+            firstPiece = 0,
+            lastPiece = 2047,
+            isMkv = true
+        )
+        val remainingNearEof = 30L * mb // < 64 MB target cushion
+
+        // Still missing bytes ahead near EOF -> stay protected while totalProgress < 0.70f
+        assertThat(
+            planner.shouldRelaxToFullRarestFirst(
+                contiguousVerifiedAheadBytes = 10L * mb,
+                totalProgress = 0.35f,
+                currentlyRelaxed = false,
+                remainingBytesAhead = remainingNearEof
+            )
+        ).isFalse()
+
+        // All remaining bytes through EOF are verified -> relax immediately to finish skipped pieces
+        assertThat(
+            planner.shouldRelaxToFullRarestFirst(
+                contiguousVerifiedAheadBytes = remainingNearEof,
+                totalProgress = 0.35f,
+                currentlyRelaxed = false,
+                remainingBytesAhead = remainingNearEof
+            )
+        ).isTrue()
+    }
 }

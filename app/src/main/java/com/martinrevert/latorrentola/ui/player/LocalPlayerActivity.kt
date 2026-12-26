@@ -3946,6 +3946,7 @@ class LocalPlayerActivity : FragmentActivity() {
                 userLibraryRepository.savePlaybackProgress(progress, syncRemote = syncRemote)
                 Log.i(TAG, "Saved progress: $finalPos / $dur ms for $mediaId (completed=${progress.isCompleted}, syncRemote=$syncRemote)")
             } catch (e: Exception) {
+                if (e is CancellationException) throw e
                 Log.e(TAG, "Error saving playback progress", e)
             }
         }
@@ -3989,6 +3990,7 @@ class LocalPlayerActivity : FragmentActivity() {
                 userLibraryRepository.savePlaybackProgress(progress, syncRemote = syncRemote)
                 Log.i(TAG, "Saved Cast progress: $finalPos / $dur ms for $mediaId (completed=${progress.isCompleted}, syncRemote=$syncRemote)")
             } catch (e: Exception) {
+                if (e is CancellationException) throw e
                 Log.e(TAG, "Error saving Cast playback progress", e)
             }
         }

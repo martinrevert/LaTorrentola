@@ -426,7 +426,6 @@
     <string name="series_status_unaired_episode_message">Aún no hay torrents disponibles para S%1$02dE%2$02d. Su estreno está programado para el %3$s.</string>
     <string name="series_status_remaining_ended_message">Aunque la serie ya finalizó su emisión en TMDB, aún quedan %1$d capítulo(s) restantes por ver, pero no se encontraron torrents disponibles para S%2$02dE%3$02d.</string>
     <string name="series_status_remaining_continuing_message">Aún quedan %1$d capítulo(s) restantes y la serie continúa, pero por el momento no hay torrents disponibles para S%2$02dE%3$02d.</string>
-    <string name="series_status_understood">Entendido</string>
 
     <!-- Player Decoding Error Dialog -->
     <string name="player_decoding_error_video_title">Formato de video no compatible</string>

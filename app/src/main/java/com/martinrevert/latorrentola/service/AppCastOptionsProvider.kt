@@ -1,7 +1,6 @@
 package com.martinrevert.latorrentola.service
 
 import android.content.Context
-import androidx.media3.cast.DefaultCastOptionsProvider
 import com.google.android.gms.cast.CastMediaControlIntent
 import com.google.android.gms.cast.framework.CastOptions
 import com.google.android.gms.cast.framework.OptionsProvider
@@ -15,7 +14,6 @@ import com.martinrevert.latorrentola.BuildConfig
  */
 class AppCastOptionsProvider : OptionsProvider {
 
-    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     override fun getCastOptions(context: Context): CastOptions {
         val configuredAppId = BuildConfig.CAST_APP_ID.trim()
         val effectiveAppId = if (configuredAppId.isNotEmpty()) {

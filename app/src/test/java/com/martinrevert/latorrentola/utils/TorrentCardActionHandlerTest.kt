@@ -1519,4 +1519,79 @@ class TorrentCardActionHandlerTest {
 
         verify(exactly = 0) { context.startService(any()) }
     }
+
+    @Test
+    fun `performVideoPlayAction with cached readyIntent forwards series, episode, movie, poster, imdb, and nextEpisode extras`() {
+        TorrentCardActionHandler.resetDebounceForTesting()
+        TorrentDownloadService.clearTestStreamTracking()
+        val context = mockk<Context>(relaxed = true)
+        val hash = "ready_meta_hash_0123456789abcdef01234567"
+        val aliveServer = mockk<VerifiedTorrentHttpServer>(relaxed = true) {
+            every { isAlive() } returns true
+            every { isMediaFileAvailable() } returns true
+        }
+        val cachedReadyIntent = mockk<Intent>(relaxed = true)
+        TorrentDownloadService.registerTestReadyPlayerIntent(hash, cachedReadyIntent)
+        TorrentDownloadService.registerTestStreamServer(hash, aliveServer)
+
+        val capturedInts = mutableMapOf<String, Int>()
+        val capturedStrings = mutableMapOf<String, String?>()
+        val capturedBools = mutableMapOf<String, Boolean>()
+        val capturedLists = mutableMapOf<String, ArrayList<String>?>()
+        mockkConstructor(Intent::class)
+        try {
+            every { anyConstructed<Intent>().putExtra(any<String>(), any<Int>()) } answers {
+                capturedInts[firstArg()] = secondArg()
+                self as Intent
+            }
+            every { anyConstructed<Intent>().putExtra(any<String>(), any<String>()) } answers {
+                capturedStrings[firstArg()] = secondArg()
+                self as Intent
+            }
+            every { anyConstructed<Intent>().putExtra(any<String>(), any<Boolean>()) } answers {
+                capturedBools[firstArg()] = secondArg()
+                self as Intent
+            }
+            every { anyConstructed<Intent>().putStringArrayListExtra(any(), any()) } answers {
+                capturedLists[firstArg()] = secondArg()
+                self as Intent
+            }
+            every { anyConstructed<Intent>().addFlags(any()) } answers { self as Intent }
+
+            val nextEp = arrayListOf("1396", "Breaking Bad", "1", "3", "Next Ep")
+            val started = TorrentCardActionHandler.performVideoPlayAction(
+                context = context,
+                releaseHash = hash,
+                releaseTitle = "Breaking Bad S01E02",
+                releaseMagnetUri = "magnet:?xt=urn:btih:$hash",
+                releaseSizeBytes = 1000L,
+                download = createDownload(infoHash = hash, state = TorrentDownloadService.STATE_READY, progressPercent = 30),
+                activeBuffer = null,
+                mediaController = null,
+                torrentHandlingMode = TorrentHandlingMode.LOCAL_PLAYBACK,
+                isCasting = true,
+                seriesId = 1396,
+                seasonNumber = 1,
+                episodeNumber = 2,
+                movieId = 42,
+                posterUrl = "https://image.tmdb.org/poster.jpg",
+                nextEpisodeInfo = nextEp,
+                imdbId = "tt0903747"
+            )
+
+            assertThat(started).isTrue()
+            verify(exactly = 1) { context.startActivity(any()) }
+            assertThat(capturedBools[LocalPlayerActivity.EXTRA_CAST_ENABLED]).isTrue()
+            assertThat(capturedInts[LocalPlayerActivity.EXTRA_SERIES_ID]).isEqualTo(1396)
+            assertThat(capturedInts[LocalPlayerActivity.EXTRA_SEASON_NUMBER]).isEqualTo(1)
+            assertThat(capturedInts[LocalPlayerActivity.EXTRA_EPISODE_NUMBER]).isEqualTo(2)
+            assertThat(capturedInts[LocalPlayerActivity.EXTRA_MOVIE_ID]).isEqualTo(42)
+            assertThat(capturedStrings[LocalPlayerActivity.EXTRA_POSTER_URL]).isEqualTo("https://image.tmdb.org/poster.jpg")
+            assertThat(capturedStrings[LocalPlayerActivity.EXTRA_IMDB_ID]).isEqualTo("tt0903747")
+            assertThat(capturedLists[LocalPlayerActivity.EXTRA_NEXT_EPISODE_INFO]).containsExactlyElementsIn(nextEp).inOrder()
+        } finally {
+            unmockkConstructor(Intent::class)
+            TorrentDownloadService.clearTestStreamTracking()
+        }
+    }
 }

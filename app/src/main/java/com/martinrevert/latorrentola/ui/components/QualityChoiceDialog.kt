@@ -32,7 +32,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -133,7 +132,6 @@ fun NextEpisodeTorrentDialog(
     val firstItemFocusRequester = remember { FocusRequester() }
     val listFocusRequester = remember { FocusRequester() }
     val closeButtonFocusRequester = remember { FocusRequester() }
-    val bottomButtonFocusRequester = remember { FocusRequester() }
     var releaseToDelete by remember { mutableStateOf<TorrentRelease?>(null) }
     var hasDialogFocus by remember { mutableStateOf(false) }
 
@@ -337,11 +335,7 @@ fun NextEpisodeTorrentDialog(
                                         .size(36.dp)
                                         .focusRequester(closeButtonFocusRequester)
                                         .focusProperties {
-                                            down = when {
-                                                isListVisible -> listFocusRequester
-                                                isStatusOnlyMode -> bottomButtonFocusRequester
-                                                else -> FocusRequester.Default
-                                            }
+                                            down = if (isListVisible) listFocusRequester else FocusRequester.Default
                                         }
                                 ) {
                                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -520,56 +514,6 @@ fun NextEpisodeTorrentDialog(
                                                 )
                                             }
                                         }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Bottom action row - shown only for status-only continuation dialogs
-                        if (isStatusOnlyMode) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.End,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                val buttonText = stringResource(R.string.series_status_understood)
-
-                                if (isTv) {
-                                    TvSurface(
-                                        onClick = onDismiss,
-                                        shape = ClickableSurfaceDefaults.shape(MaterialTheme.shapes.small),
-                                        colors = ClickableSurfaceDefaults.colors(
-                                            containerColor = androidx.tv.material3.MaterialTheme.colorScheme.surfaceVariant,
-                                            focusedContainerColor = androidx.tv.material3.MaterialTheme.colorScheme.primary,
-                                            contentColor = androidx.tv.material3.MaterialTheme.colorScheme.onSurfaceVariant,
-                                            focusedContentColor = androidx.tv.material3.MaterialTheme.colorScheme.onPrimary
-                                        ),
-                                        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.05f),
-                                        modifier = Modifier
-                                            .focusRequester(bottomButtonFocusRequester)
-                                            .focusProperties {
-                                                up = closeButtonFocusRequester
-                                            }
-                                            .padding(horizontal = 4.dp, vertical = 2.dp)
-                                    ) {
-                                        Text(
-                                            text = buttonText,
-                                            style = MaterialTheme.typography.labelLarge,
-                                            fontWeight = FontWeight.SemiBold,
-                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-                                        )
-                                    }
-                                } else {
-                                    TextButton(
-                                        onClick = onDismiss,
-                                        modifier = Modifier.focusRequester(bottomButtonFocusRequester)
-                                    ) {
-                                        Text(
-                                            text = buttonText,
-                                            style = MaterialTheme.typography.labelLarge,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = MaterialTheme.colorScheme.primary
-                                        )
                                     }
                                 }
                             }

@@ -13,7 +13,7 @@ import java.io.File
  * Builds optimized libtorrent session parameters and runtime settings based on device profile.
  *
  * Tuned for low-latency sequential streaming (ExoPlayer & Google Cast) while maintaining
- * strict Scudo allocator safety (`hashing_threads = 1`) and the zero-seeding mandate.
+ * strict Scudo allocator safety (`aio_threads = 1`, `hashing_threads = 0`) and the zero-seeding mandate.
  */
 object TorrentSessionConfig {
 
@@ -36,10 +36,13 @@ object TorrentSessionConfig {
 
         // 1. Threading & hashing limits (leave disk queue to dynamic mmap allocation)
         // CRITICAL FOR ANDROID SCUDO ALLOCATOR:
-        // Set hashing_threads = 1 on ALL devices to eliminate concurrent OpenSSL EVP context deallocations
-        // (crypto/evp/evp_lib.c) that trigger "Scudo ERROR: invalid chunk state" aborts.
-        val aioThreads = 2
-        val hashingThreads = 1
+        // The bundled OpenSSL 3.x inside libtorrent4j 2.1.0-39 (arm64-v8a) decrements EVP_MD refcounts
+        // non-atomically (ldr/subs/str at crypto/evp/evp_lib.c:858). Running both m_generic_threads
+        // (aio_threads >= 1) and m_hash_threads (hashing_threads >= 1) races in openssl_hasher::~openssl_hasher()
+        // and triggers "Scudo ERROR: invalid chunk state" SIGABRT crashes (reproduced on Galaxy Z Fold4).
+        // Setting hashing_threads = 0 routes piece hashing onto the single aio_threads worker (1 thread total).
+        val aioThreads = 1
+        val hashingThreads = 0
         pack.setInteger(settings_pack.int_types.aio_threads.swigValue(), aioThreads)
         pack.setInteger(settings_pack.int_types.hashing_threads.swigValue(), hashingThreads)
 
