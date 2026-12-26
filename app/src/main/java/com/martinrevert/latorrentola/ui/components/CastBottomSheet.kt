@@ -219,21 +219,35 @@ fun CastBottomSheet(
         }
     }
 
+    var isStarted by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+    }
+
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                val grantedNow = LocalNetworkPermissionHelper.hasLocalNetworkPermission(context)
-                if (grantedNow) {
-                    preferenceManager.setLocalNetworkPermissionRequested(false)
-                    hasRequestedPermissionBefore = false
+            when (event) {
+                Lifecycle.Event.ON_START -> {
+                    isStarted = true
                 }
-                shouldShowRationale = LocalNetworkPermissionHelper.shouldShowRationale(context)
-                if (grantedNow != hasLocalNetworkPermission) {
-                    hasLocalNetworkPermission = grantedNow
+                Lifecycle.Event.ON_STOP -> {
+                    isStarted = false
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    isStarted = true
+                    val grantedNow = LocalNetworkPermissionHelper.hasLocalNetworkPermission(context)
                     if (grantedNow) {
-                        discoveryRestartKey++
+                        preferenceManager.setLocalNetworkPermissionRequested(false)
+                        hasRequestedPermissionBefore = false
+                    }
+                    shouldShowRationale = LocalNetworkPermissionHelper.shouldShowRationale(context)
+                    if (grantedNow != hasLocalNetworkPermission) {
+                        hasLocalNetworkPermission = grantedNow
+                        if (grantedNow) {
+                            discoveryRestartKey++
+                        }
                     }
                 }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -260,8 +274,8 @@ fun CastBottomSheet(
         selectedRoute = mediaRouter.selectedRoute
     }
 
-    DisposableEffect(hasLocalNetworkPermission, isRestartingDiscovery) {
-        if (!hasLocalNetworkPermission || isRestartingDiscovery) {
+    DisposableEffect(hasLocalNetworkPermission, isRestartingDiscovery, isStarted) {
+        if (!hasLocalNetworkPermission || isRestartingDiscovery || !isStarted) {
             routes = emptyList()
             selectedRoute = mediaRouter.selectedRoute
             return@DisposableEffect onDispose {}

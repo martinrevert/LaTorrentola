@@ -120,6 +120,45 @@ class LocalNetworkPermissionHelperTest {
     }
 
     @Test
+    fun `shouldRegisterPassiveRouteCallback requires both permission and started lifecycle`() {
+        assertThat(
+            LocalNetworkPermissionHelper.shouldRegisterPassiveRouteCallback(
+                hasPermission = true,
+                isStarted = true
+            )
+        ).isTrue()
+
+        assertThat(
+            LocalNetworkPermissionHelper.shouldRegisterPassiveRouteCallback(
+                hasPermission = true,
+                isStarted = false
+            )
+        ).isFalse()
+
+        assertThat(
+            LocalNetworkPermissionHelper.shouldRegisterPassiveRouteCallback(
+                hasPermission = false,
+                isStarted = true
+            )
+        ).isFalse()
+
+        assertThat(
+            LocalNetworkPermissionHelper.shouldRegisterPassiveRouteCallback(
+                hasPermission = false,
+                isStarted = false
+            )
+        ).isFalse()
+
+        assertThat(
+            LocalNetworkPermissionHelper.shouldRegisterPassiveRouteCallback(
+                hasPermission = true,
+                isStarted = true,
+                isTv = true
+            )
+        ).isFalse()
+    }
+
+    @Test
     fun `resolveCastReceiverAppId uses configured app id when present and falls back to default receiver`() {
         assertThat(LocalNetworkPermissionHelper.resolveCastReceiverAppId("  ABCD1234  "))
             .isEqualTo("ABCD1234")

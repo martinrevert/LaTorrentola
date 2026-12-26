@@ -77,7 +77,18 @@ object LocalNetworkPermissionHelper {
     }
 
     /**
-     * Computes `MediaRouter.addCallback` flags.
+     * Returns `true` when a passive `selectedRoute` observer should keep its `MediaRouter.Callback`
+     * registered: requires handheld (non-TV), local network permission, and a started lifecycle
+     * (`ON_START`..`ON_STOP`) so backgrounded activities and Android TV never run `MediaRouter` callbacks.
+     */
+    fun shouldRegisterPassiveRouteCallback(
+        hasPermission: Boolean,
+        isStarted: Boolean,
+        isTv: Boolean = false
+    ): Boolean = !isTv && hasPermission && isStarted
+
+    /**
+     * Computes `MediaRouter.addCallback` discovery flags for active device-picker UIs (`CastBottomSheet`).
      * Returns `0` when permission is missing so callers never register MediaRouter2 callbacks prematurely
      * (prevents Android 17 Issue #581018323 stale empty-route lock).
      */

@@ -145,6 +145,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -332,6 +333,7 @@ private object SubtitleServerRegistry {
 }
 
 internal fun safeGetCastContext(context: Context): CastContext? {
+    if (context.isTvDevice()) return null
     return try {
         CastContext.getSharedInstance(context)
     } catch (_: Throwable) {
@@ -3777,6 +3779,7 @@ class LocalPlayerActivity : FragmentActivity() {
     }
 
     private fun setupCastSessionListener() {
+        if (isTvDevice()) return
         try {
             val mainExecutor = ContextCompat.getMainExecutor(this)
             CastContext.getSharedInstance(this, mainExecutor).addOnSuccessListener { castContext ->
@@ -3999,7 +4002,7 @@ class LocalPlayerActivity : FragmentActivity() {
     @android.annotation.SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
         val controller = mediaController
-        val isCasting = controller?.deviceInfo?.playbackType == DeviceInfo.PLAYBACK_TYPE_REMOTE
+        val isCasting = !isTvDevice() && controller?.deviceInfo?.playbackType == DeviceInfo.PLAYBACK_TYPE_REMOTE
         if (isCasting && event.action == android.view.KeyEvent.ACTION_DOWN) {
             val selectedRoute = mediaRouter.selectedRoute
             if (!selectedRoute.isDefault && selectedRoute.volumeHandling == MediaRouter.RouteInfo.PLAYBACK_VOLUME_VARIABLE) {
@@ -4239,6 +4242,33 @@ class LocalPlayerActivity : FragmentActivity() {
             val isSameRecoveringStream = (incomingInfoHash.isNotBlank() && incomingInfoHash.equals(currentInfoHash, ignoreCase = true)) ||
                 (incomingStreamUrl.isNotBlank() && incomingStreamUrl == currentStreamUrl)
             return !isSameRecoveringStream
+        }
+
+        @VisibleForTesting
+        internal fun shouldPollControlsTimeline(
+            controlsVisible: Boolean,
+            isScrubbing: Boolean,
+            isPlaying: Boolean,
+            isBuffering: Boolean,
+            isPartialTorrent: Boolean
+        ): Boolean {
+            if (!controlsVisible && !isScrubbing) return false
+            return isPlaying || isBuffering || isPartialTorrent
+        }
+
+        @VisibleForTesting
+        internal fun computeTimelineTickDelayMs(
+            positionMs: Long,
+            playbackSpeed: Float = 1f
+        ): Long {
+            val safePos = positionMs.coerceAtLeast(0L)
+            val remainingMediaMs = 1_000L - (safePos % 1_000L)
+            val scaledMs = if (playbackSpeed > 0f) {
+                (remainingMediaMs / playbackSpeed).toLong()
+            } else {
+                remainingMediaMs
+            }
+            return scaledMs.coerceIn(200L, 1_000L)
         }
 
         @VisibleForTesting
@@ -4830,6 +4860,238 @@ fun AdaptiveChoiceChip(
     }
 }
 
+@Stable
+private class PlayerTimelineState(
+    initialPositionMs: Long,
+    initialBufferedPositionMs: Long,
+    initialDurationMs: Long
+) {
+    var currentPosition by mutableLongStateOf(initialPositionMs)
+    var bufferedPosition by mutableLongStateOf(initialBufferedPositionMs)
+    var duration by mutableLongStateOf(initialDurationMs)
+    var torrentSnapshot by mutableStateOf<TorrentStreamProgressSnapshot?>(null)
+}
+
+@Composable
+private fun PlayerControlsTimelineSection(
+    timelineState: PlayerTimelineState,
+    isTv: Boolean,
+    isPortrait: Boolean,
+    isOrientationPortrait: Boolean,
+    isScrubbing: Boolean,
+    scrubFraction: Float,
+    tvScrubPositionMs: Long?,
+    isSliderFocused: Boolean,
+    torrentInfoHash: String,
+    isTorrentCompleted: Boolean,
+    activeHaze: HazeState?,
+    handheldIconTint: Color,
+    sliderFocusRequester: FocusRequester,
+    onToggleFullscreen: () -> Unit,
+    onScrubFractionChange: (Float) -> Unit,
+    onTouchScrubCommit: (Long) -> Unit,
+    onTouchScrubCancel: () -> Unit,
+    onTvScrubStep: (Long, Float) -> Unit,
+    onCommitTvScrub: () -> Unit,
+    onTogglePlayPause: () -> Unit,
+    onSliderFocusChanged: (Boolean) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(modifier = modifier) {
+        val currentPosition = timelineState.currentPosition
+        val bufferedPosition = timelineState.bufferedPosition
+        val dur = timelineState.duration.coerceAtLeast(0L)
+        val currentFraction = PlayerTvScrubHelper.positionToFraction(currentPosition, dur)
+        val displayFraction = if (isScrubbing) scrubFraction else currentFraction
+        val displayPositionMs = if (isScrubbing) {
+            tvScrubPositionMs ?: PlayerTvScrubHelper.fractionToPositionMs(scrubFraction, dur)
+        } else {
+            currentPosition.coerceAtLeast(0L)
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = if (isPortrait) 2.dp else 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (!isTv) {
+                Box(
+                    modifier = Modifier
+                        .hazeClearPlayerGlass(activeHaze, CircleShape)
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = "${formatTime(displayPositionMs)} / ${formatTime(dur)}",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Medium,
+                        color = Color.White
+                    )
+                }
+                Spacer(modifier = Modifier.weight(1f))
+                // Handheld only: 1-tap fullscreen toggle (rotates to landscape / back to portrait)
+                ControlButton(
+                    onClick = onToggleFullscreen,
+                    icon = if (isOrientationPortrait) Icons.Default.Fullscreen else Icons.Default.FullscreenExit,
+                    contentDescription = stringResource(
+                        if (isOrientationPortrait) R.string.player_enter_fullscreen else R.string.player_exit_fullscreen
+                    ),
+                    tint = handheldIconTint,
+                    iconSize = if (isPortrait) 20.dp else 22.dp,
+                    glassHazeState = activeHaze,
+                    buttonSize = if (isPortrait) 36.dp else 40.dp
+                )
+            } else {
+                Text(
+                    text = "${formatTime(displayPositionMs)} / ${formatTime(dur)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = if (isScrubbing) FontWeight.Bold else FontWeight.Normal,
+                    color = TvMaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        val timelineProgress = PlaybackBufferProgressCalculator.calculate(
+            currentPositionMs = currentPosition.coerceAtLeast(0L),
+            bufferedPositionMs = bufferedPosition.coerceAtLeast(0L),
+            durationMs = dur,
+            isCasting = false,
+            isTorrentMedia = torrentInfoHash.isNotBlank(),
+            isTorrentCompleted = isTorrentCompleted,
+            torrentSnapshot = timelineState.torrentSnapshot
+        )
+
+        WatchProgressSlider(
+            value = displayFraction.coerceIn(0f, 1f),
+            playerBufferFraction = timelineProgress.playerBufferFraction,
+            torrentDownloadedFraction = timelineProgress.torrentDownloadedFraction,
+            verifiedRanges = timelineProgress.verifiedRanges,
+            onDarkOverlay = true,
+            onValueChange = { fraction ->
+                if (!isTv && dur > 0L) {
+                    onScrubFractionChange(fraction)
+                }
+            },
+            onValueChangeFinished = {
+                if (!isTv && isScrubbing) {
+                    if (dur > 0L) {
+                        val targetMs = PlayerTvScrubHelper.fractionToPositionMs(scrubFraction, dur)
+                        onTouchScrubCommit(targetMs)
+                    } else {
+                        onTouchScrubCancel()
+                    }
+                }
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(if (isPortrait) Modifier.height(32.dp) else Modifier)
+                .focusRequester(sliderFocusRequester)
+                .focusHighlight(shape = MaterialTheme.shapes.small)
+                .then(
+                    if (isTv) {
+                        Modifier.onPreviewKeyEvent { keyEvent ->
+                            when (keyEvent.key) {
+                                Key.DirectionLeft, Key.DirectionRight -> {
+                                    when (keyEvent.type) {
+                                        KeyEventType.KeyDown -> {
+                                            if (dur <= 0L) return@onPreviewKeyEvent true
+                                            val direction = if (keyEvent.key == Key.DirectionRight) 1 else -1
+                                            val basePosMs = tvScrubPositionMs ?: currentPosition.coerceAtLeast(0L)
+                                            val nextPosMs = PlayerTvScrubHelper.computeNextPositionMs(
+                                                currentPositionMs = basePosMs,
+                                                totalDurationMs = dur,
+                                                direction = direction,
+                                                repeatCount = keyEvent.nativeKeyEvent.repeatCount
+                                            )
+                                            onTvScrubStep(
+                                                nextPosMs,
+                                                PlayerTvScrubHelper.positionToFraction(nextPosMs, dur)
+                                            )
+                                            true
+                                        }
+                                        KeyEventType.KeyUp -> true
+                                        else -> false
+                                    }
+                                }
+                                Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> {
+                                    when (keyEvent.type) {
+                                        KeyEventType.KeyDown -> {
+                                            if (keyEvent.nativeKeyEvent.repeatCount > 0) return@onPreviewKeyEvent true
+                                            if (isScrubbing) {
+                                                onCommitTvScrub()
+                                            } else {
+                                                onTogglePlayPause()
+                                            }
+                                            true
+                                        }
+                                        KeyEventType.KeyUp -> true
+                                        else -> false
+                                    }
+                                }
+                                else -> false
+                            }
+                        }
+                    } else {
+                        Modifier
+                    }
+                )
+                .onFocusChanged {
+                    if (it.isFocused != isSliderFocused || it.isFocused) {
+                        onSliderFocusChanged(it.isFocused)
+                    }
+                }
+        )
+    }
+}
+
+@Composable
+private fun PlayerQuickSeekProgressContent(
+    timelineState: PlayerTimelineState,
+    quickSeekDelta: Int,
+    activeHaze: HazeState?
+) {
+    val currentPosition = timelineState.currentPosition
+    val duration = timelineState.duration
+    Column(
+        modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = if (quickSeekDelta > 0) Icons.Default.FastForward else Icons.Default.FastRewind,
+                contentDescription = null,
+                tint = if (activeHaze != null) Color.White else MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(24.dp)
+            )
+            Text(
+                text = if (quickSeekDelta > 0) "+10s" else "-10s",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = if (activeHaze != null) Color.White else MaterialTheme.colorScheme.primary
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = "${formatTime(currentPosition)} / ${formatTime(duration)}",
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (activeHaze != null) Color.White else MaterialTheme.colorScheme.onSurface
+            )
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        val dur = duration.coerceAtLeast(1L)
+        val seekPercent = ((currentPosition.toFloat() / dur.toFloat()).coerceIn(0f, 1f) * 100).toInt()
+        WatchProgressBar(
+            progressPercent = seekPercent,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(4.dp)
+        )
+    }
+}
+
 @Composable
 fun PlayerControlsOverlay(
     controller: Player,
@@ -4959,14 +5221,18 @@ fun PlayerControlsOverlay(
     val sliderFocusRequester = remember { FocusRequester() }
 
     var isPlaying by remember(controller) { mutableStateOf(controller.isPlaying) }
-    var currentPosition by remember(controller) { mutableLongStateOf(controller.currentPosition) }
-    var bufferedPosition by remember(controller) { mutableLongStateOf(controller.bufferedPosition) }
-    var torrentSnapshot by remember(controller, torrentInfoHash) {
-        mutableStateOf<TorrentStreamProgressSnapshot?>(null)
+    var isBuffering by remember(controller) {
+        mutableStateOf(controller.playbackState == Player.STATE_BUFFERING)
+    }
+    val timelineState = remember(controller, torrentInfoHash) {
+        PlayerTimelineState(
+            initialPositionMs = controller.currentPosition,
+            initialBufferedPositionMs = controller.bufferedPosition,
+            initialDurationMs = controller.duration
+        )
     }
     var pendingSeekTargetMs by remember(controller) { mutableStateOf<Long?>(null) }
     var pendingSeekDeadlineMs by remember(controller) { mutableLongStateOf(0L) }
-    var duration by remember(controller) { mutableLongStateOf(controller.duration) }
     var playbackTracks by remember(controller) { mutableStateOf(controller.currentTracks) }
     var currentMediaId by remember(controller) { mutableStateOf(controller.currentMediaItem?.mediaId) }
     var isCasting by remember(controller) {
@@ -4988,8 +5254,12 @@ fun PlayerControlsOverlay(
                 isCasting = deviceInfo.playbackType == DeviceInfo.PLAYBACK_TYPE_REMOTE
             }
             override fun onPlaybackStateChanged(state: Int) {
-                duration = controller.duration
-                bufferedPosition = controller.bufferedPosition
+                isBuffering = state == Player.STATE_BUFFERING
+                timelineState.duration = controller.duration
+                timelineState.bufferedPosition = controller.bufferedPosition
+                if (pendingSeekTargetMs == null) {
+                    timelineState.currentPosition = controller.currentPosition
+                }
                 val ended = state == Player.STATE_ENDED
                 isPlaybackEnded = ended
                 if (ended) {
@@ -4998,7 +5268,11 @@ fun PlayerControlsOverlay(
             }
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 currentMediaId = mediaItem?.mediaId
+                isBuffering = controller.playbackState == Player.STATE_BUFFERING
                 isPlaybackEnded = controller.playbackState == Player.STATE_ENDED
+                timelineState.currentPosition = controller.currentPosition
+                timelineState.bufferedPosition = controller.bufferedPosition
+                timelineState.duration = controller.duration
             }
             override fun onPositionDiscontinuity(
                 oldPosition: Player.PositionInfo,
@@ -5006,15 +5280,34 @@ fun PlayerControlsOverlay(
                 reason: Int
             ) {
                 pendingSeekTargetMs = null
-                bufferedPosition = controller.bufferedPosition
+                timelineState.currentPosition = controller.currentPosition
+                timelineState.bufferedPosition = controller.bufferedPosition
+                timelineState.duration = controller.duration
             }
         }
         controller.addListener(listener)
         onDispose { controller.removeListener(listener) }
     }
 
-    LaunchedEffect(controller, isPlaying, torrentInfoHash, isTorrentCompleted) {
-        while (true) {
+    val isPartialTorrent = torrentInfoHash.isNotBlank() && !isTorrentCompleted
+    val isTimelineInteractive = controlsVisible || isScrubbing
+    val shouldPollTimeline = LocalPlayerActivity.shouldPollControlsTimeline(
+        controlsVisible = controlsVisible,
+        isScrubbing = isScrubbing,
+        isPlaying = isPlaying,
+        isBuffering = isBuffering,
+        isPartialTorrent = isPartialTorrent
+    )
+    LaunchedEffect(
+        controller,
+        torrentInfoHash,
+        isTorrentCompleted,
+        isTimelineInteractive,
+        shouldPollTimeline
+    ) {
+        if (!isTimelineInteractive) return@LaunchedEffect
+
+        fun syncTimelineSnapshot() {
             val reportedPos = controller.currentPosition
             val pending = pendingSeekTargetMs
             if (pending == null ||
@@ -5022,15 +5315,15 @@ fun PlayerControlsOverlay(
                 SystemClock.elapsedRealtime() >= pendingSeekDeadlineMs
             ) {
                 pendingSeekTargetMs = null
-                currentPosition = reportedPos
+                timelineState.currentPosition = reportedPos
             }
             val dur = controller.duration
-            duration = dur
+            timelineState.duration = dur
             val bufPos = controller.bufferedPosition
-            bufferedPosition = bufPos
-            torrentSnapshot = if (torrentInfoHash.isNotBlank() && !isTorrentCompleted) {
+            timelineState.bufferedPosition = bufPos
+            timelineState.torrentSnapshot = if (isPartialTorrent) {
                 val estAnchor = if (dur > 0L) {
-                    (maxOf(currentPosition, bufPos).coerceAtLeast(0L).toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+                    (maxOf(timelineState.currentPosition, bufPos).coerceAtLeast(0L).toFloat() / dur.toFloat()).coerceIn(0f, 1f)
                 } else {
                     0f
                 }
@@ -5038,7 +5331,19 @@ fun PlayerControlsOverlay(
             } else {
                 null
             }
-            delay(250.milliseconds)
+        }
+
+        // Always refresh once on show/scrub so paused overlays display the exact position immediately.
+        syncTimelineSnapshot()
+        if (!shouldPollTimeline) return@LaunchedEffect
+
+        while (true) {
+            val tickDelayMs = LocalPlayerActivity.computeTimelineTickDelayMs(
+                positionMs = timelineState.currentPosition,
+                playbackSpeed = controller.playbackParameters.speed
+            )
+            delay(tickDelayMs.milliseconds)
+            syncTimelineSnapshot()
         }
     }
 
@@ -5064,7 +5369,7 @@ fun PlayerControlsOverlay(
             pendingSeekTargetMs = targetMs
             pendingSeekDeadlineMs = SystemClock.elapsedRealtime() + 1_500L
             controller.seekTo(targetMs)
-            currentPosition = targetMs
+            timelineState.currentPosition = targetMs
         }
         tvScrubPositionMs = null
         isScrubbing = false
@@ -5537,176 +5842,74 @@ fun PlayerControlsOverlay(
                     )
                 }
 
-                // Bottom Timeline Area (unboxed scrubber + compact glass timestamp capsule & fullscreen circle on handheld)
-                Column(
+                // Bottom Timeline Area (isolated recomposition scope so 1 Hz ticks never recompose outer controls)
+                PlayerControlsTimelineSection(
+                    timelineState = timelineState,
+                    isTv = isTv,
+                    isPortrait = isPortrait,
+                    isOrientationPortrait = isOrientationPortrait,
+                    isScrubbing = isScrubbing,
+                    scrubFraction = scrubFraction,
+                    tvScrubPositionMs = tvScrubPositionMs,
+                    isSliderFocused = isSliderFocused,
+                    torrentInfoHash = torrentInfoHash,
+                    isTorrentCompleted = isTorrentCompleted,
+                    activeHaze = activeHaze,
+                    handheldIconTint = handheldIconTint,
+                    sliderFocusRequester = sliderFocusRequester,
+                    onToggleFullscreen = {
+                        lastInteractionTime = System.currentTimeMillis()
+                        hostActivity?.requestedOrientation =
+                            PlayerPortraitLayout.targetOrientationForFullscreenToggle(isOrientationPortrait)
+                    },
+                    onScrubFractionChange = { fraction ->
+                        isScrubbing = true
+                        scrubFraction = fraction
+                        lastInteractionTime = System.currentTimeMillis()
+                    },
+                    onTouchScrubCommit = { targetMs ->
+                        pendingSeekTargetMs = targetMs
+                        pendingSeekDeadlineMs = SystemClock.elapsedRealtime() + 1_500L
+                        controller.seekTo(targetMs)
+                        timelineState.currentPosition = targetMs
+                        isScrubbing = false
+                        lastInteractionTime = System.currentTimeMillis()
+                    },
+                    onTouchScrubCancel = {
+                        isScrubbing = false
+                        lastInteractionTime = System.currentTimeMillis()
+                    },
+                    onTvScrubStep = { nextPosMs, nextFraction ->
+                        tvScrubPositionMs = nextPosMs
+                        scrubFraction = nextFraction
+                        isScrubbing = true
+                        tvScrubCommitTrigger++
+                        lastInteractionTime = System.currentTimeMillis()
+                    },
+                    onCommitTvScrub = commitTvScrub,
+                    onTogglePlayPause = {
+                        if (isPlaying) {
+                            isPlaying = false
+                            controller.pause()
+                        } else {
+                            isPlaying = true
+                            controller.play()
+                        }
+                        lastInteractionTime = System.currentTimeMillis()
+                    },
+                    onSliderFocusChanged = { focused ->
+                        val wasFocused = isSliderFocused
+                        isSliderFocused = focused
+                        if (focused) {
+                            lastInteractionTime = System.currentTimeMillis()
+                        } else if (wasFocused && isTv && isScrubbing) {
+                            commitTvScrub()
+                        }
+                    },
                     modifier = Modifier
                         .fillMaxWidth()
                         .align(Alignment.BottomCenter)
-                ) {
-                    val dur = duration.coerceAtLeast(0L)
-                    val currentFraction = PlayerTvScrubHelper.positionToFraction(currentPosition, dur)
-                    val displayFraction = if (isScrubbing) scrubFraction else currentFraction
-                    val displayPositionMs = if (isScrubbing) {
-                        tvScrubPositionMs ?: PlayerTvScrubHelper.fractionToPositionMs(scrubFraction, dur)
-                    } else {
-                        currentPosition.coerceAtLeast(0L)
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = if (isPortrait) 2.dp else 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        if (!isTv) {
-                            Box(
-                                modifier = Modifier
-                                    .hazeClearPlayerGlass(activeHaze, CircleShape)
-                                    .padding(horizontal = 10.dp, vertical = 4.dp)
-                            ) {
-                                Text(
-                                    text = "${formatTime(displayPositionMs)} / ${formatTime(dur)}",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.Medium,
-                                    color = Color.White
-                                )
-                            }
-                            Spacer(modifier = Modifier.weight(1f))
-                            // Handheld only: 1-tap fullscreen toggle (rotates to landscape / back to portrait)
-                            ControlButton(
-                                onClick = {
-                                    lastInteractionTime = System.currentTimeMillis()
-                                    hostActivity?.requestedOrientation =
-                                        PlayerPortraitLayout.targetOrientationForFullscreenToggle(isOrientationPortrait)
-                                },
-                                icon = if (isOrientationPortrait) Icons.Default.Fullscreen else Icons.Default.FullscreenExit,
-                                contentDescription = stringResource(
-                                    if (isOrientationPortrait) R.string.player_enter_fullscreen else R.string.player_exit_fullscreen
-                                ),
-                                tint = handheldIconTint,
-                                iconSize = if (isPortrait) 20.dp else 22.dp,
-                                glassHazeState = activeHaze,
-                                buttonSize = if (isPortrait) 36.dp else 40.dp
-                            )
-                        } else {
-                            Text(
-                                text = "${formatTime(displayPositionMs)} / ${formatTime(dur)}",
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = if (isScrubbing) FontWeight.Bold else FontWeight.Normal,
-                                color = TvMaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                    }
-
-                    val timelineProgress = PlaybackBufferProgressCalculator.calculate(
-                        currentPositionMs = currentPosition.coerceAtLeast(0L),
-                        bufferedPositionMs = bufferedPosition.coerceAtLeast(0L),
-                        durationMs = dur,
-                        isCasting = false,
-                        isTorrentMedia = torrentInfoHash.isNotBlank(),
-                        isTorrentCompleted = isTorrentCompleted,
-                        torrentSnapshot = torrentSnapshot
-                    )
-
-                    WatchProgressSlider(
-                        value = displayFraction.coerceIn(0f, 1f),
-                        playerBufferFraction = timelineProgress.playerBufferFraction,
-                        torrentDownloadedFraction = timelineProgress.torrentDownloadedFraction,
-                        verifiedRanges = timelineProgress.verifiedRanges,
-                        onDarkOverlay = true,
-                        onValueChange = { fraction ->
-                            if (!isTv && dur > 0L) {
-                                isScrubbing = true
-                                scrubFraction = fraction
-                                lastInteractionTime = System.currentTimeMillis()
-                            }
-                        },
-                        onValueChangeFinished = {
-                            if (!isTv && isScrubbing) {
-                                if (dur > 0L) {
-                                    val targetMs = PlayerTvScrubHelper.fractionToPositionMs(scrubFraction, dur)
-                                    pendingSeekTargetMs = targetMs
-                                    pendingSeekDeadlineMs = SystemClock.elapsedRealtime() + 1_500L
-                                    controller.seekTo(targetMs)
-                                    currentPosition = targetMs
-                                }
-                                isScrubbing = false
-                                lastInteractionTime = System.currentTimeMillis()
-                            }
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .then(if (isPortrait) Modifier.height(32.dp) else Modifier)
-                            .focusRequester(sliderFocusRequester)
-                            .focusHighlight(shape = MaterialTheme.shapes.small)
-                            .then(
-                                if (isTv) {
-                                    Modifier.onPreviewKeyEvent { keyEvent ->
-                                        when (keyEvent.key) {
-                                            Key.DirectionLeft, Key.DirectionRight -> {
-                                                when (keyEvent.type) {
-                                                    KeyEventType.KeyDown -> {
-                                                        if (dur <= 0L) return@onPreviewKeyEvent true
-                                                        val direction = if (keyEvent.key == Key.DirectionRight) 1 else -1
-                                                        val basePosMs = tvScrubPositionMs ?: currentPosition.coerceAtLeast(0L)
-                                                        val nextPosMs = PlayerTvScrubHelper.computeNextPositionMs(
-                                                            currentPositionMs = basePosMs,
-                                                            totalDurationMs = dur,
-                                                            direction = direction,
-                                                            repeatCount = keyEvent.nativeKeyEvent.repeatCount
-                                                        )
-                                                        tvScrubPositionMs = nextPosMs
-                                                        scrubFraction = PlayerTvScrubHelper.positionToFraction(nextPosMs, dur)
-                                                        isScrubbing = true
-                                                        tvScrubCommitTrigger++
-                                                        lastInteractionTime = System.currentTimeMillis()
-                                                        true
-                                                    }
-                                                    KeyEventType.KeyUp -> true
-                                                    else -> false
-                                                }
-                                            }
-                                            Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> {
-                                                when (keyEvent.type) {
-                                                    KeyEventType.KeyDown -> {
-                                                        if (keyEvent.nativeKeyEvent.repeatCount > 0) return@onPreviewKeyEvent true
-                                                        if (isScrubbing) {
-                                                            commitTvScrub()
-                                                        } else {
-                                                            if (isPlaying) {
-                                                                isPlaying = false
-                                                                controller.pause()
-                                                            } else {
-                                                                isPlaying = true
-                                                                controller.play()
-                                                            }
-                                                            lastInteractionTime = System.currentTimeMillis()
-                                                        }
-                                                        true
-                                                    }
-                                                    KeyEventType.KeyUp -> true
-                                                    else -> false
-                                                }
-                                            }
-                                            else -> false
-                                        }
-                                    }
-                                } else {
-                                    Modifier
-                                }
-                            )
-                            .onFocusChanged {
-                                val wasFocused = isSliderFocused
-                                isSliderFocused = it.isFocused
-                                if (it.isFocused) {
-                                    lastInteractionTime = System.currentTimeMillis()
-                                } else if (wasFocused && isTv && isScrubbing) {
-                                    commitTvScrub()
-                                }
-                            }
-                    )
-                }
+                )
             }
             }
             if (isTv) {
@@ -5727,43 +5930,11 @@ fun PlayerControlsOverlay(
                 .padding(bottom = 56.dp)
         ) {
             val quickSeekContent: @Composable () -> Unit = {
-                Column(
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (quickSeekDelta > 0) Icons.Default.FastForward else Icons.Default.FastRewind,
-                            contentDescription = null,
-                            tint = if (activeHaze != null) Color.White else MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(24.dp)
-                        )
-                        Text(
-                            text = if (quickSeekDelta > 0) "+10s" else "-10s",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = if (activeHaze != null) Color.White else MaterialTheme.colorScheme.primary
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "${formatTime(currentPosition)} / ${formatTime(duration)}",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = if (activeHaze != null) Color.White else MaterialTheme.colorScheme.onSurface
-                        )
-                    }
-                    Spacer(modifier = Modifier.height(8.dp))
-                    val dur = duration.coerceAtLeast(1L)
-                    val seekPercent = ((currentPosition.toFloat() / dur.toFloat()).coerceIn(0f, 1f) * 100).toInt()
-                    WatchProgressBar(
-                        progressPercent = seekPercent,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(4.dp)
-                    )
-                }
+                PlayerQuickSeekProgressContent(
+                    timelineState = timelineState,
+                    quickSeekDelta = quickSeekDelta,
+                    activeHaze = activeHaze
+                )
             }
             if (activeHaze != null) {
                 Box(

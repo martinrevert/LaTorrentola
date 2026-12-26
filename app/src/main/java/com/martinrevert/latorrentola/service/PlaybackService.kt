@@ -160,9 +160,12 @@ class PlaybackService : MediaSessionService() {
 
             localPlayer = exoPlayer
 
-            val trackSelector = AppCastTrackSelector()
-
-            val proxyPlayer: Player = try {
+            val proxyPlayer: Player = if (isTv) {
+                remotePlayer = null
+                exoPlayer
+            } else {
+                val trackSelector = AppCastTrackSelector()
+                try {
                 val remotePlayerInstance = RemoteCastPlayer.Builder(this)
                     .setTrackSelector(trackSelector)
                     .setMediaItemConverter(object : MediaItemConverter {
@@ -447,14 +450,16 @@ class PlaybackService : MediaSessionService() {
             AppLogger.w(TAG, "CastPlayer build failed (Google Cast framework unavailable on this device), falling back to ExoPlayer: ${e.message}")
             remotePlayer = null
             exoPlayer
-        }
-            
-            val mainExecutor = androidx.core.content.ContextCompat.getMainExecutor(this)
-            
-            // Note: In Media3 1.11+, RemoteCastPlayer is built implicitly by CastPlayer.Builder
-            // if we just build it. However, because of CastContext async loading, we do it safely:
-            try {
-                CastContext.getSharedInstance(this, mainExecutor)
+                }
+            }
+
+            if (!isTv) {
+                val mainExecutor = androidx.core.content.ContextCompat.getMainExecutor(this)
+
+                // Note: In Media3 1.11+, RemoteCastPlayer is built implicitly by CastPlayer.Builder
+                // if we just build it. However, because of CastContext async loading, we do it safely:
+                try {
+                    CastContext.getSharedInstance(this, mainExecutor)
                     .addOnSuccessListener { castContext ->
                         Log.d(TAG, "CastContext initialized successfully in PlaybackService")
                         castContext.sessionManager.addSessionManagerListener(
@@ -513,8 +518,9 @@ class PlaybackService : MediaSessionService() {
                     .addOnFailureListener {
                         AppLogger.w(TAG, "CastContext failed to initialize (Google Cast framework unavailable): ${it.message}")
                     }
-            } catch (e: Throwable) {
-                AppLogger.w(TAG, "Error initializing CastContext: ${e.message}", e)
+                } catch (e: Throwable) {
+                    AppLogger.w(TAG, "Error initializing CastContext: ${e.message}", e)
+                }
             }
 
 

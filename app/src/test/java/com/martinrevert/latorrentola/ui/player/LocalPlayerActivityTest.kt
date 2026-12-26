@@ -1617,6 +1617,70 @@ class LocalPlayerActivityTest {
             )
         ).isFalse()
     }
+
+    @Test
+    fun `shouldPollControlsTimeline returns false when hidden or paused on completed local file`() {
+        assertThat(
+            LocalPlayerActivity.shouldPollControlsTimeline(
+                controlsVisible = false,
+                isScrubbing = false,
+                isPlaying = true,
+                isBuffering = true,
+                isPartialTorrent = true
+            )
+        ).isFalse()
+
+        assertThat(
+            LocalPlayerActivity.shouldPollControlsTimeline(
+                controlsVisible = true,
+                isScrubbing = false,
+                isPlaying = false,
+                isBuffering = false,
+                isPartialTorrent = false
+            )
+        ).isFalse()
+
+        assertThat(
+            LocalPlayerActivity.shouldPollControlsTimeline(
+                controlsVisible = true,
+                isScrubbing = false,
+                isPlaying = true,
+                isBuffering = false,
+                isPartialTorrent = false
+            )
+        ).isTrue()
+
+        assertThat(
+            LocalPlayerActivity.shouldPollControlsTimeline(
+                controlsVisible = true,
+                isScrubbing = false,
+                isPlaying = false,
+                isBuffering = true,
+                isPartialTorrent = false
+            )
+        ).isTrue()
+
+        assertThat(
+            LocalPlayerActivity.shouldPollControlsTimeline(
+                controlsVisible = true,
+                isScrubbing = false,
+                isPlaying = false,
+                isBuffering = false,
+                isPartialTorrent = true
+            )
+        ).isTrue()
+    }
+
+    @Test
+    fun `computeTimelineTickDelayMs aligns to next whole second and clamps bounds`() {
+        assertThat(LocalPlayerActivity.computeTimelineTickDelayMs(positionMs = 14_000L)).isEqualTo(1_000L)
+        assertThat(LocalPlayerActivity.computeTimelineTickDelayMs(positionMs = 14_250L)).isEqualTo(750L)
+        assertThat(LocalPlayerActivity.computeTimelineTickDelayMs(positionMs = 14_750L)).isEqualTo(250L)
+        assertThat(LocalPlayerActivity.computeTimelineTickDelayMs(positionMs = 14_950L)).isEqualTo(200L)
+        assertThat(LocalPlayerActivity.computeTimelineTickDelayMs(positionMs = -500L)).isEqualTo(1_000L)
+        assertThat(LocalPlayerActivity.computeTimelineTickDelayMs(positionMs = 14_000L, playbackSpeed = 2f))
+            .isEqualTo(500L)
+    }
 }
 
 

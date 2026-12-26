@@ -14,6 +14,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.mediarouter.media.MediaRouter
 import com.martinrevert.latorrentola.utils.LocalNetworkPermissionHelper
+import com.martinrevert.latorrentola.utils.isTvDevice
 
 /**
  * Snapshot of the currently active Google Cast route observed at screen or dialog scope.
@@ -50,6 +51,9 @@ fun rememberCastRouteState(): CastRouteState {
     }
 
     val context = LocalContext.current
+    if (context.isTvDevice()) {
+        return CastRouteState()
+    }
     val lifecycleOwner = LocalLifecycleOwner.current
     val mediaRouter = remember(context) { MediaRouter.getInstance(context) }
     val selector = remember { LocalNetworkPermissionHelper.buildCastMediaRouteSelector() }
@@ -64,14 +68,24 @@ fun rememberCastRouteState(): CastRouteState {
     var hasLocalNetworkPermission by remember(context) {
         mutableStateOf(LocalNetworkPermissionHelper.hasLocalNetworkPermission(context))
     }
+    var isStarted by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+    }
     var routeState by remember(mediaRouter, selector) {
         mutableStateOf(routeToState(mediaRouter.selectedRoute))
     }
 
     DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                hasLocalNetworkPermission = LocalNetworkPermissionHelper.hasLocalNetworkPermission(context)
+            when (event) {
+                Lifecycle.Event.ON_START, Lifecycle.Event.ON_RESUME -> {
+                    isStarted = true
+                    hasLocalNetworkPermission = LocalNetworkPermissionHelper.hasLocalNetworkPermission(context)
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    isStarted = false
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -80,8 +94,13 @@ fun rememberCastRouteState(): CastRouteState {
         }
     }
 
-    DisposableEffect(mediaRouter, selector, hasLocalNetworkPermission) {
-        if (!hasLocalNetworkPermission) {
+    val shouldObserve = LocalNetworkPermissionHelper.shouldRegisterPassiveRouteCallback(
+        hasPermission = hasLocalNetworkPermission,
+        isStarted = isStarted
+    )
+
+    DisposableEffect(mediaRouter, selector, shouldObserve) {
+        if (!shouldObserve) {
             routeState = routeToState(mediaRouter.selectedRoute)
             return@DisposableEffect onDispose {}
         }
@@ -104,11 +123,9 @@ fun rememberCastRouteState(): CastRouteState {
             }
         }
 
-        val flags = LocalNetworkPermissionHelper.resolveDiscoveryCallbackFlags(
-            hasPermission = true,
-            activeScan = false
-        )
-        mediaRouter.addCallback(selector, callback, flags)
+        // Passive selected-route observation (2-arg overload -> flags = 0): never trigger background
+        // MediaRouter2 discovery scans from catalog/detail screens, which can cause HDMI AVR audio dropouts.
+        mediaRouter.addCallback(selector, callback)
         updateFromRoute(mediaRouter.selectedRoute)
         onDispose {
             mediaRouter.removeCallback(callback)
