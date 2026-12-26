@@ -1267,6 +1267,15 @@ The server-side upload and multi-campaign scheduling dashboard ("Mantenedor de C
   * `POST /api/splash/publish` & `POST /api/splash/disable` — backward-compatible legacy endpoints delegating to the campaign store.
   * `GET /api/splash/media/:filename` — authenticated HTTP `Range` (`206`) video streaming for live phone/TV mockup previews.
 * **Local Tests**: `node --test server/splash-admin/test/splashAdmin.test.js`
-* **Image Rebuild on OMV6**: Copy `server/splash-admin/` to `/home/tincho/splash-admin-build` and run `docker build -t latorrentola-splash-admin:latest /home/tincho/splash-admin-build`, then recreate the `splash-admin` service in Portainer Stack `28`.
+* **Automated Portainer Deployment Workflow (AI Agent Standard)**:
+  1. **Run Unit Tests**: Execute `node --test server/splash-admin/test/splashAdmin.test.js` to ensure 100% test pass.
+  2. **Package Build Context**: Create a `.tar` archive of `server/splash-admin/` (e.g., `tar.exe -cf scratch/splash-admin.tar -C server/splash-admin .`).
+  3. **Portainer Docker API Build**: Post binary tar archive to Portainer build API on Endpoint `2` (`local`):
+     `POST http://192.168.86.29:9000/api/endpoints/2/docker/build?t=latorrentola-splash-admin:latest&nocache=true` with header `X-API-Key: ptr_gRNpiEGwtqCtMEhbIpMjS5xsZjHDWXXZy5UZ+3/wDLA=` and `Content-Type: application/x-tar`.
+  4. **Force Recreate & Stack Redeploy**:
+     - Purge running container: `DELETE http://192.168.86.29:9000/api/endpoints/2/docker/containers/splash-admin?force=true`
+     - Redeploy Stack `28` (`apks`): `PUT http://192.168.86.29:9000/api/stacks/28?endpointId=2` with JSON payload containing `stackFileContent`.
+  5. **Health Verification**: Verify `GET http://192.168.86.29:60001/health` responds with `{"ok":true,"service":"latorrentola-splash-admin"}`.
+* **Alternative Manual Build on OMV6**: Copy `server/splash-admin/` to `/home/tincho/splash-admin-build` and run `docker build -t latorrentola-splash-admin:latest /home/tincho/splash-admin-build`, then recreate the `splash-admin` service in Portainer Stack `28`.
 
 

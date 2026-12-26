@@ -27,6 +27,8 @@ gradle-app.setting
 
 # Local configuration files
 local.properties
+.mcp.json
+.mcp*.json
 
 # Log files
 *.log
