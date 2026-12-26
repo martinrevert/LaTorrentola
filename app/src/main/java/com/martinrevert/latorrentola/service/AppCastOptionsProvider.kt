@@ -2,6 +2,7 @@ package com.martinrevert.latorrentola.service
 
 import android.content.Context
 import androidx.media3.cast.DefaultCastOptionsProvider
+import com.google.android.gms.cast.CastMediaControlIntent
 import com.google.android.gms.cast.framework.CastOptions
 import com.google.android.gms.cast.framework.OptionsProvider
 import com.google.android.gms.cast.framework.SessionProvider
@@ -20,7 +21,7 @@ class AppCastOptionsProvider : OptionsProvider {
         val effectiveAppId = if (configuredAppId.isNotEmpty()) {
             configuredAppId
         } else {
-            DefaultCastOptionsProvider.APP_ID_DEFAULT_RECEIVER_WITH_DRM
+            CastMediaControlIntent.DEFAULT_MEDIA_RECEIVER_APPLICATION_ID
         }
 
         return CastOptions.Builder()
