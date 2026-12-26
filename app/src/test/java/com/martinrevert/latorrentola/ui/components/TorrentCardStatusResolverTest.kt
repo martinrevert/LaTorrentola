@@ -182,6 +182,70 @@ class TorrentCardStatusResolverTest {
     }
 
     @Test
+    fun `resolve reports STALLED when STATE_READY has zero seeds peers and download speed`() {
+        val readyStalled = TorrentCardStatusResolver.resolve(
+            download = download(state = TorrentDownloadService.STATE_READY, progressPercent = 25, numSeeds = 0, numPeers = 0),
+            activeBuffer = null,
+            releaseHash = "hash123",
+            isCurrentPlayerItem = false,
+            isPlaying = false,
+            isCasting = false
+        )
+
+        assertThat(readyStalled!!.playerKind).isEqualTo(TorrentPlayerStatusKind.READY)
+        assertThat(readyStalled.transferKind).isEqualTo(TorrentTransferStatusKind.STALLED)
+    }
+
+    @Test
+    fun `resolve reports DOWNLOADING when STATE_READY has zero seeds and peers but positive speed`() {
+        val buffer = TorrentBufferState(
+            infoHash = "HASH123",
+            title = "Inception",
+            state = TorrentDownloadService.STATE_READY,
+            readyProgress = 1.0f,
+            totalProgress = 0.25f,
+            downloadSpeedBytes = 512_000L,
+            numSeeds = 0,
+            numPeers = 0
+        )
+
+        val readyActive = TorrentCardStatusResolver.resolve(
+            download = download(state = TorrentDownloadService.STATE_READY, progressPercent = 25, numSeeds = 0, numPeers = 0),
+            activeBuffer = buffer,
+            releaseHash = "hash123",
+            isCurrentPlayerItem = false,
+            isPlaying = false,
+            isCasting = false
+        )
+
+        assertThat(readyActive!!.playerKind).isEqualTo(TorrentPlayerStatusKind.READY)
+        assertThat(readyActive.transferKind).isEqualTo(TorrentTransferStatusKind.DOWNLOADING)
+    }
+
+    @Test
+    fun `resolve keeps COMPLETED even when seeds peers and speed are all zero`() {
+        val completed = TorrentCardStatusResolver.resolve(
+            download = download(state = TorrentDownloadService.STATE_COMPLETED, progressPercent = 100, numSeeds = 0, numPeers = 0),
+            activeBuffer = null,
+            releaseHash = "hash123",
+            isCurrentPlayerItem = false,
+            isPlaying = false,
+            isCasting = false
+        )
+        val readyFull = TorrentCardStatusResolver.resolve(
+            download = download(state = TorrentDownloadService.STATE_READY, progressPercent = 100, numSeeds = 0, numPeers = 0),
+            activeBuffer = null,
+            releaseHash = "hash123",
+            isCurrentPlayerItem = false,
+            isPlaying = false,
+            isCasting = false
+        )
+
+        assertThat(completed!!.transferKind).isEqualTo(TorrentTransferStatusKind.COMPLETED)
+        assertThat(readyFull!!.transferKind).isEqualTo(TorrentTransferStatusKind.COMPLETED)
+    }
+
+    @Test
     fun `resolve overrides persisted Room values with live matching activeBuffer`() {
         val buffer = TorrentBufferState(
             infoHash = "HASH123",

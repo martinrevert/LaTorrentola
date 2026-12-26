@@ -5,9 +5,12 @@ import android.content.Intent
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.martinrevert.latorrentola.database.TorrentDownloadDao
-import com.martinrevert.latorrentola.service.TorrentDownloadService
 import com.martinrevert.latorrentola.model.torrent.TorrentDownload
+import com.martinrevert.latorrentola.network.UserLibraryRepository
+import com.martinrevert.latorrentola.service.TorrentDownloadService
+import com.martinrevert.latorrentola.utils.MediaIdHelper
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
@@ -16,12 +19,48 @@ import javax.inject.Inject
 /** Exposes persisted torrent jobs and their lifecycle actions to the download manager. */
 @HiltViewModel
 class TorrentDownloadsViewModel @Inject constructor(
-    torrentDownloadDao: TorrentDownloadDao
+    torrentDownloadDao: TorrentDownloadDao,
+    private val userLibraryRepository: UserLibraryRepository
 ) : ViewModel() {
 
     /** All locally managed downloads ordered by their most recent state change. */
     val downloads: StateFlow<List<TorrentDownload>> = torrentDownloadDao.observeAll()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    /**
+     * Resolves the saved resume playback position in milliseconds for [download]
+     * using its canonical IMDb watch-history key, or `0L` if none or completed.
+     */
+    suspend fun getResumePositionMs(download: TorrentDownload): Long {
+        val episodeMeta = resolveEffectiveEpisodeMetadata(download)
+        val mediaId = if (episodeMeta.isEpisode) {
+            MediaIdHelper.forEpisode(
+                imdbId = download.imdbId,
+                seriesId = download.seriesId ?: 0,
+                seasonNumber = episodeMeta.seasonNumber,
+                episodeNumber = episodeMeta.episodeNumber,
+                title = download.title
+            )
+        } else {
+            MediaIdHelper.forMovie(
+                imdbId = download.imdbId,
+                movieId = download.movieId ?: 0,
+                title = download.title
+            )
+        }
+        if (!MediaIdHelper.isCanonical(mediaId)) return 0L
+        return try {
+            val savedProgress = userLibraryRepository.getPlaybackProgress(mediaId)
+            if (savedProgress != null && savedProgress.positionMs > 5_000L && !savedProgress.isCompleted) {
+                savedProgress.positionMs
+            } else {
+                0L
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            0L
+        }
+    }
 
     /**
      * Sends a pause or resume request to the download service.

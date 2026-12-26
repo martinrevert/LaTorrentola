@@ -113,8 +113,6 @@ import com.martinrevert.latorrentola.ui.theme.TvLaTorrentolaTheme
 import com.martinrevert.latorrentola.utils.PreferenceManager
 import com.martinrevert.latorrentola.utils.UiText
 import com.martinrevert.latorrentola.utils.IntentAppsFinder
-import com.martinrevert.latorrentola.utils.TorrentLaunchHelper
-import com.martinrevert.latorrentola.utils.TorrentLaunchResult
 
 /**
  * Connects movie detail state and user actions to the detail presentation.
@@ -363,6 +361,11 @@ private fun MovieDetailScreenContent(
                     onShareClick = { onShareClick(uiState.movie) },
                     onFavoriteToggle = { onFavoriteToggle(uiState.movie) },
                     onTorrentClick = { onTorrentClick(uiState.movie, it) },
+                    onTorrentDeleteClick = { torrent ->
+                        torrent.hash?.takeIf { it.isNotBlank() }?.let { hash ->
+                            torrentToDelete = hash to (uiState.movie.title ?: torrent.quality.orEmpty())
+                        }
+                    },
                     onPlayRelease = { release -> handlePlayRelease(uiState.movie, release) },
                     onDownloadRelease = { release -> handleDownloadRelease(uiState.movie, release) },
                     onReleaseLongClick = { release ->
@@ -447,6 +450,11 @@ private fun MovieDetailScreenContent(
                     onShareClick = { onShareClick(uiState.movie) },
                     onFavoriteToggle = { onFavoriteToggle(uiState.movie) },
                     onTorrentClick = { onTorrentClick(uiState.movie, it) },
+                    onTorrentDeleteClick = { torrent ->
+                        torrent.hash?.takeIf { it.isNotBlank() }?.let { hash ->
+                            torrentToDelete = hash to (uiState.movie.title ?: torrent.quality.orEmpty())
+                        }
+                    },
                     onPlayRelease = { release -> handlePlayRelease(uiState.movie, release) },
                     onDownloadRelease = { release -> handleDownloadRelease(uiState.movie, release) },
                     onReleaseLongClick = { release ->
@@ -512,7 +520,8 @@ private fun MovieDetailScreenContent(
         InsufficientStorageDialog(
             availableBytes = storageData.first,
             requiredBytes = storageData.second,
-            onDismiss = { insufficientStorageState.value = null }
+            onDismiss = { insufficientStorageState.value = null },
+            themeMode = themeMode
         )
     }
 
@@ -566,6 +575,7 @@ private fun HandheldMovieDetailContent(
     onShareClick: () -> Unit,
     onFavoriteToggle: () -> Unit,
     onTorrentClick: (Torrent) -> Unit,
+    onTorrentDeleteClick: (Torrent) -> Unit = {},
     onPlayRelease: (TorrentRelease) -> Unit = {},
     onDownloadRelease: (TorrentRelease) -> Unit = {},
     onReleaseLongClick: (TorrentRelease) -> Unit,
@@ -1014,6 +1024,7 @@ private fun HandheldMovieDetailContent(
                         torrent = torrent,
                         isDownloaded = downloadedHashes.contains(torrent.hash) || matchingDownload?.state == TorrentDownloadService.STATE_COMPLETED,
                         onTorrentClick = onTorrentClick,
+                        onDeleteClick = torrent.hash?.takeIf { it.isNotBlank() }?.let { { onTorrentDeleteClick(torrent) } },
                         handlingMode = torrentHandlingMode,
                         download = matchingDownload,
                         mediaController = mediaController,
@@ -1088,7 +1099,8 @@ private fun HandheldMovieDetailContent(
         if (showTrailerDialog && !movie.ytTrailerCode.isNullOrEmpty()) {
             HandheldTrailerDialog(
                 youtubeVideoId = movie.ytTrailerCode,
-                onDismiss = { showTrailerDialog = false }
+                onDismiss = { showTrailerDialog = false },
+                themeMode = themeMode
             )
         }
     }
@@ -1431,44 +1443,51 @@ private fun HandheldActionButtons(
 @Composable
 private fun HandheldTrailerDialog(
     youtubeVideoId: String,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    themeMode: Int? = null
 ) {
+    val context = LocalContext.current
+    val effectiveThemeMode = remember(context, themeMode) {
+        themeMode ?: PreferenceManager(context).getTheme()
+    }
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.90f)),
-            contentAlignment = Alignment.Center
-        ) {
+        LaTorrentolaTheme(themeMode = effectiveThemeMode) {
             Box(
                 modifier = Modifier
-                    .fillMaxWidth(0.92f)
-                    .aspectRatio(16 / 9f)
-                    .clip(MaterialTheme.shapes.medium)
-                    .background(Color.Black)
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.90f)),
+                contentAlignment = Alignment.Center
             ) {
-                YoutubePlayer(
-                    youtubeVideoId = youtubeVideoId,
-                    lifecycleOwner = LocalLifecycleOwner.current
-                )
-            }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(0.92f)
+                        .aspectRatio(16 / 9f)
+                        .clip(MaterialTheme.shapes.medium)
+                        .background(Color.Black)
+                ) {
+                    YoutubePlayer(
+                        youtubeVideoId = youtubeVideoId,
+                        lifecycleOwner = LocalLifecycleOwner.current
+                    )
+                }
 
-            IconButton(
-                onClick = onDismiss,
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .statusBarsPadding()
-                    .padding(16.dp)
-                    .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.70f), CircleShape)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Close,
-                    contentDescription = stringResource(R.string.close_trailer),
-                    tint = MaterialTheme.colorScheme.onSurface
-                )
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .statusBarsPadding()
+                        .padding(16.dp)
+                        .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.70f), CircleShape)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = stringResource(R.string.close_trailer),
+                        tint = MaterialTheme.colorScheme.onSurface
+                    )
+                }
             }
         }
     }
@@ -1504,6 +1523,7 @@ private fun TvMovieDetailContent(
     onShareClick: () -> Unit,
     onFavoriteToggle: () -> Unit,
     onTorrentClick: (Torrent) -> Unit,
+    onTorrentDeleteClick: (Torrent) -> Unit = {},
     onPlayRelease: (TorrentRelease) -> Unit = {},
     onDownloadRelease: (TorrentRelease) -> Unit = {},
     onReleaseLongClick: (TorrentRelease) -> Unit,
@@ -2129,6 +2149,7 @@ private fun TvMovieDetailContent(
                             torrent = torrent,
                             isDownloaded = downloadedHashes.contains(torrent.hash) || matchingDownload?.state == TorrentDownloadService.STATE_COMPLETED,
                             onTorrentClick = onTorrentClick,
+                            onDeleteClick = torrent.hash?.takeIf { it.isNotBlank() }?.let { { onTorrentDeleteClick(torrent) } },
                             handlingMode = torrentHandlingMode,
                             download = matchingDownload,
                             mediaController = mediaController,
@@ -2239,8 +2260,15 @@ fun MovieDetailContent(
     onInsufficientStorage: (Long, Long) -> Unit = { _, _ -> },
     contentFocusRequester: FocusRequester? = null,
     contentPadding: PaddingValues = PaddingValues(16.dp),
-    scrollState: ScrollState = rememberScrollState()
+    scrollState: ScrollState = rememberScrollState(),
+    themeMode: Int? = null,
+    onDeleteTorrent: (String) -> Unit = {}
 ) {
+    val context = LocalContext.current
+    val effectiveThemeMode = remember(context, themeMode) {
+        themeMode ?: PreferenceManager(context).getTheme()
+    }
+    var torrentToDelete by remember { mutableStateOf<Pair<String, String>?>(null) }
     val firstTorrentFocusRequester = remember { FocusRequester() }
     val coroutineScope = rememberCoroutineScope()
 
@@ -2369,13 +2397,18 @@ fun MovieDetailContent(
                                 isDownloaded = downloadedHashes.contains(release.hash.lowercase()) || matchingDownload?.state == TorrentDownloadService.STATE_COMPLETED,
                                 onPlayClick = (onPlayRelease ?: onReleaseClick)?.let { cb -> { cb(release) } },
                                 onDownloadClick = onDownloadRelease?.let { cb -> { cb(release) } },
-                                onDeleteClick = onReleaseLongClick?.let { cb -> { cb(release) } },
+                                onDeleteClick = {
+                                    onReleaseLongClick?.invoke(release) ?: run {
+                                        torrentToDelete = release.hash to (movie.title ?: release.title)
+                                    }
+                                },
                                 download = matchingDownload,
                                 mediaController = mediaController,
                                 activeBuffer = activeBuffer,
                                 isCasting = isCasting,
                                 activeRouteName = activeRouteName,
                                 torrentHandlingMode = torrentHandlingMode,
+                                themeMode = effectiveThemeMode,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(vertical = 4.dp),
@@ -2393,12 +2426,16 @@ fun MovieDetailContent(
                         torrent = torrent,
                         isDownloaded = downloadedHashes.contains(torrent.hash) || matchingDownload?.state == TorrentDownloadService.STATE_COMPLETED,
                         onTorrentClick = onTorrentClick,
+                        onDeleteClick = torrent.hash?.takeIf { it.isNotBlank() }?.let { hash ->
+                            { torrentToDelete = hash to (movie.title ?: torrent.quality.orEmpty()) }
+                        },
                         handlingMode = torrentHandlingMode,
                         download = matchingDownload,
                         mediaController = mediaController,
                         activeBuffer = activeBuffer,
                         isCasting = isCasting,
                         activeRouteName = activeRouteName,
+                        themeMode = effectiveThemeMode,
                         onInsufficientStorage = onInsufficientStorage,
                         focusRequester = when {
                             isTv && index == 0 && !movie.cast.isNullOrEmpty() ->
@@ -2410,6 +2447,21 @@ fun MovieDetailContent(
                 }
             }
         }
+    }
+
+    torrentToDelete?.let { (hash, title) ->
+        DeleteTorrentDownloadsDialog(
+            mediaTitle = title,
+            onConfirmDelete = {
+                torrentToDelete = null
+                onDeleteTorrent(hash)
+                TorrentCardActionHandler.performCardDelete(context, hash, mediaController)
+            },
+            onKeep = {
+                torrentToDelete = null
+            },
+            themeMode = effectiveThemeMode
+        )
     }
 }
 
@@ -2754,41 +2806,10 @@ fun TorrentItem(
 ) {
     val context = LocalContext.current
     val resources = LocalResources.current
-
-    val launchTorrent: (Boolean) -> Unit = { autoOpenPlayer ->
-        val hash = torrent.hash
-        if (!hash.isNullOrBlank()) {
-            try {
-                val title = movie.title ?: resources.getString(R.string.torrent_download_title)
-                val magnetUri = TorrentLaunchHelper.buildMagnetUri(hash, title)
-                val moviePoster = movie.mediumCoverImage ?: movie.largeCoverImage
-                val sizeBytes = torrent.sizeBytes?.toLongOrNull()
-                val result = TorrentLaunchHelper.launch(
-                    context = context,
-                    mode = handlingMode,
-                    magnetUri = magnetUri,
-                    title = title,
-                    movieId = movie.id,
-                    posterUrl = moviePoster,
-                    requiredSizeBytes = sizeBytes,
-                    imdbId = movie.imdbCode,
-                    autoOpenPlayer = autoOpenPlayer,
-                    castWhenReady = autoOpenPlayer && isCasting
-                )
-                when (result) {
-                    TorrentLaunchResult.Started -> {
-                        onTorrentClick(torrent)
-                    }
-                    is TorrentLaunchResult.InsufficientStorage -> {
-                        onInsufficientStorage(result.availableBytes, result.requiredBytes)
-                    }
-                    else -> {}
-                }
-            } catch (_: IllegalArgumentException) {
-            } catch (_: IllegalStateException) {
-            }
-        }
-    }
+    val releaseHash = torrent.hash.orEmpty()
+    val releaseTitle = movie.title ?: resources.getString(R.string.torrent_download_title)
+    val moviePoster = movie.mediumCoverImage ?: movie.largeCoverImage
+    val sizeBytes = torrent.sizeBytes?.toLongOrNull()
 
     val buttonModifier = Modifier
         .fillMaxWidth()
@@ -2798,8 +2819,51 @@ fun TorrentItem(
         movie = movie,
         torrent = torrent,
         isDownloaded = isDownloaded,
-        onPlayClick = { launchTorrent(true) },
-        onDownloadClick = { launchTorrent(false) },
+        onPlayClick = {
+            if (releaseHash.isNotBlank()) {
+                TorrentCardActionHandler.performVideoPlayAction(
+                    context = context,
+                    releaseHash = releaseHash,
+                    releaseTitle = releaseTitle,
+                    releaseMagnetUri = "",
+                    releaseSizeBytes = sizeBytes,
+                    download = download,
+                    activeBuffer = activeBuffer,
+                    mediaController = mediaController,
+                    torrentHandlingMode = handlingMode,
+                    isCasting = isCasting,
+                    movieId = movie.id,
+                    posterUrl = moviePoster,
+                    imdbId = movie.imdbCode,
+                    onInsufficientStorage = onInsufficientStorage,
+                    onDownloadStarted = {
+                        onTorrentClick(torrent)
+                    }
+                )
+            }
+        },
+        onDownloadClick = {
+            if (releaseHash.isNotBlank()) {
+                TorrentCardActionHandler.performTorrentDownloadAction(
+                    context = context,
+                    releaseHash = releaseHash,
+                    releaseTitle = releaseTitle,
+                    releaseMagnetUri = "",
+                    releaseSizeBytes = sizeBytes,
+                    download = download,
+                    activeBuffer = activeBuffer,
+                    mediaController = mediaController,
+                    torrentHandlingMode = handlingMode,
+                    movieId = movie.id,
+                    posterUrl = moviePoster,
+                    imdbId = movie.imdbCode,
+                    onInsufficientStorage = onInsufficientStorage,
+                    onDownloadStarted = {
+                        onTorrentClick(torrent)
+                    }
+                )
+            }
+        },
         onDeleteClick = onDeleteClick,
         download = download,
         mediaController = mediaController,

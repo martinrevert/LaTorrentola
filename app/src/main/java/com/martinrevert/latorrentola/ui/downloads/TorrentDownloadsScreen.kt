@@ -4,7 +4,9 @@ package com.martinrevert.latorrentola.ui.downloads
 
 import android.content.Intent
 import android.content.res.Configuration
+import android.os.Bundle
 import com.martinrevert.latorrentola.utils.MediaIdHelper
+import com.martinrevert.latorrentola.utils.TorrentCardActionHandler
 import androidx.core.content.ContextCompat
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.border
@@ -38,6 +40,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -57,12 +60,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import androidx.annotation.VisibleForTesting
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.session.MediaController
 import com.martinrevert.latorrentola.utils.MediaControllerHelper
 import androidx.tv.material3.SurfaceDefaults
@@ -140,6 +147,7 @@ fun TorrentDownloadsScreen(
     var activeMediaId by remember { mutableStateOf("") }
     var activeMediaTitle by remember { mutableStateOf("") }
     var activeInfoHash by remember { mutableStateOf("") }
+    var activePlaybackState by remember { mutableIntStateOf(Player.STATE_IDLE) }
     var isMediaPlaying by remember { mutableStateOf(false) }
 
     DisposableEffect(mediaController) {
@@ -148,12 +156,14 @@ fun TorrentDownloadsScreen(
             activeMediaId = controller.currentMediaItem?.mediaId.orEmpty()
             activeMediaTitle = controller.currentMediaItem?.mediaMetadata?.title?.toString().orEmpty()
             activeInfoHash = controller.currentMediaItem?.mediaMetadata?.extras?.getString(LocalPlayerActivity.EXTRA_INFO_HASH).orEmpty()
+            activePlaybackState = controller.playbackState
             isMediaPlaying = controller.isPlaying
         }
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) { update() }
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) { update() }
             override fun onPlaybackStateChanged(playbackState: Int) { update() }
+            override fun onTimelineChanged(timeline: Timeline, reason: Int) { update() }
         }
         controller.addListener(listener)
         update()
@@ -173,6 +183,7 @@ fun TorrentDownloadsScreen(
     var pendingDeleteHashes by remember { mutableStateOf(setOf<String>()) }
     var pendingPauseResumeHashes by remember { mutableStateOf(setOf<String>()) }
     var pendingPlayHashes by remember { mutableStateOf(setOf<String>()) }
+    var activePlayJob by remember { mutableStateOf<Job?>(null) }
 
     LaunchedEffect(downloads) {
         val currentHashes = downloads.map { it.infoHash }.toSet()
@@ -255,48 +266,75 @@ fun TorrentDownloadsScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     items(downloads, key = TorrentDownload::infoHash) { download ->
-                        val (detectedS, detectedE) = LocalPlayerActivity.extractSeasonAndEpisode(download.title)
-                        val effSeason = download.seasonNumber ?: detectedS.takeIf { it > 0 }
-                        val effEpisode = download.episodeNumber ?: detectedE.takeIf { it > 0 }
+                        val episodeMeta = resolveEffectiveEpisodeMetadata(download)
+                        val effSeason = episodeMeta.seasonNumber.takeIf { episodeMeta.isEpisode }
+                        val effEpisode = episodeMeta.episodeNumber.takeIf { episodeMeta.isEpisode && it > 0 }
                         val isActive = isDownloadActiveInPlayer(
                             download = download,
                             activeInfoHash = activeInfoHash,
                             activeMediaId = activeMediaId,
-                            activeMediaTitle = activeMediaTitle
+                            activeMediaTitle = activeMediaTitle,
+                            activePlaybackState = activePlaybackState,
+                            isMediaPlaying = isMediaPlaying
                         )
                         val isPlayPending = download.infoHash in pendingPlayHashes
                         val isPauseResumePending = download.infoHash in pendingPauseResumeHashes
                         val isDeletePending = download.infoHash in pendingDeleteHashes
 
                         val playItem: (Boolean) -> Unit = { cast ->
-                            LocalPlayerActivity.finishBackgroundPlayer(exceptInfoHash = download.infoHash)
+                            activePlayJob?.cancel()
+                            activePlayJob = null
                             val hash = download.infoHash
+                            if (!isActive) {
+                                TorrentCardActionHandler.preemptOtherTransfersAndPlayback(
+                                    context = context,
+                                    releaseHash = hash,
+                                    activeBuffer = activeBuffer,
+                                    mediaController = mediaController
+                                )
+                            }
+                            LocalPlayerActivity.finishBackgroundPlayer(exceptInfoHash = hash)
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             pendingPlayHashes = pendingPlayHashes + hash
                             coroutineScope.launch {
                                 val start = System.currentTimeMillis()
                                 while (System.currentTimeMillis() - start < 3500) {
                                     delay(200)
-                                    if (activeMediaId.contains(hash, ignoreCase = true) || isMediaPlaying) break
+                                    val curItem = mediaController?.currentMediaItem
+                                    val curHash = curItem?.mediaMetadata?.extras?.getString(LocalPlayerActivity.EXTRA_INFO_HASH).orEmpty()
+                                    val curId = curItem?.mediaId.orEmpty()
+                                    val matchesThisItem = hash.isNotBlank() && (
+                                        (curHash.isNotBlank() && curHash.equals(hash, ignoreCase = true)) ||
+                                            curId.contains(hash, ignoreCase = true)
+                                        )
+                                    if (matchesThisItem && (mediaController?.isPlaying == true)) break
                                 }
                                 pendingPlayHashes = pendingPlayHashes - hash
                             }
 
                             val effectiveState = resolveEffectiveDownloadState(download, activeBuffer)
                             val readyIntent = if (
-                                effectiveState == TorrentDownloadService.STATE_READY ||
-                                effectiveState == TorrentDownloadService.STATE_COMPLETED
+                                (effectiveState == TorrentDownloadService.STATE_READY ||
+                                    effectiveState == TorrentDownloadService.STATE_COMPLETED) &&
+                                TorrentDownloadService.isReadyStreamAlive(download.infoHash)
                             ) {
                                 TorrentDownloadService.getReadyPlayerIntent(download.infoHash)
                             } else {
                                 null
                             }
                             val completedFile = download.mediaPath?.let(::File)?.takeIf { it.isFile && it.canRead() }
+                            val fallbackNextEpInfo = readyIntent?.getStringArrayListExtra(LocalPlayerActivity.EXTRA_NEXT_EPISODE_INFO)
+                                ?: TorrentDownloadService.getReadyPlayerIntent(download.infoHash)
+                                    ?.getStringArrayListExtra(LocalPlayerActivity.EXTRA_NEXT_EPISODE_INFO)
 
                             if (isTv || cast) {
+                                if (isActive && !(mediaController?.isPlaying ?: isMediaPlaying)) {
+                                    mediaController?.play()
+                                }
                                 if (readyIntent != null) {
                                     val launchIntent = Intent(readyIntent).apply {
                                         putExtra(LocalPlayerActivity.EXTRA_CAST_ENABLED, cast)
+                                        if (isActive && !isTv) putExtra(LocalPlayerActivity.EXTRA_FROM_PIP, true)
                                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                     }
                                     context.startActivity(launchIntent)
@@ -307,30 +345,50 @@ fun TorrentDownloadsScreen(
                                         putExtra(LocalPlayerActivity.EXTRA_TITLE, download.title)
                                         putExtra(LocalPlayerActivity.EXTRA_POSTER_URL, download.posterUrl)
                                         putExtra(LocalPlayerActivity.EXTRA_CAST_ENABLED, cast)
+                                        if (isActive && !isTv) putExtra(LocalPlayerActivity.EXTRA_FROM_PIP, true)
                                         if (download.seriesId != null) putExtra(LocalPlayerActivity.EXTRA_SERIES_ID, download.seriesId)
                                         if (effSeason != null) putExtra(LocalPlayerActivity.EXTRA_SEASON_NUMBER, effSeason)
                                         if (effEpisode != null) putExtra(LocalPlayerActivity.EXTRA_EPISODE_NUMBER, effEpisode)
                                         if (download.movieId != null) putExtra(LocalPlayerActivity.EXTRA_MOVIE_ID, download.movieId)
                                         if (!download.imdbId.isNullOrBlank()) putExtra(LocalPlayerActivity.EXTRA_IMDB_ID, download.imdbId)
+                                        if (!fallbackNextEpInfo.isNullOrEmpty()) {
+                                            putStringArrayListExtra(LocalPlayerActivity.EXTRA_NEXT_EPISODE_INFO, fallbackNextEpInfo)
+                                        }
                                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                     }
                                     context.startActivity(launchIntent)
-                                } else if (isTv && isActive) {
+                                } else if ((isTv || cast) && isActive) {
                                     mediaController?.play()
+                                    val activeStreamUrl = mediaController?.currentMediaItem?.localConfiguration?.uri?.toString()
+                                        ?: mediaController?.currentMediaItem?.mediaMetadata?.extras?.getString(LocalPlayerActivity.EXTRA_STREAM_URL)
+                                    val isPartial = mediaController?.currentMediaItem?.mediaMetadata?.extras?.getBoolean(
+                                        LocalPlayerActivity.EXTRA_PARTIAL_TORRENT_STREAM,
+                                        false
+                                    ) == true || (activeStreamUrl?.startsWith("http://127.0.0.1", ignoreCase = true) == true)
                                     val launchIntent = Intent(context, LocalPlayerActivity::class.java).apply {
                                         putExtra(LocalPlayerActivity.EXTRA_INFO_HASH, download.infoHash)
                                         putExtra(LocalPlayerActivity.EXTRA_TITLE, download.title)
                                         putExtra(LocalPlayerActivity.EXTRA_POSTER_URL, download.posterUrl)
                                         putExtra(LocalPlayerActivity.EXTRA_CAST_ENABLED, cast)
+                                        if (!isTv) putExtra(LocalPlayerActivity.EXTRA_FROM_PIP, true)
+                                        if (!activeStreamUrl.isNullOrBlank()) putExtra(LocalPlayerActivity.EXTRA_STREAM_URL, activeStreamUrl)
+                                        if (isPartial) putExtra(LocalPlayerActivity.EXTRA_PARTIAL_TORRENT_STREAM, true)
                                         if (download.seriesId != null) putExtra(LocalPlayerActivity.EXTRA_SERIES_ID, download.seriesId)
                                         if (effSeason != null) putExtra(LocalPlayerActivity.EXTRA_SEASON_NUMBER, effSeason)
                                         if (effEpisode != null) putExtra(LocalPlayerActivity.EXTRA_EPISODE_NUMBER, effEpisode)
                                         if (download.movieId != null) putExtra(LocalPlayerActivity.EXTRA_MOVIE_ID, download.movieId)
                                         if (!download.imdbId.isNullOrBlank()) putExtra(LocalPlayerActivity.EXTRA_IMDB_ID, download.imdbId)
+                                        if (!fallbackNextEpInfo.isNullOrEmpty()) {
+                                            putStringArrayListExtra(LocalPlayerActivity.EXTRA_NEXT_EPISODE_INFO, fallbackNextEpInfo)
+                                        }
                                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                     }
                                     context.startActivity(launchIntent)
                                 } else {
+                                    try {
+                                        mediaController?.stop()
+                                        mediaController?.clearMediaItems()
+                                    } catch (_: Exception) {}
                                     val serviceIntent = Intent(context, TorrentDownloadService::class.java).apply {
                                         action = when (effectiveState) {
                                             TorrentDownloadService.STATE_READY,
@@ -354,6 +412,9 @@ fun TorrentDownloadsScreen(
                                         if (download.magnetUri.isNotBlank()) {
                                             putExtra(TorrentDownloadService.EXTRA_MAGNET_URI, download.magnetUri)
                                         }
+                                        if (!fallbackNextEpInfo.isNullOrEmpty()) {
+                                            putStringArrayListExtra(TorrentDownloadService.EXTRA_NEXT_EPISODE_INFO, fallbackNextEpInfo)
+                                        }
                                     }
                                     context.startService(serviceIntent)
                                 }
@@ -362,26 +423,58 @@ fun TorrentDownloadsScreen(
                                 val currentMedia = mediaController?.currentMediaItem
                                 val curMediaId = currentMedia?.mediaId.orEmpty()
                                 val curInfoHash = currentMedia?.mediaMetadata?.extras?.getString(LocalPlayerActivity.EXTRA_INFO_HASH).orEmpty()
-                                val isAlreadyLoaded = isDownloadActiveInPlayer(
-                                    download = download,
-                                    activeInfoHash = curInfoHash,
-                                    activeMediaId = curMediaId,
-                                    activeMediaTitle = activeMediaTitle
-                                )
+                                val curPlaybackState = mediaController?.playbackState ?: activePlaybackState
+                                val curPlaying = mediaController?.isPlaying ?: isMediaPlaying
+                                val isAlreadyLoaded = (curPlaying || (curPlaybackState != Player.STATE_IDLE && curPlaybackState != Player.STATE_ENDED)) &&
+                                    download.infoHash.isNotBlank() &&
+                                    (
+                                        (curInfoHash.isNotBlank() && curInfoHash.equals(download.infoHash, ignoreCase = true)) ||
+                                            curMediaId.contains(download.infoHash, ignoreCase = true)
+                                        )
 
                                 if (isAlreadyLoaded) {
                                     mediaController?.play()
-                                } else if (readyIntent != null) {
-                                    val mediaItem = PlayerIntentUtils.buildMediaItem(readyIntent)
-                                    mediaController?.setMediaItem(mediaItem)
-                                    mediaController?.prepare()
-                                    mediaController?.play()
-                                } else if (effectiveState == TorrentDownloadService.STATE_COMPLETED && completedFile != null) {
-                                    val mediaItem = PlayerIntentUtils.buildMediaItem(download, completedFile)
-                                    mediaController?.setMediaItem(mediaItem)
-                                    mediaController?.prepare()
-                                    mediaController?.play()
+                                } else if (readyIntent != null || (effectiveState == TorrentDownloadService.STATE_COMPLETED && completedFile != null)) {
+                                    if (currentMedia != null) {
+                                        try {
+                                            mediaController?.stop()
+                                            mediaController?.clearMediaItems()
+                                        } catch (_: Exception) {}
+                                    }
+                                    val baseMediaItem = if (readyIntent != null) {
+                                        val enrichedReadyIntent = enrichReadyIntent(
+                                            readyIntent = readyIntent,
+                                            download = download,
+                                            effSeason = effSeason,
+                                            effEpisode = effEpisode
+                                        )
+                                        PlayerIntentUtils.buildMediaItem(enrichedReadyIntent)
+                                    } else {
+                                        val built = PlayerIntentUtils.buildMediaItem(download, completedFile!!)
+                                        if (!fallbackNextEpInfo.isNullOrEmpty()) {
+                                            val updatedExtras = Bundle(built.mediaMetadata.extras ?: Bundle()).apply {
+                                                putStringArrayList(LocalPlayerActivity.EXTRA_NEXT_EPISODE_INFO, fallbackNextEpInfo)
+                                            }
+                                            val updatedMetadata = built.mediaMetadata.buildUpon()
+                                                .setExtras(updatedExtras)
+                                                .build()
+                                            built.buildUpon().setMediaMetadata(updatedMetadata).build()
+                                        } else {
+                                            built
+                                        }
+                                    }
+                                    activePlayJob = coroutineScope.launch {
+                                        val resumePos = viewModel.getResumePositionMs(download)
+                                        ensureActive()
+                                        mediaController?.setMediaItem(baseMediaItem, resumePos)
+                                        mediaController?.prepare()
+                                        mediaController?.play()
+                                    }
                                 } else {
+                                    try {
+                                        mediaController?.stop()
+                                        mediaController?.clearMediaItems()
+                                    } catch (_: Exception) {}
                                     val serviceIntent = Intent(context, TorrentDownloadService::class.java).apply {
                                         action = when (effectiveState) {
                                             TorrentDownloadService.STATE_READY,
@@ -405,6 +498,9 @@ fun TorrentDownloadsScreen(
                                         if (download.magnetUri.isNotBlank()) {
                                             putExtra(TorrentDownloadService.EXTRA_MAGNET_URI, download.magnetUri)
                                         }
+                                        if (!fallbackNextEpInfo.isNullOrEmpty()) {
+                                            putStringArrayListExtra(TorrentDownloadService.EXTRA_NEXT_EPISODE_INFO, fallbackNextEpInfo)
+                                        }
                                     }
                                     context.startService(serviceIntent)
                                 }
@@ -423,6 +519,8 @@ fun TorrentDownloadsScreen(
                             isPauseResumePending = isPauseResumePending,
                             isDeletePending = isDeletePending,
                             onToggleActivePlayback = {
+                                activePlayJob?.cancel()
+                                activePlayJob = null
                                 if (isTv) {
                                     if (!isMediaPlaying) {
                                         playItem(isCasting)
@@ -432,15 +530,17 @@ fun TorrentDownloadsScreen(
                                 } else {
                                     LocalPlayerActivity.finishBackgroundPlayer()
                                     val hash = download.infoHash
-                                    val previousPlaying = isMediaPlaying
+                                    val controller = mediaController
+                                    val previousPlaying = controller?.isPlaying ?: isMediaPlaying
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     pendingPlayHashes = pendingPlayHashes + hash
-                                    if (isMediaPlaying) mediaController?.pause() else mediaController?.play()
+                                    if (previousPlaying) controller?.pause() else controller?.play()
                                     coroutineScope.launch {
                                         val start = System.currentTimeMillis()
                                         while (System.currentTimeMillis() - start < 3500) {
                                             delay(150)
-                                            if (isMediaPlaying != previousPlaying) break
+                                            val livePlaying = mediaController?.isPlaying
+                                            if (livePlaying == null || livePlaying != previousPlaying) break
                                         }
                                         pendingPlayHashes = pendingPlayHashes - hash
                                     }
@@ -456,7 +556,9 @@ fun TorrentDownloadsScreen(
                                     val start = System.currentTimeMillis()
                                     while (System.currentTimeMillis() - start < 3500) {
                                         delay(150)
-                                        val current = downloads.firstOrNull { it.infoHash == hash }
+                                        val current = viewModel.downloads.value.firstOrNull {
+                                            it.infoHash.equals(hash, ignoreCase = true)
+                                        }
                                         if (current == null || current.state != previousState) break
                                     }
                                     pendingPauseResumeHashes = pendingPauseResumeHashes - hash
@@ -473,7 +575,9 @@ fun TorrentDownloadsScreen(
 
             CastCodecWarningObserver(
                 player = mediaController,
-                streamUrl = downloads.firstOrNull { it.infoHash == activeMediaId }?.mediaPath,
+                streamUrl = downloads.firstOrNull {
+                    it.infoHash.equals(activeInfoHash, ignoreCase = true) || it.infoHash == activeMediaId
+                }?.mediaPath,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .padding(bottom = if (!isTv) padding.calculateBottomPadding() + 16.dp else 16.dp)
@@ -493,6 +597,8 @@ fun TorrentDownloadsScreen(
             mediaTitle = target.title,
             themeMode = effectiveThemeMode,
             onConfirmDelete = {
+                activePlayJob?.cancel()
+                activePlayJob = null
                 downloadToDelete = null
                 val hash = target.infoHash
                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -504,7 +610,9 @@ fun TorrentDownloadsScreen(
                     download = target,
                     activeInfoHash = curInfoHash,
                     activeMediaId = curMediaId,
-                    activeMediaTitle = activeMediaTitle
+                    activeMediaTitle = curMedia?.mediaMetadata?.title?.toString().orEmpty(),
+                    activePlaybackState = mediaController?.playbackState ?: activePlaybackState,
+                    isMediaPlaying = mediaController?.isPlaying ?: isMediaPlaying
                 )
                 if (isTargetActive) {
                     try {
@@ -518,7 +626,7 @@ fun TorrentDownloadsScreen(
                     val start = System.currentTimeMillis()
                     while (System.currentTimeMillis() - start < 3500) {
                         delay(150)
-                        if (downloads.none { it.infoHash == hash }) break
+                        if (viewModel.downloads.value.none { it.infoHash.equals(hash, ignoreCase = true) }) break
                     }
                     pendingDeleteHashes = pendingDeleteHashes - hash
                 }
@@ -644,7 +752,9 @@ private fun TorrentDownloadItem(
                 isDeletePending = isDeletePending,
                 onPlayClick = {
                     if (isActive) {
-                        if (isTv && shouldOpenFullscreenOnTvPlay(isTv = true, isActive = true, isPlaying = isPlaying)) {
+                        if ((isTv && shouldOpenFullscreenOnTvPlay(isTv = true, isActive = true, isPlaying = isPlaying)) ||
+                            (isCasting && !isPlaying)
+                        ) {
                             onPlay(isCasting)
                         } else {
                             onToggleActivePlayback()
@@ -884,35 +994,103 @@ internal fun resolveEffectiveDownloadState(
     }
 }
 
+internal data class EffectiveEpisodeMetadata(
+    val seasonNumber: Int,
+    val episodeNumber: Int,
+    val isEpisode: Boolean
+)
+
+internal fun resolveEffectiveEpisodeMetadata(download: TorrentDownload): EffectiveEpisodeMetadata {
+    val (detectedS, detectedE) = LocalPlayerActivity.extractSeasonAndEpisode(download.title)
+    val storedEpisode = download.episodeNumber?.takeIf { it > 0 }
+    val storedSeason = download.seasonNumber?.takeIf { it > 0 || (it == 0 && storedEpisode != null) }
+    val effEpisode = storedEpisode ?: detectedE.takeIf { it > 0 } ?: 0
+    val effSeason = storedSeason ?: detectedS.takeIf { it >= 0 && detectedE > 0 } ?: 0
+    val isEpisode = (download.seriesId ?: 0) > 0 || effEpisode > 0
+    return EffectiveEpisodeMetadata(
+        seasonNumber = effSeason,
+        episodeNumber = effEpisode,
+        isEpisode = isEpisode
+    )
+}
+
+@VisibleForTesting
+internal fun enrichReadyIntent(
+    readyIntent: Intent,
+    download: TorrentDownload,
+    effSeason: Int?,
+    effEpisode: Int?
+): Intent = Intent(readyIntent).apply {
+    val seriesId = download.seriesId ?: 0
+    if (seriesId > 0 && getIntExtra(LocalPlayerActivity.EXTRA_SERIES_ID, 0) <= 0) {
+        putExtra(LocalPlayerActivity.EXTRA_SERIES_ID, seriesId)
+    }
+    val existingEpisode = getIntExtra(LocalPlayerActivity.EXTRA_EPISODE_NUMBER, 0)
+    val existingSeason = getIntExtra(LocalPlayerActivity.EXTRA_SEASON_NUMBER, -1)
+    if (effEpisode != null && effEpisode > 0 && existingEpisode <= 0) {
+        putExtra(LocalPlayerActivity.EXTRA_EPISODE_NUMBER, effEpisode)
+    }
+    if (effSeason != null && (effSeason > 0 || (effSeason == 0 && (effEpisode ?: existingEpisode) > 0)) &&
+        (existingSeason < 0 || (existingSeason == 0 && existingEpisode <= 0))
+    ) {
+        putExtra(LocalPlayerActivity.EXTRA_SEASON_NUMBER, effSeason)
+    }
+    val movieId = download.movieId ?: 0
+    if (movieId > 0 && getIntExtra(LocalPlayerActivity.EXTRA_MOVIE_ID, 0) <= 0) {
+        putExtra(LocalPlayerActivity.EXTRA_MOVIE_ID, movieId)
+    }
+    if (!download.imdbId.isNullOrBlank() && getStringExtra(LocalPlayerActivity.EXTRA_IMDB_ID).isNullOrBlank()) {
+        putExtra(LocalPlayerActivity.EXTRA_IMDB_ID, download.imdbId)
+    }
+    if (!download.posterUrl.isNullOrBlank() && getStringExtra(LocalPlayerActivity.EXTRA_POSTER_URL).isNullOrBlank()) {
+        putExtra(LocalPlayerActivity.EXTRA_POSTER_URL, download.posterUrl)
+    }
+}
+
+private val HEX_INFO_HASH_REGEX = Regex("""(?<![a-fA-F0-9])[a-fA-F0-9]{40}(?![a-fA-F0-9])""")
+
 internal fun isDownloadActiveInPlayer(
     download: TorrentDownload,
     activeInfoHash: String,
     activeMediaId: String,
-    activeMediaTitle: String
+    activeMediaTitle: String,
+    activePlaybackState: Int = Player.STATE_READY,
+    isMediaPlaying: Boolean = true
 ): Boolean {
+    if (!isMediaPlaying && (activePlaybackState == Player.STATE_IDLE || activePlaybackState == Player.STATE_ENDED)) {
+        return false
+    }
     if (activeMediaTitle.isBlank() && activeMediaId.isBlank() && activeInfoHash.isBlank()) {
         return false
     }
-    val (detectedS, detectedE) = LocalPlayerActivity.extractSeasonAndEpisode(download.title)
-    val effSeason = download.seasonNumber ?: detectedS.takeIf { it > 0 }
-    val effEpisode = download.episodeNumber ?: detectedE.takeIf { it > 0 }
-    val canonicalEpisodeId = if ((effSeason ?: 0) > 0 && (effEpisode ?: 0) > 0) {
+    if (activeInfoHash.isNotBlank()) {
+        return download.infoHash.isNotBlank() && activeInfoHash.equals(download.infoHash, ignoreCase = true)
+    }
+    val embeddedHash = HEX_INFO_HASH_REGEX.find(activeMediaId)?.value
+    if (embeddedHash != null && !embeddedHash.equals(download.infoHash, ignoreCase = true)) {
+        return false
+    }
+    val episodeMeta = resolveEffectiveEpisodeMetadata(download)
+    val effSeason = episodeMeta.seasonNumber.takeIf { episodeMeta.isEpisode }
+    val effEpisode = episodeMeta.episodeNumber.takeIf { episodeMeta.isEpisode && it > 0 }
+    val canonicalEpisodeId = if (effSeason != null && effEpisode != null) {
         MediaIdHelper.forEpisode(
             imdbId = download.imdbId,
             seriesId = download.seriesId ?: 0,
-            seasonNumber = effSeason ?: 0,
-            episodeNumber = effEpisode ?: 0,
+            seasonNumber = effSeason,
+            episodeNumber = effEpisode,
             title = download.title
         )
     } else {
         null
     }
     val hasMatchingEpisodeToken = effSeason != null && effEpisode != null &&
-        activeMediaId.contains("_s${effSeason}_e${effEpisode}", ignoreCase = true)
+        activeMediaId.contains("_s${effSeason}_e$effEpisode", ignoreCase = true)
 
-    return (activeInfoHash.isNotBlank() && activeInfoHash.equals(download.infoHash, ignoreCase = true)) ||
+    return (download.infoHash.isNotBlank() && (
         activeMediaId == download.infoHash ||
-        activeMediaId.contains(download.infoHash, ignoreCase = true) ||
+            activeMediaId.contains(download.infoHash, ignoreCase = true)
+        )) ||
         (download.movieId != null && download.movieId > 0 && activeMediaId == download.movieId.toString()) ||
         (canonicalEpisodeId != null && activeMediaId == canonicalEpisodeId) ||
         hasMatchingEpisodeToken ||

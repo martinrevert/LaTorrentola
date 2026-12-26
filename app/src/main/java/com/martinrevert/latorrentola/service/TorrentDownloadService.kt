@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import androidx.annotation.VisibleForTesting
+import com.martinrevert.latorrentola.MainActivity
 import com.martinrevert.latorrentola.utils.AppLogger
 import com.martinrevert.latorrentola.R
 import com.martinrevert.latorrentola.database.TorrentDownloadDao
@@ -35,6 +36,8 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.getAndUpdate
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -47,6 +50,7 @@ import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration.Companion.seconds
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import com.martinrevert.latorrentola.service.streaming.PlayerStreamingConfig
 import com.martinrevert.latorrentola.service.streaming.StreamingPiecePlanner
 import com.martinrevert.latorrentola.service.streaming.TorrentSessionConfig
@@ -139,9 +143,35 @@ class TorrentDownloadService : Service() {
     /** Active transfers requested for deletion and awaiting native-session shutdown. */
     private val deletedActiveHashes = ConcurrentHashMap.newKeySet<String>()
 
+    /** Number of asynchronously started service commands not yet finished initializing or queueing. */
+    private val pendingAsyncCommands = AtomicInteger(0)
+
     /** Whether a worker currently owns the transfer queue. */
     @Volatile
     private var workerStarted = false
+
+    private fun canStopSelf(): Boolean {
+        return pendingAsyncCommands.get() == 0 &&
+            !workerStarted &&
+            streamServers.isEmpty() &&
+            synchronized(queueLock) { downloadQueue.isEmpty() && activeInfoHash == null } &&
+            openWhenReadyHashes.isEmpty()
+    }
+
+    @VisibleForTesting
+    internal fun requestStopSelf(startId: Int) {
+        stopSelf(startId)
+    }
+
+    private suspend fun stopSelfIfIdle(startId: Int = latestStartId) {
+        if (canStopSelf()) {
+            withContext(Dispatchers.Main.immediate) {
+                if (canStopSelf()) {
+                    requestStopSelf(startId)
+                }
+            }
+        }
+    }
 
     /** Most recently delivered service start identifier for safe shutdown. */
     @Volatile
@@ -200,30 +230,36 @@ class TorrentDownloadService : Service() {
     override fun onCreate() {
         super.onCreate()
         acquireLocks()
+        pendingAsyncCommands.incrementAndGet()
         serviceScope.launch {
-            torrentDownloadDao.getRecoverable().forEach { stored ->
-                val hash = parseHexInfoHash(stored.magnetUri) ?: return@forEach
-                synchronized(queueLock) {
-                    if (downloadQueue.none { it.infoHash == hash } && hash != activeInfoHash) {
-                        downloadQueue.addLast(
-                            DownloadRequest(
-                                infoHash = hash,
-                                magnetUri = stored.magnetUri,
-                                title = stored.title,
-                                castWhenReady = stored.castWhenReady,
-                                seriesId = stored.seriesId ?: 0,
-                                seasonNumber = stored.seasonNumber ?: 0,
-                                episodeNumber = stored.episodeNumber ?: 0,
-                                movieId = stored.movieId ?: 0,
-                                imdbId = stored.imdbId,
-                                posterUrl = stored.posterUrl
+            try {
+                torrentDownloadDao.getRecoverable().forEach { stored ->
+                    val hash = parseHexInfoHash(stored.magnetUri) ?: return@forEach
+                    synchronized(queueLock) {
+                        if (downloadQueue.none { it.infoHash == hash } && hash != activeInfoHash) {
+                            downloadQueue.addLast(
+                                DownloadRequest(
+                                    infoHash = hash,
+                                    magnetUri = stored.magnetUri,
+                                    title = stored.title,
+                                    castWhenReady = stored.castWhenReady,
+                                    seriesId = stored.seriesId ?: 0,
+                                    seasonNumber = stored.seasonNumber ?: 0,
+                                    episodeNumber = stored.episodeNumber ?: 0,
+                                    movieId = stored.movieId ?: 0,
+                                    imdbId = stored.imdbId,
+                                    posterUrl = stored.posterUrl
+                                )
                             )
-                        )
+                        }
                     }
                 }
-            }
-            if (synchronized(queueLock) { downloadQueue.isNotEmpty() }) {
-                startQueueWorker(getString(R.string.torrent_download_title))
+                if (synchronized(queueLock) { downloadQueue.isNotEmpty() }) {
+                    startQueueWorker(getString(R.string.torrent_download_title))
+                }
+            } finally {
+                pendingAsyncCommands.decrementAndGet()
+                if (isActive) stopSelfIfIdle()
             }
         }
     }
@@ -239,19 +275,31 @@ class TorrentDownloadService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         latestStartId = startId
         if (intent?.action == ACTION_PAUSE_ALL) {
+            pendingAsyncCommands.incrementAndGet()
             serviceScope.launch {
-                preemptActiveTransfersAndPlayback(null, null)
+                try {
+                    preemptActiveTransfersAndPlayback(null, null)
+                } finally {
+                    pendingAsyncCommands.decrementAndGet()
+                    if (isActive) stopSelfIfIdle(startId)
+                }
             }
             return START_NOT_STICKY
         }
         if (intent?.action == ACTION_PLAY_STREAM) {
             val infoHash = intent.getStringExtra(EXTRA_INFO_HASH).orEmpty().trim().lowercase(Locale.ROOT)
             if (infoHash.isBlank()) {
-                stopSelf(startId)
+                if (canStopSelf()) requestStopSelf(startId)
                 return START_NOT_STICKY
             }
             val castWhenReady = intent.getBooleanExtra(EXTRA_CAST_WHEN_READY, false)
             val posterUrl = intent.getStringExtra(EXTRA_POSTER_URL)
+            val incomingSeriesId = intent.getIntExtra(EXTRA_SERIES_ID, 0)
+            val incomingSeasonNumber = intent.getIntExtra(EXTRA_SEASON_NUMBER, 0)
+            val incomingEpisodeNumber = intent.getIntExtra(EXTRA_EPISODE_NUMBER, 0)
+            val incomingMovieId = intent.getIntExtra(EXTRA_MOVIE_ID, 0)
+            val incomingImdbId = intent.getStringExtra(EXTRA_IMDB_ID)
+            val incomingNextEpisodeInfo = intent.getStringArrayListExtra(EXTRA_NEXT_EPISODE_INFO)
             val readyIntent = readyPlayerIntents[infoHash]
             if (readyIntent != null) {
                 intent.extras?.let { readyIntent.putExtras(it) }
@@ -260,24 +308,43 @@ class TorrentDownloadService : Service() {
                     readyIntent.putExtra(LocalPlayerActivity.EXTRA_POSTER_URL, posterUrl)
                 }
                 if (intent.hasExtra(EXTRA_SERIES_ID)) {
-                    readyIntent.putExtra(LocalPlayerActivity.EXTRA_SERIES_ID, intent.getIntExtra(EXTRA_SERIES_ID, 0))
+                    readyIntent.putExtra(LocalPlayerActivity.EXTRA_SERIES_ID, incomingSeriesId)
                 }
                 if (intent.hasExtra(EXTRA_SEASON_NUMBER)) {
-                    readyIntent.putExtra(LocalPlayerActivity.EXTRA_SEASON_NUMBER, intent.getIntExtra(EXTRA_SEASON_NUMBER, 0))
+                    readyIntent.putExtra(LocalPlayerActivity.EXTRA_SEASON_NUMBER, incomingSeasonNumber)
                 }
                 if (intent.hasExtra(EXTRA_EPISODE_NUMBER)) {
-                    readyIntent.putExtra(LocalPlayerActivity.EXTRA_EPISODE_NUMBER, intent.getIntExtra(EXTRA_EPISODE_NUMBER, 0))
+                    readyIntent.putExtra(LocalPlayerActivity.EXTRA_EPISODE_NUMBER, incomingEpisodeNumber)
                 }
                 if (intent.hasExtra(EXTRA_MOVIE_ID)) {
-                    readyIntent.putExtra(LocalPlayerActivity.EXTRA_MOVIE_ID, intent.getIntExtra(EXTRA_MOVIE_ID, 0))
+                    readyIntent.putExtra(LocalPlayerActivity.EXTRA_MOVIE_ID, incomingMovieId)
                 }
                 if (intent.hasExtra(EXTRA_IMDB_ID)) {
-                    readyIntent.putExtra(LocalPlayerActivity.EXTRA_IMDB_ID, intent.getStringExtra(EXTRA_IMDB_ID))
+                    readyIntent.putExtra(LocalPlayerActivity.EXTRA_IMDB_ID, incomingImdbId)
+                }
+                if (!incomingNextEpisodeInfo.isNullOrEmpty()) {
+                    readyIntent.putStringArrayListExtra(LocalPlayerActivity.EXTRA_NEXT_EPISODE_INFO, incomingNextEpisodeInfo)
                 }
             }
+            pendingAsyncCommands.incrementAndGet()
             serviceScope.launch {
-                preemptActiveTransfersAndPlayback(infoHash, null)
-                openReadyPlayer(infoHash, castWhenReady)
+                try {
+                    preemptActiveTransfersAndPlayback(infoHash, null)
+                    openReadyPlayer(
+                        infoHash = infoHash,
+                        castWhenReady = castWhenReady,
+                        incomingImdbId = incomingImdbId,
+                        incomingNextEpisodeInfo = incomingNextEpisodeInfo,
+                        incomingSeriesId = incomingSeriesId,
+                        incomingSeasonNumber = incomingSeasonNumber,
+                        incomingEpisodeNumber = incomingEpisodeNumber,
+                        incomingMovieId = incomingMovieId,
+                        incomingPosterUrl = posterUrl
+                    )
+                } finally {
+                    pendingAsyncCommands.decrementAndGet()
+                    if (isActive) stopSelfIfIdle(startId)
+                }
             }
             return START_STICKY
         }
@@ -290,8 +357,8 @@ class TorrentDownloadService : Service() {
             if (!activeInfoHash.equals(infoHash, ignoreCase = true)) {
                 _streamProgressSources.remove(normalizedHash)
             }
-            if (!workerStarted && streamServers.isEmpty()) {
-                stopSelf(startId)
+            if (canStopSelf()) {
+                requestStopSelf(startId)
             }
             return START_NOT_STICKY
         }
@@ -300,7 +367,7 @@ class TorrentDownloadService : Service() {
             if (requestedHash.isNotBlank()) {
                 val shouldPause = intent.action == ACTION_PAUSE
                 if (shouldPause) {
-                    val isActive = synchronized(queueLock) {
+                    val wasActive = synchronized(queueLock) {
                         if (activeInfoHash == requestedHash) {
                             pausedInfoHash = requestedHash
                             true
@@ -309,30 +376,36 @@ class TorrentDownloadService : Service() {
                             false
                         }
                     }
+                    pendingAsyncCommands.incrementAndGet()
                     serviceScope.launch(Dispatchers.IO) {
-                        if (isActive) {
-                            synchronized(sessionLock) {
-                                sessionManager
-                                    ?.find(Sha1Hash.parseHex(requestedHash))
-                                    ?.takeIf { it.isValid }
-                                    ?.pause()
-                            }
-                        }
-                        readyPlayerIntents.remove(requestedHash)
-                        openWhenReadyHashes.remove(requestedHash)
-                        removeAndStopStreamServer(requestedHash)
-                        updateDownloadState(requestedHash, STATE_PAUSED)
-                        if (_activeBufferState.value?.infoHash.equals(requestedHash, ignoreCase = true)) {
-                            _activeBufferState.value = _activeBufferState.value?.copy(
-                                state = STATE_PAUSED,
-                                downloadSpeedBytes = 0L
-                            )
-                        }
-                        if (!isActive) {
-                            withContext(Dispatchers.Main) {
-                                if (!workerStarted && streamServers.isEmpty()) {
-                                    stopSelf(startId)
+                        try {
+                            if (wasActive) {
+                                synchronized(sessionLock) {
+                                    sessionManager
+                                        ?.find(Sha1Hash.parseHex(requestedHash))
+                                        ?.takeIf { it.isValid }
+                                        ?.pause()
                                 }
+                            }
+                            readyPlayerIntents.remove(requestedHash)
+                            openWhenReadyHashes.remove(requestedHash)
+                            removeAndStopStreamServer(requestedHash)
+                            val existingDownload = torrentDownloadDao.get(requestedHash)
+                            if (existingDownload?.state != STATE_COMPLETED &&
+                                existingDownload?.state != STATE_FAILED
+                            ) {
+                                updateDownloadState(requestedHash, STATE_PAUSED)
+                                if (_activeBufferState.value?.infoHash.equals(requestedHash, ignoreCase = true)) {
+                                    _activeBufferState.value = _activeBufferState.value?.copy(
+                                        state = STATE_PAUSED,
+                                        downloadSpeedBytes = 0L
+                                    )
+                                }
+                            }
+                        } finally {
+                            pendingAsyncCommands.decrementAndGet()
+                            if (!wasActive && isActive) {
+                                stopSelfIfIdle(startId)
                             }
                         }
                     }
@@ -343,47 +416,53 @@ class TorrentDownloadService : Service() {
                     } else {
                         null
                     }
+                    pendingAsyncCommands.incrementAndGet()
                     serviceScope.launch(Dispatchers.IO) {
-                        val stored = torrentDownloadDao.get(requestedHash) ?: return@launch
-                        val effectiveCast = castWhenReadyOverride ?: stored.castWhenReady
-                        preemptActiveTransfersAndPlayback(requestedHash, stored.title)
-                        if (autoOpenPlayer && (stored.state == STATE_READY || stored.state == STATE_COMPLETED)) {
-                            openReadyPlayer(requestedHash, effectiveCast)
-                            return@launch
-                        }
-                        if (autoOpenPlayer) {
-                            openWhenReadyHashes.add(requestedHash)
-                        } else {
-                            openWhenReadyHashes.remove(requestedHash)
-                        }
-                        val resumed = stored.copy(
-                            state = STATE_QUEUED,
-                            castWhenReady = effectiveCast,
-                            updatedAtMillis = System.currentTimeMillis()
-                        )
-                        torrentDownloadDao.upsert(resumed)
-                        val (resumePos, dur) = resolveResumeProgress(resumed)
-                        synchronized(queueLock) {
-                            if (downloadQueue.none { it.infoHash == requestedHash }) {
-                                downloadQueue.addFirst(
-                                    DownloadRequest(
-                                        resumed.infoHash,
-                                        resumed.magnetUri,
-                                        resumed.title,
-                                        effectiveCast,
-                                        seriesId = resumed.seriesId ?: 0,
-                                        seasonNumber = resumed.seasonNumber ?: 0,
-                                        episodeNumber = resumed.episodeNumber ?: 0,
-                                        movieId = resumed.movieId ?: 0,
-                                        imdbId = resumed.imdbId,
-                                        resumePositionMs = resumePos,
-                                        durationMs = dur,
-                                        posterUrl = resumed.posterUrl
-                                    )
-                                )
+                        try {
+                            val stored = torrentDownloadDao.get(requestedHash) ?: return@launch
+                            val effectiveCast = castWhenReadyOverride ?: stored.castWhenReady
+                            preemptActiveTransfersAndPlayback(requestedHash, stored.title)
+                            if (autoOpenPlayer && (stored.state == STATE_READY || stored.state == STATE_COMPLETED)) {
+                                openReadyPlayer(requestedHash, effectiveCast)
+                                return@launch
                             }
+                            if (autoOpenPlayer) {
+                                openWhenReadyHashes.add(requestedHash)
+                            } else {
+                                openWhenReadyHashes.remove(requestedHash)
+                            }
+                            val resumed = stored.copy(
+                                state = STATE_QUEUED,
+                                castWhenReady = effectiveCast,
+                                updatedAtMillis = System.currentTimeMillis()
+                            )
+                            torrentDownloadDao.upsert(resumed)
+                            val (resumePos, dur) = resolveResumeProgress(resumed)
+                            synchronized(queueLock) {
+                                if (downloadQueue.none { it.infoHash == requestedHash }) {
+                                    downloadQueue.addFirst(
+                                        DownloadRequest(
+                                            resumed.infoHash,
+                                            resumed.magnetUri,
+                                            resumed.title,
+                                            effectiveCast,
+                                            seriesId = resumed.seriesId ?: 0,
+                                            seasonNumber = resumed.seasonNumber ?: 0,
+                                            episodeNumber = resumed.episodeNumber ?: 0,
+                                            movieId = resumed.movieId ?: 0,
+                                            imdbId = resumed.imdbId,
+                                            resumePositionMs = resumePos,
+                                            durationMs = dur,
+                                            posterUrl = resumed.posterUrl
+                                        )
+                                    )
+                                }
+                            }
+                            startQueueWorker(resumed.title)
+                        } finally {
+                            pendingAsyncCommands.decrementAndGet()
+                            if (isActive) stopSelfIfIdle(startId)
                         }
-                        startQueueWorker(resumed.title)
                     }
                 }
             }
@@ -394,27 +473,32 @@ class TorrentDownloadService : Service() {
             val activeHash = synchronized(queueLock) { activeInfoHash }
             if (activeHash != null) {
                 pausedInfoHash = activeHash
+                pendingAsyncCommands.incrementAndGet()
                 serviceScope.launch(Dispatchers.IO) {
-                    synchronized(sessionLock) {
-                        sessionManager
-                            ?.find(Sha1Hash.parseHex(activeHash))
-                            ?.takeIf { it.isValid }
-                            ?.pause()
-                    }
-                    updateDownloadState(activeHash, STATE_PAUSED)
-                    val activeTitle = activeRequest?.title ?: getString(R.string.torrent_download_title)
-                    updateBufferState(
-                        TorrentBufferState(
-                            infoHash = activeHash,
-                            title = activeTitle,
-                            state = STATE_PAUSED,
-                            readyProgress = 0f,
-                            totalProgress = 0f,
-                            downloadSpeedBytes = 0L,
-                            numSeeds = 0,
-                            numPeers = 0
+                    try {
+                        synchronized(sessionLock) {
+                            sessionManager
+                                ?.find(Sha1Hash.parseHex(activeHash))
+                                ?.takeIf { it.isValid }
+                                ?.pause()
+                        }
+                        updateDownloadState(activeHash, STATE_PAUSED)
+                        val activeTitle = activeRequest?.title ?: getString(R.string.torrent_download_title)
+                        updateBufferState(
+                            TorrentBufferState(
+                                infoHash = activeHash,
+                                title = activeTitle,
+                                state = STATE_PAUSED,
+                                readyProgress = 0f,
+                                totalProgress = 0f,
+                                downloadSpeedBytes = 0L,
+                                numSeeds = 0,
+                                numPeers = 0
+                            )
                         )
-                    )
+                    } finally {
+                        pendingAsyncCommands.decrementAndGet()
+                    }
                 }
             }
             return START_STICKY
@@ -422,47 +506,51 @@ class TorrentDownloadService : Service() {
         if (intent?.action == ACTION_DELETE) {
             val requestedHash = intent.getStringExtra(EXTRA_INFO_HASH).orEmpty().trim().lowercase(Locale.ROOT)
             if (requestedHash.isNotBlank()) {
+                pendingAsyncCommands.incrementAndGet()
                 serviceScope.launch {
-                    val active = synchronized(queueLock) {
-                        if (activeInfoHash == requestedHash) {
-                            deletedActiveHashes.add(requestedHash)
-                            activeInfoHash = null
-                            true
-                        } else {
-                            downloadQueue.removeAll { it.infoHash == requestedHash }
-                            false
-                        }
-                    }
-                    if (_activeBufferState.value?.infoHash.equals(requestedHash, ignoreCase = true)) {
-                        _activeBufferState.value = null
-                    }
+                    var wasActive = false
                     try {
-                        PlaybackService.stopPlayback(this@TorrentDownloadService, onlyInfoHash = requestedHash)
-                        LocalPlayerActivity.finishBackgroundPlayer(onlyInfoHash = requestedHash)
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Error stopping playback during delete", e)
-                    }
-                    removeAndStopStreamServer(requestedHash)
-                    _streamProgressSources.remove(requestedHash)
-                    readyPlayerIntents.remove(requestedHash)
-                    openWhenReadyHashes.remove(requestedHash)
-                    if (active) {
-                        synchronized(sessionLock) {
-                            sessionManager?.let { manager ->
-                                manager.find(Sha1Hash.parseHex(requestedHash))?.let(manager::remove)
+                        wasActive = synchronized(queueLock) {
+                            if (activeInfoHash == requestedHash) {
+                                deletedActiveHashes.add(requestedHash)
+                                activeInfoHash = null
+                                true
+                            } else {
+                                downloadQueue.removeAll { it.infoHash == requestedHash }
+                                false
                             }
                         }
-                        TorrentStorageResolver.findTorrentDirectory(this@TorrentDownloadService, requestedHash)?.deleteRecursively()
-                        File(filesDir, "$TORRENT_DIRECTORY/$requestedHash").deleteRecursively()
-                        torrentDownloadDao.delete(requestedHash)
-                    } else {
-                        TorrentStorageResolver.findTorrentDirectory(this@TorrentDownloadService, requestedHash)?.deleteRecursively()
-                        File(filesDir, "$TORRENT_DIRECTORY/$requestedHash").deleteRecursively()
-                        torrentDownloadDao.delete(requestedHash)
-                        if (!workerStarted && streamServers.isEmpty()) {
-                            withContext(Dispatchers.Main.immediate) {
-                                stopSelf(startId)
+                        if (_activeBufferState.value?.infoHash.equals(requestedHash, ignoreCase = true)) {
+                            _activeBufferState.value = null
+                        }
+                        try {
+                            PlaybackService.stopPlayback(this@TorrentDownloadService, onlyInfoHash = requestedHash)
+                            LocalPlayerActivity.finishBackgroundPlayer(onlyInfoHash = requestedHash)
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Error stopping playback during delete", e)
+                        }
+                        removeAndStopStreamServer(requestedHash)
+                        _streamProgressSources.remove(requestedHash)
+                        readyPlayerIntents.remove(requestedHash)
+                        openWhenReadyHashes.remove(requestedHash)
+                        if (wasActive) {
+                            synchronized(sessionLock) {
+                                sessionManager?.let { manager ->
+                                    manager.find(Sha1Hash.parseHex(requestedHash))?.let(manager::remove)
+                                }
                             }
+                            TorrentStorageResolver.findTorrentDirectory(this@TorrentDownloadService, requestedHash)?.deleteRecursively()
+                            File(filesDir, "$TORRENT_DIRECTORY/$requestedHash").deleteRecursively()
+                            torrentDownloadDao.delete(requestedHash)
+                        } else {
+                            TorrentStorageResolver.findTorrentDirectory(this@TorrentDownloadService, requestedHash)?.deleteRecursively()
+                            File(filesDir, "$TORRENT_DIRECTORY/$requestedHash").deleteRecursively()
+                            torrentDownloadDao.delete(requestedHash)
+                        }
+                    } finally {
+                        pendingAsyncCommands.decrementAndGet()
+                        if (!wasActive && isActive) {
+                            stopSelfIfIdle(startId)
                         }
                     }
                 }
@@ -470,7 +558,7 @@ class TorrentDownloadService : Service() {
             return START_STICKY
         }
         if (intent?.action != ACTION_DOWNLOAD) {
-            stopSelf(startId)
+            if (canStopSelf()) requestStopSelf(startId)
             return START_NOT_STICKY
         }
         var seriesId = intent.getIntExtra(EXTRA_SERIES_ID, 0)
@@ -484,12 +572,12 @@ class TorrentDownloadService : Service() {
             getString(R.string.torrent_download_title)
         }
         if (magnetUri.isBlank()) {
-            stopSelf(startId)
+            if (canStopSelf()) requestStopSelf(startId)
             return START_NOT_STICKY
         }
         val infoHash = parseHexInfoHash(magnetUri)
         if (infoHash == null) {
-            stopSelf(startId)
+            if (canStopSelf()) requestStopSelf(startId)
             return START_NOT_STICKY
         }
 
@@ -499,60 +587,69 @@ class TorrentDownloadService : Service() {
         } else {
             openWhenReadyHashes.remove(infoHash)
         }
+        pendingAsyncCommands.incrementAndGet()
         serviceScope.launch(Dispatchers.IO) {
-            val existingRecord = try { torrentDownloadDao.get(infoHash) } catch (_: Exception) { null }
-            if (existingRecord != null) {
-                if (seriesId <= 0 && (existingRecord.seriesId ?: 0) > 0) {
-                    seriesId = existingRecord.seriesId ?: 0
+            try {
+                val existingRecord = try { torrentDownloadDao.get(infoHash) } catch (_: Exception) { null }
+                if (existingRecord != null) {
+                    if (seriesId <= 0 && (existingRecord.seriesId ?: 0) > 0) {
+                        seriesId = existingRecord.seriesId ?: 0
+                    }
+                    if (seasonNumber <= 0 && (existingRecord.seasonNumber ?: 0) > 0) {
+                        seasonNumber = existingRecord.seasonNumber ?: 0
+                    }
+                    if (episodeNumber <= 0 && (existingRecord.episodeNumber ?: 0) > 0) {
+                        episodeNumber = existingRecord.episodeNumber ?: 0
+                    }
+                    if (movieId <= 0 && (existingRecord.movieId ?: 0) > 0) {
+                        movieId = existingRecord.movieId ?: 0
+                    }
+                    if (posterUrl.isNullOrBlank() && !existingRecord.posterUrl.isNullOrBlank()) {
+                        posterUrl = existingRecord.posterUrl
+                    }
                 }
-                if (seasonNumber <= 0 && (existingRecord.seasonNumber ?: 0) > 0) {
-                    seasonNumber = existingRecord.seasonNumber ?: 0
-                }
-                if (episodeNumber <= 0 && (existingRecord.episodeNumber ?: 0) > 0) {
-                    episodeNumber = existingRecord.episodeNumber ?: 0
-                }
-                if (movieId <= 0 && (existingRecord.movieId ?: 0) > 0) {
-                    movieId = existingRecord.movieId ?: 0
-                }
-                if (posterUrl.isNullOrBlank() && !existingRecord.posterUrl.isNullOrBlank()) {
-                    posterUrl = existingRecord.posterUrl
-                }
-            }
-            val castWhenReady = intent.getBooleanExtra(EXTRA_CAST_WHEN_READY, false)
-            val existingIntent = readyPlayerIntents[infoHash]
-            if (existingIntent != null) {
-                existingIntent.putExtra(LocalPlayerActivity.EXTRA_CAST_ENABLED, castWhenReady)
+                val castWhenReady = intent.getBooleanExtra(EXTRA_CAST_WHEN_READY, false)
+                var preempted = false
                 if (autoOpenPlayer) {
-                    openWhenReadyHashes.remove(infoHash)
-                    openReadyPlayer(infoHash, castWhenReady)
-                    return@launch
-                } else if (infoHash == activeInfoHash) {
+                    preemptActiveTransfersAndPlayback(infoHash, title)
+                    preempted = true
+                }
+                val existingIntent = readyPlayerIntents[infoHash]
+                if (existingIntent != null) {
+                    existingIntent.putExtra(LocalPlayerActivity.EXTRA_CAST_ENABLED, castWhenReady)
+                    if (autoOpenPlayer) {
+                        openWhenReadyHashes.remove(infoHash)
+                        openReadyPlayer(infoHash, castWhenReady)
+                        return@launch
+                    } else if (infoHash == activeInfoHash) {
+                        synchronized(sessionLock) {
+                            sessionManager
+                                ?.find(Sha1Hash.parseHex(infoHash))
+                                ?.takeIf { it.isValid }
+                                ?.resume()
+                        }
+                        return@launch
+                    }
+                }
+
+                if (infoHash == activeInfoHash) {
                     synchronized(sessionLock) {
                         sessionManager
                             ?.find(Sha1Hash.parseHex(infoHash))
                             ?.takeIf { it.isValid }
                             ?.resume()
                     }
+                    if (autoOpenPlayer) {
+                        openWhenReadyHashes.add(infoHash)
+                    } else {
+                        openWhenReadyHashes.remove(infoHash)
+                    }
+                    activeRequest?.castWhenReady = castWhenReady
                     return@launch
                 }
-            }
-
-            if (infoHash == activeInfoHash) {
-                synchronized(sessionLock) {
-                    sessionManager
-                        ?.find(Sha1Hash.parseHex(infoHash))
-                        ?.takeIf { it.isValid }
-                        ?.resume()
+                if (!preempted) {
+                    preemptActiveTransfersAndPlayback(infoHash, title)
                 }
-                if (autoOpenPlayer) {
-                    openWhenReadyHashes.add(infoHash)
-                } else {
-                    openWhenReadyHashes.remove(infoHash)
-                }
-                activeRequest?.castWhenReady = castWhenReady
-                return@launch
-            }
-            preemptActiveTransfersAndPlayback(infoHash, title)
             val existing = existingRecord ?: torrentDownloadDao.get(infoHash)
             if (rawImdbId.isNullOrBlank()) {
                 rawImdbId = existing?.imdbId
@@ -702,6 +799,16 @@ class TorrentDownloadService : Service() {
                 }
             }
             startQueueWorker(title)
+            } finally {
+                if (autoOpenPlayer &&
+                    infoHash != activeInfoHash &&
+                    synchronized(queueLock) { downloadQueue.none { it.infoHash == infoHash } }
+                ) {
+                    openWhenReadyHashes.remove(infoHash)
+                }
+                pendingAsyncCommands.decrementAndGet()
+                if (isActive) stopSelfIfIdle(startId)
+            }
         }
         return START_REDELIVER_INTENT
     }
@@ -721,7 +828,7 @@ class TorrentDownloadService : Service() {
         }
 
         val oldActiveHash = synchronized(queueLock) { activeInfoHash }
-        if (oldActiveHash != null && oldActiveHash != newInfoHash) {
+        if (oldActiveHash != null && !oldActiveHash.equals(newInfoHash, ignoreCase = true)) {
             Log.i(TAG, "Preempting active transfer $oldActiveHash for new transfer $newInfoHash")
             pausedInfoHash = oldActiveHash
             synchronized(sessionLock) {
@@ -731,23 +838,72 @@ class TorrentDownloadService : Service() {
                     ?.pause()
             }
             updateDownloadState(oldActiveHash, STATE_PAUSED)
-            streamServers.remove(oldActiveHash)?.stop()
+            removeAndStopStreamServer(oldActiveHash)
             _streamProgressSources.remove(oldActiveHash.lowercase(Locale.ROOT))
+            readyPlayerIntents.remove(oldActiveHash.lowercase(Locale.ROOT))
             readyPlayerIntents.remove(oldActiveHash)
+            openWhenReadyHashes.remove(oldActiveHash.lowercase(Locale.ROOT))
             openWhenReadyHashes.remove(oldActiveHash)
         }
 
         val queuedToPause = synchronized(queueLock) {
-            val toRemove = downloadQueue.filter { it.infoHash != newInfoHash }
-            downloadQueue.removeAll { it.infoHash != newInfoHash }
+            val toRemove = downloadQueue.filter { !it.infoHash.equals(newInfoHash, ignoreCase = true) }
+            downloadQueue.removeAll { !it.infoHash.equals(newInfoHash, ignoreCase = true) }
             toRemove
         }
         for (pending in queuedToPause) {
             updateDownloadState(pending.infoHash, STATE_PAUSED)
-            streamServers.remove(pending.infoHash)?.stop()
+            removeAndStopStreamServer(pending.infoHash)
             _streamProgressSources.remove(pending.infoHash.lowercase(Locale.ROOT))
+            readyPlayerIntents.remove(pending.infoHash.lowercase(Locale.ROOT))
             readyPlayerIntents.remove(pending.infoHash)
+            openWhenReadyHashes.remove(pending.infoHash.lowercase(Locale.ROOT))
             openWhenReadyHashes.remove(pending.infoHash)
+        }
+
+        clearOtherStreamEntries(newInfoHash)
+    }
+
+    /**
+     * Dispatches [LocalPlayerActivity] launch via a single owner:
+     * directly with `FLAG_ACTIVITY_SINGLE_TOP` when the player is already foreground or when [MainActivity]
+     * is not resumed, or through the consume-once [pendingReadyStreamIntent] channel when [MainActivity]
+     * is resumed in the foreground.
+     */
+    @VisibleForTesting
+    internal suspend fun dispatchReadyStreamLaunch(playerIntent: Intent) {
+        if (LocalPlayerActivity.isPlayerActivityForeground()) {
+            clearPendingReadyStreamIntent()
+            withContext(Dispatchers.Main.immediate) {
+                try {
+                    startActivity(
+                        Intent(playerIntent).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        }
+                    )
+                } catch (e: Exception) {
+                    Log.w(TAG, "Cannot start activity from background service: ${e.message}")
+                }
+            }
+        } else if (MainActivity.isResumedForeground()) {
+            _pendingReadyStreamIntent.value = Intent(playerIntent)
+            _readyStreamEvents.tryEmit(Intent(playerIntent))
+        } else {
+            // Keep pending intent as a fallback if Android 10+ BAL silently blocks service startActivity.
+            // LocalPlayerActivity.onCreate/onNewIntent clears it idempotently when direct launch succeeds.
+            _pendingReadyStreamIntent.value = Intent(playerIntent)
+            _readyStreamEvents.tryEmit(Intent(playerIntent))
+            withContext(Dispatchers.Main.immediate) {
+                try {
+                    startActivity(
+                        Intent(playerIntent).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        }
+                    )
+                } catch (e: Exception) {
+                    Log.w(TAG, "Cannot start activity from background service: ${e.message}")
+                }
+            }
         }
     }
 
@@ -811,15 +967,7 @@ class TorrentDownloadService : Service() {
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
         readyPlayerIntents[infoHash] = playerIntent
-        _readyStreamEvents.tryEmit(playerIntent)
-
-        withContext(Dispatchers.Main) {
-            try {
-                startActivity(playerIntent)
-            } catch (e: Exception) {
-                Log.w(TAG, "Cannot start activity from background service: ${e.message}")
-            }
-        }
+        dispatchReadyStreamLaunch(playerIntent)
     }
 
     /**
@@ -827,7 +975,18 @@ class TorrentDownloadService : Service() {
      *
      * @param infoHash Stable local torrent job identifier.
      */
-    private suspend fun openReadyPlayer(infoHash: String, castWhenReady: Boolean? = null) {
+    @VisibleForTesting
+    internal suspend fun openReadyPlayer(
+        infoHash: String,
+        castWhenReady: Boolean? = null,
+        incomingImdbId: String? = null,
+        incomingNextEpisodeInfo: ArrayList<String>? = null,
+        incomingSeriesId: Int = 0,
+        incomingSeasonNumber: Int = 0,
+        incomingEpisodeNumber: Int = 0,
+        incomingMovieId: Int = 0,
+        incomingPosterUrl: String? = null
+    ) {
         val normalizedHash = infoHash.lowercase(Locale.ROOT)
         val readyIntent = readyPlayerIntents[normalizedHash] ?: readyPlayerIntents[infoHash]
         val server = streamServers[normalizedHash] ?: streamServers[infoHash]
@@ -837,14 +996,13 @@ class TorrentDownloadService : Service() {
             if (castWhenReady != null) {
                 readyIntent.putExtra(LocalPlayerActivity.EXTRA_CAST_ENABLED, castWhenReady)
             }
-            _readyStreamEvents.tryEmit(Intent(readyIntent))
-            withContext(Dispatchers.Main.immediate) {
-                try {
-                    startActivity(Intent(readyIntent))
-                } catch (e: Exception) {
-                    Log.w(TAG, "Cannot start activity from background service: ${e.message}")
-                }
+            if (!incomingImdbId.isNullOrBlank()) {
+                readyIntent.putExtra(LocalPlayerActivity.EXTRA_IMDB_ID, incomingImdbId)
             }
+            if (!incomingNextEpisodeInfo.isNullOrEmpty()) {
+                readyIntent.putStringArrayListExtra(LocalPlayerActivity.EXTRA_NEXT_EPISODE_INFO, incomingNextEpisodeInfo)
+            }
+            dispatchReadyStreamLaunch(readyIntent)
             return
         }
 
@@ -865,6 +1023,12 @@ class TorrentDownloadService : Service() {
         val stored = torrentDownloadDao.get(infoHash)
         if (stored != null) {
             val effectiveCast = castWhenReady ?: stored.castWhenReady
+            val effectiveImdbId = incomingImdbId?.takeIf { it.isNotBlank() } ?: stored.imdbId
+            val effectiveSeriesId = incomingSeriesId.takeIf { it > 0 } ?: (stored.seriesId ?: 0)
+            val effectiveSeasonNumber = incomingSeasonNumber.takeIf { it > 0 } ?: (stored.seasonNumber ?: 0)
+            val effectiveEpisodeNumber = incomingEpisodeNumber.takeIf { it > 0 } ?: (stored.episodeNumber ?: 0)
+            val effectiveMovieId = incomingMovieId.takeIf { it > 0 } ?: (stored.movieId ?: 0)
+            val effectivePosterUrl = incomingPosterUrl?.takeIf { it.isNotBlank() } ?: stored.posterUrl
             val completedFile = stored.mediaPath?.let(::File)?.takeIf { it.isFile && it.canRead() }
             if (stored.state == STATE_COMPLETED && completedFile != null) {
                 openWhenReadyHashes.remove(infoHash)
@@ -873,11 +1037,13 @@ class TorrentDownloadService : Service() {
                     title = stored.title,
                     file = completedFile,
                     castWhenReady = effectiveCast,
-                    seriesId = stored.seriesId ?: 0,
-                    seasonNumber = stored.seasonNumber ?: 0,
-                    episodeNumber = stored.episodeNumber ?: 0,
-                    movieId = stored.movieId ?: 0,
-                    posterUrl = stored.posterUrl
+                    nextEpisodeInfo = incomingNextEpisodeInfo,
+                    seriesId = effectiveSeriesId,
+                    seasonNumber = effectiveSeasonNumber,
+                    episodeNumber = effectiveEpisodeNumber,
+                    movieId = effectiveMovieId,
+                    posterUrl = effectivePosterUrl,
+                    imdbId = effectiveImdbId
                 )
                 return
             }
@@ -905,14 +1071,15 @@ class TorrentDownloadService : Service() {
                             magnetUri = stored.magnetUri,
                             title = stored.title,
                             castWhenReady = effectiveCast,
-                            seriesId = stored.seriesId ?: 0,
-                            seasonNumber = stored.seasonNumber ?: 0,
-                            episodeNumber = stored.episodeNumber ?: 0,
-                            movieId = stored.movieId ?: 0,
-                            imdbId = stored.imdbId,
+                            nextEpisodeInfo = incomingNextEpisodeInfo,
+                            seriesId = effectiveSeriesId,
+                            seasonNumber = effectiveSeasonNumber,
+                            episodeNumber = effectiveEpisodeNumber,
+                            movieId = effectiveMovieId,
+                            imdbId = effectiveImdbId,
                             resumePositionMs = resumePos,
                             durationMs = dur,
-                            posterUrl = stored.posterUrl
+                            posterUrl = effectivePosterUrl
                         )
                     )
                 }
@@ -920,8 +1087,6 @@ class TorrentDownloadService : Service() {
             startQueueWorker(stored.title)
             return
         }
-
-        openWhenReadyHashes.add(infoHash)
     }
 
     /**
@@ -1054,7 +1219,7 @@ class TorrentDownloadService : Service() {
                     File(filesDir, "$TORRENT_DIRECTORY/${request.infoHash}").deleteRecursively()
                     torrentDownloadDao.delete(request.infoHash)
                 }
-                if (activeInfoHash == request.infoHash) {
+                if (_activeBufferState.value?.infoHash.equals(request.infoHash, ignoreCase = true)) {
                     updateBufferState(null)
                 }
                 activeInfoHash = null
@@ -1071,7 +1236,7 @@ class TorrentDownloadService : Service() {
                     }
                 } else {
                     workerStarted = false
-                    if (streamServers.isEmpty()) {
+                    if (canStopSelf()) {
                         stopSelfResult(latestStartId)
                     }
                 }
@@ -1688,14 +1853,7 @@ class TorrentDownloadService : Service() {
                         )
                         updateDownloadRecord(request, STATE_READY, progress, target.file.absolutePath, numSeeds, numPeers)
                         if (openWhenReadyHashes.remove(infoHash)) {
-                            _readyStreamEvents.tryEmit(playerIntent)
-                            withContext(Dispatchers.Main) {
-                                try {
-                                    startActivity(playerIntent)
-                                } catch (e: Exception) {
-                                    Log.w(TAG, "Cannot start activity from background service: ${e.message}")
-                                }
-                            }
+                            dispatchReadyStreamLaunch(playerIntent)
                         }
                         readyNotified = true
                     }
@@ -1735,7 +1893,14 @@ class TorrentDownloadService : Service() {
                         return
                     }
                     if (pausedInfoHash == infoHash) {
-                        updateDownloadRecord(request, STATE_PAUSED, progress, null, numSeeds, numPeers)
+                        updateDownloadRecord(
+                            request,
+                            STATE_PAUSED,
+                            progress,
+                            mediaTarget?.file?.absolutePath,
+                            numSeeds,
+                            numPeers
+                        )
                         return
                     }
                 }
@@ -1923,7 +2088,7 @@ class TorrentDownloadService : Service() {
                 title = request.title,
                 state = state,
                 progressPercent = progress,
-                mediaPath = mediaPath,
+                mediaPath = mediaPath ?: existing?.mediaPath,
                 castWhenReady = request.castWhenReady,
                 updatedAtMillis = System.currentTimeMillis(),
                 seriesId = sId,
@@ -1940,12 +2105,18 @@ class TorrentDownloadService : Service() {
 
     /**
      * Changes a persisted transfer's state while preserving its progress and file path.
+     * Never downgrades an already completed torrent to paused.
      *
      * @param infoHash Stable local job identifier.
      * @param state New transfer state.
      */
     private suspend fun updateDownloadState(infoHash: String, state: String) {
         torrentDownloadDao.get(infoHash)?.let { download ->
+            if (state == STATE_PAUSED &&
+                (download.state == STATE_COMPLETED || download.state == STATE_FAILED)
+            ) {
+                return
+            }
             torrentDownloadDao.upsert(
                 download.copy(state = state, updatedAtMillis = System.currentTimeMillis())
             )
@@ -2160,6 +2331,42 @@ class TorrentDownloadService : Service() {
             _readyPlayerIntents[infoHash.trim().lowercase(Locale.ROOT)] ?: _readyPlayerIntents[infoHash]
 
         /**
+         * Returns `true` when [infoHash] has an active loopback HTTP stream server whose backing
+         * media file is available on disk.
+         */
+        fun isReadyStreamAlive(infoHash: String): Boolean {
+            if (infoHash.isBlank()) return false
+            val normalizedHash = infoHash.trim().lowercase(Locale.ROOT)
+            val server = _streamServers[normalizedHash] ?: _streamServers[infoHash] ?: return false
+            return server.isAlive() && server.isMediaFileAvailable()
+        }
+
+        @VisibleForTesting
+        internal fun clearOtherStreamEntries(exceptInfoHash: String?) {
+            val normalizedExcept = exceptInfoHash?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() }
+            for (key in _streamServers.keys.toList()) {
+                if (normalizedExcept == null || !key.equals(normalizedExcept, ignoreCase = true)) {
+                    _streamServers.remove(key)?.stop()
+                }
+            }
+            for (key in _readyPlayerIntents.keys.toList()) {
+                if (normalizedExcept == null || !key.equals(normalizedExcept, ignoreCase = true)) {
+                    _readyPlayerIntents.remove(key)
+                }
+            }
+            for (key in _streamProgressSources.keys.toList()) {
+                if (normalizedExcept == null || !key.equals(normalizedExcept, ignoreCase = true)) {
+                    _streamProgressSources.remove(key)
+                }
+            }
+            for (key in _openWhenReadyHashes.toList()) {
+                if (normalizedExcept == null || !key.equals(normalizedExcept, ignoreCase = true)) {
+                    _openWhenReadyHashes.remove(key)
+                }
+            }
+        }
+
+        /**
          * Returns a live, non-blocking snapshot of the contiguous verified torrent frontier and active
          * HTTP byte delivery offset for [infoHash], or `null` if not actively tracked in memory.
          */
@@ -2240,15 +2447,40 @@ class TorrentDownloadService : Service() {
         }
 
         @VisibleForTesting
+        internal fun registerTestOpenWhenReadyHash(infoHash: String) {
+            _openWhenReadyHashes.add(infoHash.trim().lowercase(Locale.ROOT))
+        }
+
+        @VisibleForTesting
+        internal fun isTestOpenWhenReadyHash(infoHash: String): Boolean =
+            _openWhenReadyHashes.contains(infoHash.trim().lowercase(Locale.ROOT))
+
+        @VisibleForTesting
         internal fun clearTestStreamTracking() {
             _streamProgressSources.clear()
             _streamServers.values.forEach { runCatching { it.stop() } }
             _streamServers.clear()
             _readyPlayerIntents.clear()
+            _openWhenReadyHashes.clear()
+            _pendingReadyStreamIntent.value = null
         }
 
         private val _readyStreamEvents = MutableSharedFlow<Intent>(replay = 0, extraBufferCapacity = 10)
         val readyStreamEvents: SharedFlow<Intent> = _readyStreamEvents.asSharedFlow()
+
+        private val _pendingReadyStreamIntent = MutableStateFlow<Intent?>(null)
+        val pendingReadyStreamIntent: StateFlow<Intent?> = _pendingReadyStreamIntent.asStateFlow()
+
+        fun consumePendingReadyStreamIntent(): Intent? = _pendingReadyStreamIntent.getAndUpdate { null }
+
+        fun clearPendingReadyStreamIntent() {
+            _pendingReadyStreamIntent.value = null
+        }
+
+        @VisibleForTesting
+        internal fun setPendingReadyStreamIntentForTesting(intent: Intent?) {
+            _pendingReadyStreamIntent.value = intent
+        }
 
         private val _activeBufferState = MutableStateFlow<TorrentBufferState?>(null)
         val activeBufferState: StateFlow<TorrentBufferState?> = _activeBufferState.asStateFlow()

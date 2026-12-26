@@ -5,12 +5,14 @@ import android.content.Intent
 import android.os.Bundle
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import com.google.common.truth.Truth.assertThat
 import com.martinrevert.latorrentola.model.torrent.TorrentDownload
 import com.martinrevert.latorrentola.model.torrent.TorrentHandlingMode
 import com.martinrevert.latorrentola.service.TorrentBufferState
 import com.martinrevert.latorrentola.service.TorrentDownloadService
+import com.martinrevert.latorrentola.service.VerifiedTorrentHttpServer
 import com.martinrevert.latorrentola.ui.player.LocalPlayerActivity
 import io.mockk.every
 import io.mockk.mockk
@@ -19,6 +21,7 @@ import io.mockk.mockkObject
 import io.mockk.unmockkConstructor
 import io.mockk.unmockkObject
 import io.mockk.verify
+import io.mockk.verifyOrder
 import org.junit.Test
 import java.io.File
 
@@ -189,6 +192,7 @@ class TorrentCardActionHandlerTest {
         val context = mockk<Context>(relaxed = true)
         mockkObject(TorrentLaunchHelper)
         try {
+            every { TorrentLaunchHelper.validateLocalStorage(any(), any(), any()) } returns null
             every {
                 TorrentLaunchHelper.launch(
                     context = any(),
@@ -236,6 +240,9 @@ class TorrentCardActionHandlerTest {
         val context = mockk<Context>(relaxed = true)
         mockkObject(TorrentLaunchHelper)
         try {
+            every {
+                TorrentLaunchHelper.validateLocalStorage(any(), any(), any())
+            } returns TorrentLaunchResult.InsufficientStorage(requiredBytes = 2000L, availableBytes = 500L)
             every {
                 TorrentLaunchHelper.launch(
                     context = any(),
@@ -292,6 +299,7 @@ class TorrentCardActionHandlerTest {
         val context = mockk<Context>(relaxed = true)
         mockkObject(TorrentLaunchHelper)
         try {
+            every { TorrentLaunchHelper.validateLocalStorage(any(), any(), any()) } returns null
             every {
                 TorrentLaunchHelper.launch(
                     context = any(),
@@ -609,6 +617,7 @@ class TorrentCardActionHandlerTest {
         val context = mockk<Context>(relaxed = true)
         mockkObject(TorrentLaunchHelper)
         try {
+            every { TorrentLaunchHelper.validateLocalStorage(any(), any(), any()) } returns null
             every {
                 TorrentLaunchHelper.launch(
                     context = any(),
@@ -734,6 +743,7 @@ class TorrentCardActionHandlerTest {
         val context = mockk<Context>(relaxed = true)
         mockkObject(TorrentLaunchHelper)
         try {
+            every { TorrentLaunchHelper.validateLocalStorage(any(), any(), any()) } returns null
             every {
                 TorrentLaunchHelper.launch(
                     context = any(),
@@ -901,6 +911,7 @@ class TorrentCardActionHandlerTest {
         val context = mockk<Context>(relaxed = true)
         mockkObject(TorrentLaunchHelper)
         try {
+            every { TorrentLaunchHelper.validateLocalStorage(any(), any(), any()) } returns null
             every {
                 TorrentLaunchHelper.launch(
                     context = any(),
@@ -1023,6 +1034,9 @@ class TorrentCardActionHandlerTest {
         mockkObject(TorrentLaunchHelper)
         try {
             every {
+                TorrentLaunchHelper.validateLocalStorage(any(), any(), any())
+            } returns TorrentLaunchResult.InsufficientStorage(availableBytes = 100L, requiredBytes = 2000L)
+            every {
                 TorrentLaunchHelper.launch(
                     context = any(),
                     mode = any(),
@@ -1123,5 +1137,386 @@ class TorrentCardActionHandlerTest {
         } finally {
             unmockkConstructor(Intent::class)
         }
+    }
+
+    @Test
+    fun `resolveVisualState excludes STATE_IDLE and STATE_ENDED when not playing while preserving unstubbed MockK`() {
+        val mediaItem = MediaItem.Builder().setMediaId("hash_item").build()
+        val download = createDownload(infoHash = "hash_item", state = TorrentDownloadService.STATE_COMPLETED, progressPercent = 100)
+
+        val idleController = mockk<MediaController>()
+        every { idleController.currentMediaItem } returns mediaItem
+        every { idleController.isPlaying } returns false
+        every { idleController.playbackState } returns Player.STATE_IDLE
+
+        val idleState = TorrentCardActionHandler.resolveVisualState(
+            releaseHash = "hash_item",
+            download = download,
+            activeBuffer = null,
+            mediaController = idleController
+        )
+        assertThat(idleState.isCurrentPlayerItem).isFalse()
+        assertThat(idleState.isActive).isFalse()
+
+        val endedController = mockk<MediaController>()
+        every { endedController.currentMediaItem } returns mediaItem
+        every { endedController.isPlaying } returns false
+        every { endedController.playbackState } returns Player.STATE_ENDED
+
+        val endedState = TorrentCardActionHandler.resolveVisualState(
+            releaseHash = "hash_item",
+            download = download,
+            activeBuffer = null,
+            mediaController = endedController
+        )
+        assertThat(endedState.isCurrentPlayerItem).isFalse()
+        assertThat(endedState.isActive).isFalse()
+
+        // Unstubbed MockK returns playbackState == 0 (neither IDLE nor ENDED) and preserves matching
+        val unstubbedController = mockk<MediaController>(relaxed = true)
+        every { unstubbedController.currentMediaItem } returns mediaItem
+        every { unstubbedController.isPlaying } returns false
+        every { unstubbedController.playbackState } returns 0
+
+        val pausedReadyState = TorrentCardActionHandler.resolveVisualState(
+            releaseHash = "hash_item",
+            download = download,
+            activeBuffer = null,
+            mediaController = unstubbedController
+        )
+        assertThat(pausedReadyState.isCurrentPlayerItem).isTrue()
+        assertThat(pausedReadyState.isActive).isTrue()
+    }
+
+    @Test
+    fun `resolveVisualState aligns seeds and isStalled with TorrentCardStatusResolver`() {
+        val stalledBuffer = TorrentBufferState(
+            infoHash = "hash_stalled",
+            title = "Stalled Movie",
+            state = TorrentDownloadService.STATE_READY,
+            readyProgress = 1.0f,
+            totalProgress = 0.25f,
+            downloadSpeedBytes = 0L,
+            numSeeds = 0,
+            numPeers = 0
+        )
+        val stalledState = TorrentCardActionHandler.resolveVisualState(
+            releaseHash = "hash_stalled",
+            releaseSeeds = 20,
+            releasePeers = 10,
+            download = createDownload(infoHash = "hash_stalled", state = TorrentDownloadService.STATE_READY, progressPercent = 25),
+            activeBuffer = stalledBuffer,
+            mediaController = null
+        )
+        assertThat(stalledState.seeds).isEqualTo(0)
+        assertThat(stalledState.peers).isEqualTo(0)
+        assertThat(stalledState.isStalled).isTrue()
+
+        val completedZeroSeedsState = TorrentCardActionHandler.resolveVisualState(
+            releaseHash = "hash_done",
+            download = createDownload(infoHash = "hash_done", state = TorrentDownloadService.STATE_COMPLETED, progressPercent = 100),
+            activeBuffer = stalledBuffer.copy(infoHash = "hash_done", state = TorrentDownloadService.STATE_COMPLETED, totalProgress = 1.0f),
+            mediaController = null
+        )
+        assertThat(completedZeroSeedsState.isStalled).isFalse()
+        assertThat(completedZeroSeedsState.isDownloaded).isTrue()
+    }
+
+    @Test
+    fun `preemptOtherTransfersAndPlayback stops controller when curInfoHash is blank and skips PAUSE for completed buffer`() {
+        val context = mockk<Context>(relaxed = true)
+        val controller = mockk<MediaController>(relaxed = true)
+        // Local/NAS item with blank EXTRA_INFO_HASH
+        val nasItem = MediaItem.Builder().setMediaId("tt0111161").build()
+        every { controller.currentMediaItem } returns nasItem
+
+        val completedBuffer = TorrentBufferState(
+            infoHash = "completed_hash",
+            title = "Completed",
+            state = TorrentDownloadService.STATE_COMPLETED,
+            readyProgress = 1.0f,
+            totalProgress = 1.0f,
+            downloadSpeedBytes = 0L,
+            numSeeds = 0,
+            numPeers = 0
+        )
+
+        TorrentCardActionHandler.preemptOtherTransfersAndPlayback(
+            context = context,
+            releaseHash = "new_hash",
+            activeBuffer = completedBuffer,
+            mediaController = controller
+        )
+
+        verify(exactly = 1) { controller.stop() }
+        verify(exactly = 1) { controller.clearMediaItems() }
+        // Blank curInfoHash -> no ACTION_STOP_STREAM; STATE_COMPLETED buffer -> no ACTION_PAUSE
+        verify(exactly = 0) { context.startService(any()) }
+    }
+
+    @Test
+    fun `preemptOtherTransfersAndPlayback sends ACTION_STOP_STREAM and ACTION_PAUSE for active other torrent`() {
+        val context = mockk<Context>(relaxed = true)
+        val controller = mockk<MediaController>(relaxed = true)
+        val extras = mockk<Bundle>(relaxed = true)
+        every { extras.getString(LocalPlayerActivity.EXTRA_INFO_HASH) } returns "OLD_PLAYING_HASH"
+        val curItem = MediaItem.Builder()
+            .setMediaId("tt0944947_s1_e2")
+            .setMediaMetadata(MediaMetadata.Builder().setExtras(extras).build())
+            .build()
+        every { controller.currentMediaItem } returns curItem
+
+        val activeOtherBuffer = TorrentBufferState(
+            infoHash = "OLD_BUFFER_HASH",
+            title = "Old Buffer",
+            state = TorrentDownloadService.STATE_DOWNLOADING,
+            readyProgress = 0.5f,
+            totalProgress = 0.2f,
+            downloadSpeedBytes = 100_000L,
+            numSeeds = 10,
+            numPeers = 4
+        )
+
+        val actions = mutableListOf<String>()
+        val hashes = mutableListOf<String>()
+        mockkConstructor(Intent::class)
+        try {
+            every { anyConstructed<Intent>().setAction(capture(actions)) } returns mockk(relaxed = true)
+            every { anyConstructed<Intent>().putExtra(TorrentDownloadService.EXTRA_INFO_HASH, capture(hashes)) } returns mockk(relaxed = true)
+
+            TorrentCardActionHandler.preemptOtherTransfersAndPlayback(
+                context = context,
+                releaseHash = "NEW_HASH",
+                activeBuffer = activeOtherBuffer,
+                mediaController = controller
+            )
+
+            verify(exactly = 1) { controller.stop() }
+            verify(exactly = 1) { controller.clearMediaItems() }
+            assertThat(actions).containsExactly(
+                TorrentDownloadService.ACTION_STOP_STREAM,
+                TorrentDownloadService.ACTION_PAUSE
+            ).inOrder()
+            assertThat(hashes).containsExactly("old_playing_hash", "old_buffer_hash").inOrder()
+        } finally {
+            unmockkConstructor(Intent::class)
+        }
+    }
+
+    @Test
+    fun `performVideoPlayAction preempts before launch on idle and preempts on isDownloading`() {
+        val context = mockk<Context>(relaxed = true)
+        val controller = mockk<MediaController>(relaxed = true)
+        val curItem = MediaItem.Builder().setMediaId("hash_a").build()
+        every { controller.currentMediaItem } returns curItem
+        every { controller.isPlaying } returns true
+
+        mockkObject(TorrentLaunchHelper)
+        try {
+            every { TorrentLaunchHelper.validateLocalStorage(any(), any(), any()) } returns null
+            every {
+                TorrentLaunchHelper.launch(
+                    context = any(),
+                    mode = any(),
+                    magnetUri = any(),
+                    title = any(),
+                    nextEpisodeInfo = any(),
+                    seriesId = any(),
+                    seasonNumber = any(),
+                    episodeNumber = any(),
+                    movieId = any(),
+                    posterUrl = any(),
+                    requiredSizeBytes = any(),
+                    imdbId = any(),
+                    autoOpenPlayer = true,
+                    castWhenReady = any()
+                )
+            } returns TorrentLaunchResult.Started
+            every {
+                TorrentLaunchHelper.downloadLocally(
+                    context = any(),
+                    magnetUri = any(),
+                    title = any(),
+                    castWhenReady = any(),
+                    nextEpisodeInfo = any(),
+                    seriesId = any(),
+                    seasonNumber = any(),
+                    episodeNumber = any(),
+                    movieId = any(),
+                    posterUrl = any(),
+                    imdbId = any(),
+                    autoOpenPlayer = true
+                )
+            } returns Unit
+
+            // 1. Idle launch must stop controller BEFORE TorrentLaunchHelper.launch
+            TorrentCardActionHandler.resetDebounceForTesting()
+            val idleStarted = TorrentCardActionHandler.performVideoPlayAction(
+                context = context,
+                releaseHash = "hash_b",
+                releaseTitle = "Torrent B",
+                releaseMagnetUri = "magnet:?xt=urn:btih:hash_b",
+                releaseSizeBytes = 1000L,
+                download = null,
+                activeBuffer = null,
+                mediaController = controller,
+                torrentHandlingMode = TorrentHandlingMode.LOCAL_PLAYBACK
+            )
+            assertThat(idleStarted).isTrue()
+            verifyOrder {
+                controller.stop()
+                controller.clearMediaItems()
+                TorrentLaunchHelper.launch(
+                    context = context,
+                    mode = TorrentHandlingMode.LOCAL_PLAYBACK,
+                    magnetUri = "magnet:?xt=urn:btih:hash_b",
+                    title = "Torrent B",
+                    nextEpisodeInfo = null,
+                    seriesId = 0,
+                    seasonNumber = 0,
+                    episodeNumber = 0,
+                    movieId = 0,
+                    posterUrl = null,
+                    requiredSizeBytes = 1000L,
+                    imdbId = null,
+                    autoOpenPlayer = true,
+                    castWhenReady = false
+                )
+            }
+
+            // 2. isDownloading branch must also preempt active playback on controller
+            TorrentCardActionHandler.resetDebounceForTesting()
+            val dlStarted = TorrentCardActionHandler.performVideoPlayAction(
+                context = context,
+                releaseHash = "hash_c",
+                releaseTitle = "Torrent C",
+                releaseMagnetUri = "magnet:?xt=urn:btih:hash_c",
+                releaseSizeBytes = 1000L,
+                download = createDownload(infoHash = "hash_c", state = TorrentDownloadService.STATE_DOWNLOADING, progressPercent = 15),
+                activeBuffer = null,
+                mediaController = controller,
+                torrentHandlingMode = TorrentHandlingMode.LOCAL_PLAYBACK
+            )
+            assertThat(dlStarted).isTrue()
+            verify(exactly = 2) { controller.stop() }
+            verify(exactly = 2) { controller.clearMediaItems() }
+        } finally {
+            unmockkObject(TorrentLaunchHelper)
+        }
+    }
+
+    @Test
+    fun `performVideoPlayAction falls back to ACTION_PLAY_STREAM when readyIntent server is dead`() {
+        TorrentCardActionHandler.resetDebounceForTesting()
+        TorrentDownloadService.clearTestStreamTracking()
+        val context = mockk<Context>(relaxed = true)
+        val deadServer = mockk<VerifiedTorrentHttpServer>(relaxed = true)
+        every { deadServer.isAlive() } returns false
+        every { deadServer.isMediaFileAvailable() } returns false
+
+        val staleReadyIntent = Intent(context, LocalPlayerActivity::class.java)
+        val hash = "dead_server_hash"
+        TorrentDownloadService.registerTestReadyPlayerIntent(hash, staleReadyIntent)
+        TorrentDownloadService.registerTestStreamServer(hash, deadServer)
+
+        val actions = mutableListOf<String>()
+        mockkConstructor(Intent::class)
+        try {
+            every { anyConstructed<Intent>().setAction(capture(actions)) } returns mockk(relaxed = true)
+            every { anyConstructed<Intent>().putExtra(any<String>(), any<String>()) } returns mockk(relaxed = true)
+            every { anyConstructed<Intent>().putExtra(any<String>(), any<Boolean>()) } returns mockk(relaxed = true)
+
+            val started = TorrentCardActionHandler.performVideoPlayAction(
+                context = context,
+                releaseHash = hash,
+                releaseTitle = "Stale Stream Movie",
+                releaseMagnetUri = "magnet:?xt=urn:btih:$hash",
+                releaseSizeBytes = 1000L,
+                download = createDownload(infoHash = hash, state = TorrentDownloadService.STATE_READY, progressPercent = 20),
+                activeBuffer = null,
+                mediaController = null,
+                torrentHandlingMode = TorrentHandlingMode.LOCAL_PLAYBACK
+            )
+
+            assertThat(started).isTrue()
+            verify(exactly = 0) { context.startActivity(any()) }
+            assertThat(actions).containsExactly(TorrentDownloadService.ACTION_PLAY_STREAM)
+        } finally {
+            unmockkConstructor(Intent::class)
+            TorrentDownloadService.clearTestStreamTracking()
+        }
+    }
+
+    @Test
+    fun `performVideoPlayAction skips EXTRA_FROM_PIP when matching currentMediaItem is STATE_IDLE or STATE_ENDED`() {
+        val hash = "idle_ended_hash_0123456789abcdef01234567"
+        val extras = mockk<Bundle>(relaxed = true)
+        every { extras.getString(LocalPlayerActivity.EXTRA_INFO_HASH) } returns hash
+        val curItem = MediaItem.Builder()
+            .setMediaId("tt0111161")
+            .setMediaMetadata(MediaMetadata.Builder().setExtras(extras).build())
+            .build()
+
+        for (terminalState in listOf(Player.STATE_IDLE, Player.STATE_ENDED)) {
+            TorrentCardActionHandler.resetDebounceForTesting()
+            TorrentDownloadService.clearTestStreamTracking()
+            val context = mockk<Context>(relaxed = true)
+            val controller = mockk<MediaController>(relaxed = true)
+            every { controller.currentMediaItem } returns curItem
+            every { controller.isPlaying } returns false
+            every { controller.playbackState } returns terminalState
+
+            val actions = mutableListOf<String>()
+            mockkConstructor(Intent::class)
+            try {
+                every { anyConstructed<Intent>().setAction(capture(actions)) } returns mockk(relaxed = true)
+                every { anyConstructed<Intent>().putExtra(any<String>(), any<String>()) } returns mockk(relaxed = true)
+                every { anyConstructed<Intent>().putExtra(any<String>(), any<Boolean>()) } returns mockk(relaxed = true)
+
+                val started = TorrentCardActionHandler.performVideoPlayAction(
+                    context = context,
+                    releaseHash = hash,
+                    releaseTitle = "Finished Movie",
+                    releaseMagnetUri = "magnet:?xt=urn:btih:$hash",
+                    releaseSizeBytes = 1000L,
+                    download = createDownload(infoHash = hash, state = TorrentDownloadService.STATE_READY, progressPercent = 50),
+                    activeBuffer = null,
+                    mediaController = controller,
+                    torrentHandlingMode = TorrentHandlingMode.LOCAL_PLAYBACK
+                )
+
+                assertThat(started).isTrue()
+                verify(exactly = 0) { controller.play() }
+                verify(exactly = 0) { context.startActivity(any()) }
+                assertThat(actions).containsExactly(TorrentDownloadService.ACTION_PLAY_STREAM)
+            } finally {
+                unmockkConstructor(Intent::class)
+                TorrentDownloadService.clearTestStreamTracking()
+            }
+        }
+    }
+
+    @Test
+    fun `preemptOtherTransfersAndPlayback skips ACTION_PAUSE when activeBuffer is STATE_FAILED`() {
+        val context = mockk<Context>(relaxed = true)
+        val failedBuffer = TorrentBufferState(
+            infoHash = "failed_hash",
+            title = "Failed Movie",
+            state = TorrentDownloadService.STATE_FAILED,
+            readyProgress = 0f,
+            totalProgress = 0.1f,
+            downloadSpeedBytes = 0L,
+            numSeeds = 0,
+            numPeers = 0
+        )
+
+        TorrentCardActionHandler.preemptOtherTransfersAndPlayback(
+            context = context,
+            releaseHash = "new_hash",
+            activeBuffer = failedBuffer,
+            mediaController = null
+        )
+
+        verify(exactly = 0) { context.startService(any()) }
     }
 }

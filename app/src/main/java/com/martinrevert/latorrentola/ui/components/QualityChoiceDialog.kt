@@ -6,8 +6,8 @@ import android.os.Build
 import android.content.res.Configuration
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,7 +22,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.CircularProgressIndicator
@@ -38,11 +39,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusRestorer
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -56,6 +61,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.session.MediaController
 import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.Surface as TvSurface
+import androidx.tv.material3.SurfaceDefaults as TvSurfaceDefaults
 import com.martinrevert.latorrentola.R
 import com.martinrevert.latorrentola.model.EZTV.EztvTorrent
 import com.martinrevert.latorrentola.model.EZTV.downloadInfoHash
@@ -125,9 +131,11 @@ fun NextEpisodeTorrentDialog(
         themeMode ?: PreferenceManager(context).getTheme()
     }
     val firstItemFocusRequester = remember { FocusRequester() }
+    val listFocusRequester = remember { FocusRequester() }
     val closeButtonFocusRequester = remember { FocusRequester() }
     val bottomButtonFocusRequester = remember { FocusRequester() }
     var releaseToDelete by remember { mutableStateOf<TorrentRelease?>(null) }
+    var hasDialogFocus by remember { mutableStateOf(false) }
 
     val effectiveReleasesByQuality = remember(releases, releasesByQuality) {
         if (!releasesByQuality.isNullOrEmpty()) {
@@ -136,26 +144,80 @@ fun NextEpisodeTorrentDialog(
             releases.groupByQuality()
         }
     }
-    val hasReleases = remember(effectiveReleasesByQuality) {
-        effectiveReleasesByQuality.values.any { it.isNotEmpty() }
+    val nonEmptyQualityGroups = remember(effectiveReleasesByQuality) {
+        effectiveReleasesByQuality.entries.filter { it.value.isNotEmpty() }
     }
-    val firstRelease = remember(effectiveReleasesByQuality) {
-        effectiveReleasesByQuality.values.firstOrNull { it.isNotEmpty() }?.firstOrNull()
+    val hasReleases = remember(nonEmptyQualityGroups) {
+        nonEmptyQualityGroups.isNotEmpty()
     }
+    val isListVisible = !isLoading && error.isNullOrBlank() && hasReleases
+    val downloadHashesKey = remember(allDownloads) {
+        allDownloads.map { it.infoHash.lowercase() }.toSet()
+    }
+    var previousReleaseToDelete by remember { mutableStateOf<TorrentRelease?>(null) }
+    var previousDownloadHashes by remember { mutableStateOf(downloadHashesKey) }
 
     BackHandler(onBack = onDismiss)
 
     // Ensure deterministic TV D-pad focus in all scenarios (Loading, Error, Empty, or Populated)
     if (isTv) {
         LaunchedEffect(isLoading, error, hasReleases, evaluation) {
-            delay(100.milliseconds)
-            try {
-                if (!isLoading && hasReleases) {
+            if (releaseToDelete != null) return@LaunchedEffect
+            delay(50.milliseconds)
+            withFrameNanos { }
+            if (isListVisible) {
+                try {
                     firstItemFocusRequester.requestFocus()
-                } else {
-                    closeButtonFocusRequester.requestFocus()
+                } catch (_: Exception) { }
+                withFrameNanos { }
+                if (!hasDialogFocus) {
+                    try {
+                        listFocusRequester.requestFocus()
+                    } catch (_: Exception) { }
+                    withFrameNanos { }
                 }
-            } catch (_: Exception) { }
+                if (!hasDialogFocus) {
+                    try {
+                        closeButtonFocusRequester.requestFocus()
+                    } catch (_: Exception) { }
+                }
+            } else {
+                try {
+                    closeButtonFocusRequester.requestFocus()
+                } catch (_: Exception) { }
+            }
+        }
+
+        // Restore focus inside the dialog when DeleteTorrentDownloadsDialog closes OR when Room
+        // asynchronously removes a hash and the focused Delete button disappears from the card.
+        LaunchedEffect(releaseToDelete, downloadHashesKey, isListVisible) {
+            val closedDeleteDialog = previousReleaseToDelete != null && releaseToDelete == null
+            val removedDownloadHash = (previousDownloadHashes - downloadHashesKey).isNotEmpty()
+            previousReleaseToDelete = releaseToDelete
+            previousDownloadHashes = downloadHashesKey
+
+            if (releaseToDelete == null && (closedDeleteDialog || removedDownloadHash)) {
+                withFrameNanos { }
+                if (!hasDialogFocus || closedDeleteDialog) {
+                    if (isListVisible) {
+                        try {
+                            listFocusRequester.requestFocus()
+                        } catch (_: Exception) { }
+                        withFrameNanos { }
+                        if (!hasDialogFocus) {
+                            try {
+                                firstItemFocusRequester.requestFocus()
+                            } catch (_: Exception) { }
+                            withFrameNanos { }
+                        }
+                    }
+                    if (!hasDialogFocus) {
+                        try {
+                            closeButtonFocusRequester.requestFocus()
+                        } catch (_: Exception) { }
+                    }
+                }
+            }
         }
     }
 
@@ -180,11 +242,7 @@ fun NextEpisodeTorrentDialog(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(MaterialTheme.colorScheme.scrim.copy(alpha = if (isPreAndroid12) 0.8f else 0.65f))
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = {}
-                    ),
+                    .pointerInput(Unit) { detectTapGestures { } },
                 contentAlignment = Alignment.Center
             ) {
                 val isConstrainedWidth = LocalConfiguration.current.screenWidthDp < 360
@@ -192,7 +250,8 @@ fun NextEpisodeTorrentDialog(
                     Column(
                         modifier = Modifier
                             .padding(if (isConstrainedWidth) 14.dp else 24.dp)
-                            .fillMaxWidth(),
+                            .fillMaxWidth()
+                            .onFocusChanged { hasDialogFocus = it.hasFocus },
                         verticalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
                         // Header section with pinned, permanently visible close button
@@ -279,7 +338,7 @@ fun NextEpisodeTorrentDialog(
                                         .focusRequester(closeButtonFocusRequester)
                                         .focusProperties {
                                             down = when {
-                                                hasReleases -> firstItemFocusRequester
+                                                isListVisible -> listFocusRequester
                                                 isStatusOnlyMode -> bottomButtonFocusRequester
                                                 else -> FocusRequester.Default
                                             }
@@ -396,60 +455,69 @@ fun NextEpisodeTorrentDialog(
                                     )
                                 }
                                 else -> {
-                                    val firstQualityKey = effectiveReleasesByQuality.keys.firstOrNull {
-                                        effectiveReleasesByQuality[it]?.isNotEmpty() == true
-                                    }
+                                    val listState = rememberLazyListState()
                                     LazyColumn(
+                                        state = listState,
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .heightIn(min = 120.dp, max = if (isTv) 380.dp else 300.dp),
-                                        contentPadding = if (isTv) PaddingValues(horizontal = 8.dp, vertical = 6.dp) else PaddingValues(0.dp),
+                                            .heightIn(min = 120.dp, max = if (isTv) 380.dp else 300.dp)
+                                            .focusRequester(listFocusRequester)
+                                            .focusRestorer()
+                                            .focusGroup(),
+                                        contentPadding = if (isTv) PaddingValues(horizontal = 12.dp, vertical = 8.dp) else PaddingValues(0.dp),
                                         verticalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
-                                        effectiveReleasesByQuality.forEach { (qualityGroup, groupReleases) ->
-                                            if (groupReleases.isNotEmpty()) {
-                                                item(key = "header_${qualityGroup.name}") {
-                                                    val groupHeader = when (qualityGroup) {
-                                                        VideoQualityGroup.UHD_4K -> stringResource(R.string.quality_group_4k)
-                                                        VideoQualityGroup.FHD_1080P -> stringResource(R.string.quality_group_1080p)
-                                                        VideoQualityGroup.HD_720P -> stringResource(R.string.quality_group_720p)
-                                                        VideoQualityGroup.OTHER -> stringResource(R.string.quality_group_other)
-                                                    }
-                                                    Text(
-                                                        text = groupHeader,
-                                                        style = MaterialTheme.typography.titleMedium,
-                                                        fontWeight = FontWeight.Bold,
-                                                        color = if (isTv) androidx.tv.material3.MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.primary,
-                                                        modifier = Modifier.padding(
-                                                            top = if (qualityGroup == firstQualityKey) 4.dp else 12.dp,
-                                                            bottom = 4.dp
-                                                        )
-                                                    )
+                                        nonEmptyQualityGroups.forEachIndexed { groupIndex, (qualityGroup, groupReleases) ->
+                                            item(key = "header_${qualityGroup.name}") {
+                                                val groupHeader = when (qualityGroup) {
+                                                    VideoQualityGroup.UHD_4K -> stringResource(R.string.quality_group_4k)
+                                                    VideoQualityGroup.FHD_1080P -> stringResource(R.string.quality_group_1080p)
+                                                    VideoQualityGroup.HD_720P -> stringResource(R.string.quality_group_720p)
+                                                    VideoQualityGroup.OTHER -> stringResource(R.string.quality_group_other)
                                                 }
-                                                items(
-                                                    items = groupReleases,
-                                                    key = { release -> "${qualityGroup.name}_${release.hash.ifBlank { release.title }}_${release.provider}" }
-                                                ) { release ->
-                                                    val isFirst = release == firstRelease
-                                                    val isTorrentDownloaded = downloadedHashes.contains(release.hash.lowercase())
-                                                    val matchingDownload = allDownloads.firstOrNull { it.infoHash.equals(release.hash, ignoreCase = true) }
-                                                    TorrentReleaseShimmerCard(
-                                                        release = release,
-                                                        isDownloaded = isTorrentDownloaded || matchingDownload?.state == TorrentDownloadService.STATE_COMPLETED,
-                                                        onPlayClick = { onTorrentSelected(release) },
-                                                        onDownloadClick = onDownloadTorrent?.let { cb -> { cb(release) } },
-                                                        onDeleteClick = { releaseToDelete = release },
-                                                        download = matchingDownload,
-                                                        mediaController = mediaController,
-                                                        activeBuffer = observedBuffer,
-                                                        isCasting = isCasting,
-                                                        activeRouteName = activeRouteName,
-                                                        torrentHandlingMode = torrentHandlingMode,
-                                                        focusRequester = if (isFirst) firstItemFocusRequester else null,
-                                                        focusUpTarget = if (isFirst) closeButtonFocusRequester else null,
-                                                        themeMode = effectiveThemeMode
+                                                Text(
+                                                    text = groupHeader,
+                                                    style = MaterialTheme.typography.titleMedium,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = if (isTv) androidx.tv.material3.MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.padding(
+                                                        top = if (groupIndex == 0) 4.dp else 12.dp,
+                                                        bottom = 4.dp
                                                     )
+                                                )
+                                            }
+                                            itemsIndexed(
+                                                items = groupReleases,
+                                                key = { releaseIndex, release ->
+                                                    "${qualityGroup.name}_${release.hash.ifBlank { release.title }}_${release.provider}_$releaseIndex"
                                                 }
+                                            ) { releaseIndex, release ->
+                                                val isFirst = groupIndex == 0 && releaseIndex == 0
+                                                val isTorrentDownloaded = downloadedHashes.contains(release.hash.lowercase())
+                                                val matchingDownload = allDownloads.firstOrNull { it.infoHash.equals(release.hash, ignoreCase = true) }
+                                                val resolvedDownloadClick: (() -> Unit)? = onDownloadTorrent?.let { cb ->
+                                                    { cb(release) }
+                                                } ?: if (torrentHandlingMode == TorrentHandlingMode.EXTERNAL_CLIENT) {
+                                                    { onTorrentSelected(release) }
+                                                } else {
+                                                    null
+                                                }
+                                                TorrentReleaseShimmerCard(
+                                                    release = release,
+                                                    isDownloaded = isTorrentDownloaded || matchingDownload?.state == TorrentDownloadService.STATE_COMPLETED,
+                                                    onPlayClick = { onTorrentSelected(release) },
+                                                    onDownloadClick = resolvedDownloadClick,
+                                                    onDeleteClick = { releaseToDelete = release },
+                                                    download = matchingDownload,
+                                                    mediaController = mediaController,
+                                                    activeBuffer = observedBuffer,
+                                                    isCasting = isCasting,
+                                                    activeRouteName = activeRouteName,
+                                                    torrentHandlingMode = torrentHandlingMode,
+                                                    focusRequester = if (isFirst) firstItemFocusRequester else null,
+                                                    focusUpTarget = if (isFirst) closeButtonFocusRequester else null,
+                                                    themeMode = effectiveThemeMode
+                                                )
                                             }
                                         }
                                     }
@@ -511,22 +579,14 @@ fun NextEpisodeTorrentDialog(
 
                 if (isTv) {
                     TvSurface(
-                        onClick = {},
-                        shape = ClickableSurfaceDefaults.shape(androidx.tv.material3.MaterialTheme.shapes.extraLarge),
-                        colors = ClickableSurfaceDefaults.colors(
+                        shape = androidx.tv.material3.MaterialTheme.shapes.extraLarge,
+                        colors = TvSurfaceDefaults.colors(
                             containerColor = androidx.tv.material3.MaterialTheme.colorScheme.surface,
-                            contentColor = androidx.tv.material3.MaterialTheme.colorScheme.onSurface,
-                            focusedContainerColor = androidx.tv.material3.MaterialTheme.colorScheme.surface,
-                            focusedContentColor = androidx.tv.material3.MaterialTheme.colorScheme.onSurface
+                            contentColor = androidx.tv.material3.MaterialTheme.colorScheme.onSurface
                         ),
                         modifier = Modifier
                             .padding(24.dp)
                             .widthIn(min = 520.dp, max = 680.dp)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                onClick = {}
-                            )
                     ) {
                         dialogContent()
                     }
@@ -536,11 +596,7 @@ fun NextEpisodeTorrentDialog(
                             .padding(if (isConstrainedWidth) 10.dp else 24.dp)
                             .widthIn(max = 560.dp)
                             .fillMaxWidth(if (isConstrainedWidth) 0.98f else 0.92f)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                onClick = {}
-                            ),
+                            .pointerInput(Unit) { detectTapGestures { } },
                         shape = MaterialTheme.shapes.extraLarge,
                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
                         tonalElevation = 6.dp,

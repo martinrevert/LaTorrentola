@@ -383,6 +383,8 @@ dependencies {
     testImplementation libs.kotlinx.coroutines.test
     testImplementation libs.byte.buddy
     testImplementation libs.byte.buddy.agent
+    testImplementation libs.robolectric
+    testImplementation libs.androidx.ui.test.junit4
 
     // UI Testing
     androidTestImplementation platform(libs.androidx.compose.bom)

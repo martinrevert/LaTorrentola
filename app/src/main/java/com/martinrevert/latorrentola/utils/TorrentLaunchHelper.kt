@@ -57,6 +57,34 @@ object TorrentLaunchHelper {
     }
 
     /**
+     * Synchronously validates local storage capacity and filesystem limits for [mode].
+     *
+     * @return `null` when storage is sufficient or the mode does not require local storage,
+     * otherwise a [TorrentLaunchResult] describing the storage failure.
+     */
+    fun validateLocalStorage(
+        context: Context,
+        mode: TorrentHandlingMode,
+        requiredSizeBytes: Long? = null
+    ): TorrentLaunchResult? {
+        @Suppress("DEPRECATION")
+        if (mode == TorrentHandlingMode.LOCAL_PLAYBACK || mode == TorrentHandlingMode.CHROMECAST) {
+            val required = maxOf(MIN_REQUIRED_STORAGE_BYTES, requiredSizeBytes ?: 0L)
+            val available = getAvailableStorageBytes(context)
+            if (available < required) {
+                return TorrentLaunchResult.InsufficientStorage(availableBytes = available, requiredBytes = required)
+            }
+            if (requiredSizeBytes != null) {
+                val targetDir = com.martinrevert.latorrentola.service.storage.TorrentStorageResolver.resolveStorageDirectory(context)
+                if (!com.martinrevert.latorrentola.service.storage.StorageVolumeInspector.canStoreFileSize(targetDir, requiredSizeBytes)) {
+                    return TorrentLaunchResult.Fat32LimitExceeded
+                }
+            }
+        }
+        return null
+    }
+
+    /**
      * Builds the app's standard magnet URI for a torrent hash and human-readable title.
      *
      * @param hash Torrent info hash.
@@ -193,20 +221,7 @@ object TorrentLaunchHelper {
         autoOpenPlayer: Boolean = true,
         castWhenReady: Boolean = false
     ): TorrentLaunchResult {
-        @Suppress("DEPRECATION")
-        if (mode == TorrentHandlingMode.LOCAL_PLAYBACK || mode == TorrentHandlingMode.CHROMECAST) {
-            val required = maxOf(MIN_REQUIRED_STORAGE_BYTES, requiredSizeBytes ?: 0L)
-            val available = getAvailableStorageBytes(context)
-            if (available < required) {
-                return TorrentLaunchResult.InsufficientStorage(availableBytes = available, requiredBytes = required)
-            }
-            if (requiredSizeBytes != null) {
-                val targetDir = com.martinrevert.latorrentola.service.storage.TorrentStorageResolver.resolveStorageDirectory(context)
-                if (!com.martinrevert.latorrentola.service.storage.StorageVolumeInspector.canStoreFileSize(targetDir, requiredSizeBytes)) {
-                    return TorrentLaunchResult.Fat32LimitExceeded
-                }
-            }
-        }
+        validateLocalStorage(context, mode, requiredSizeBytes)?.let { return it }
         return when (mode) {
             TorrentHandlingMode.EXTERNAL_CLIENT ->
                 if (openExternal(context, magnetUri)) {

@@ -27,10 +27,9 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.IntentSanitizer
 import androidx.core.graphics.drawable.toDrawable
 import androidx.tv.material3.MaterialTheme as TvMaterialTheme
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.media3.session.MediaController
-import com.martinrevert.latorrentola.utils.MediaControllerHelper
-import com.google.common.util.concurrent.ListenableFuture
+import androidx.lifecycle.repeatOnLifecycle
 import com.martinrevert.latorrentola.model.splash.SplashVideoSource
 import com.martinrevert.latorrentola.model.update.AppUpdateManifest
 import com.martinrevert.latorrentola.network.ApkDownloadState
@@ -46,7 +45,6 @@ import com.martinrevert.latorrentola.ui.navigation.AppNavigation
 import com.martinrevert.latorrentola.ui.player.LocalPlayerActivity
 import com.martinrevert.latorrentola.ui.theme.LaTorrentolaTheme
 import com.martinrevert.latorrentola.ui.theme.TvLaTorrentolaTheme
-import com.martinrevert.latorrentola.utils.PlayerIntentUtils
 import com.martinrevert.latorrentola.utils.PreferenceManager
 import com.martinrevert.latorrentola.utils.isTvDevice
 import dagger.hilt.android.AndroidEntryPoint
@@ -69,6 +67,16 @@ class MainActivity : FragmentActivity() {
 
     companion object {
         private val IMDB_ID_REGEX = Regex("tt\\d{7,10}", RegexOption.IGNORE_CASE)
+
+        @Volatile
+        private var resumedForeground: Boolean = false
+
+        fun isResumedForeground(): Boolean = resumedForeground
+
+        @androidx.annotation.VisibleForTesting
+        internal fun setResumedForegroundForTesting(resumed: Boolean) {
+            resumedForeground = resumed
+        }
     }
 
     /** Initializes FCM topic subscription after the notification permission flow. */
@@ -90,8 +98,6 @@ class MainActivity : FragmentActivity() {
     /** Manages daily animated startup splash selection and isolated remote manifest sync. */
     @Inject
     lateinit var splashConfigRepository: SplashConfigRepository
-
-    private var streamControllerFuture: ListenableFuture<MediaController>? = null
 
     /** Full movie payload awaiting consumption by [AppNavigation]. */
     private var movieJsonToOpen by mutableStateOf<String?>(null)
@@ -155,38 +161,26 @@ class MainActivity : FragmentActivity() {
 
         enableEdgeToEdge()
         window.isNavigationBarContrastEnforced = false
-        setContent {
-            val themeMode by preferenceManager.themeFlow.collectAsStateWithLifecycle()
-            val isTv = isTvDevice()
 
-            LaunchedEffect(Unit) {
-                TorrentDownloadService.readyStreamEvents.collect { intent ->
-                    val isTvDevice = isTvDevice()
-                    val castEnabled = intent.getBooleanExtra(LocalPlayerActivity.EXTRA_CAST_ENABLED, false)
-                    if (isTvDevice || castEnabled) {
-                        val launchIntent = Intent(intent).apply {
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                TorrentDownloadService.pendingReadyStreamIntent.collect { intent ->
+                    if (intent != null && !LocalPlayerActivity.isPlayerActivityForeground()) {
+                        val consumed = TorrentDownloadService.consumePendingReadyStreamIntent()
+                        if (consumed != null) {
+                            val launchIntent = Intent(consumed).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                            }
+                            startActivity(launchIntent)
                         }
-                        startActivity(launchIntent)
-                    } else {
-                        MediaControllerHelper.releaseFuture(streamControllerFuture)
-                        val controllerFuture = MediaControllerHelper.buildControllerAsync(this@MainActivity)
-                        streamControllerFuture = controllerFuture
-                        controllerFuture.addListener({
-                            try {
-                                if (isFinishing || isDestroyed) return@addListener
-                                val controller = controllerFuture.get()
-                                if (!LocalPlayerActivity.isPlayerActivityForeground()) {
-                                    val mediaItem = PlayerIntentUtils.buildMediaItem(intent)
-                                    controller.setMediaItem(mediaItem)
-                                    controller.prepare()
-                                    controller.play()
-                                }
-                            } catch (_: Exception) {}
-                        }, ContextCompat.getMainExecutor(this@MainActivity))
                     }
                 }
             }
+        }
+
+        setContent {
+            val themeMode by preferenceManager.themeFlow.collectAsStateWithLifecycle()
+            val isTv = isTvDevice()
 
             val navigationContent: @Composable (Color) -> Unit = { appBackground ->
                 LaunchedEffect(isSplashActive, appBackground) {
@@ -258,6 +252,7 @@ class MainActivity : FragmentActivity() {
     /** Triggers a throttled watch-history delta sync and re-evaluates mandatory update state when returning to the foreground. */
     override fun onResume() {
         super.onResume()
+        resumedForeground = true
         canInstallUnknownApps = appUpdateRepository.canRequestPackageInstalls()
         val wasAwaitingPermission = awaitingInstallPermissionReturn
         awaitingInstallPermissionReturn = false
@@ -444,9 +439,13 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    override fun onPause() {
+        resumedForeground = false
+        super.onPause()
+    }
+
     override fun onDestroy() {
-        MediaControllerHelper.releaseFuture(streamControllerFuture)
-        streamControllerFuture = null
+        resumedForeground = false
         super.onDestroy()
     }
 }

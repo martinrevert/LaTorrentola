@@ -186,6 +186,8 @@ object TorrentCardStatusResolver {
                 effectiveState == TorrentDownloadService.STATE_BUFFERING ||
                 effectiveState == TorrentDownloadService.STATE_QUEUED) &&
                 numSeeds == 0 && numPeers == 0 -> TorrentTransferStatusKind.STALLED
+            effectiveState == TorrentDownloadService.STATE_READY &&
+                numSeeds == 0 && numPeers == 0 && speed == 0L -> TorrentTransferStatusKind.STALLED
             else -> TorrentTransferStatusKind.DOWNLOADING
         }
 

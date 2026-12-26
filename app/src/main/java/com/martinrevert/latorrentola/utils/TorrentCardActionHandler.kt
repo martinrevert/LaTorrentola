@@ -3,6 +3,7 @@ package com.martinrevert.latorrentola.utils
 import android.content.Context
 import android.content.Intent
 import android.util.Log
+import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import com.martinrevert.latorrentola.model.torrent.TorrentDownload
 import com.martinrevert.latorrentola.model.torrent.TorrentHandlingMode
@@ -43,7 +44,8 @@ data class TorrentCardVisualState(
     val progressPercent: Int = 0,
     val isDownloading: Boolean = false,
     val isPausedDownload: Boolean = false,
-    val isFailedDownload: Boolean = false
+    val isFailedDownload: Boolean = false,
+    val isStalled: Boolean = false
 )
 
 object TorrentCardActionHandler {
@@ -117,11 +119,10 @@ object TorrentCardActionHandler {
         val curMedia = mediaController?.currentMediaItem
         val curMediaId = curMedia?.mediaId.orEmpty()
         val curInfoHash = curMedia?.mediaMetadata?.extras?.getString(LocalPlayerActivity.EXTRA_INFO_HASH).orEmpty()
-        val isCurrentPlayerItem = releaseHash.isNotBlank() && (
-            (curInfoHash.isNotBlank() && curInfoHash.equals(releaseHash, ignoreCase = true)) ||
-            curMediaId.contains(releaseHash, ignoreCase = true)
-        )
-        val isMediaPlaying = isCurrentPlayerItem && (mediaController?.isPlaying == true)
+        val isRawCurrentPlayerItem = matchesCurrentPlayerHash(releaseHash, curInfoHash, curMediaId)
+        val isMediaPlaying = isRawCurrentPlayerItem && (mediaController?.isPlaying == true)
+        val isControllerIdleOrEnded = isControllerIdleOrEnded(isRawCurrentPlayerItem, isMediaPlaying, mediaController)
+        val isCurrentPlayerItem = isRawCurrentPlayerItem && (isMediaPlaying || !isControllerIdleOrEnded)
 
         val isDownloading = !isCompleted && !isPausedDownload && !isFailedDownload && (
             effectiveState == TorrentDownloadService.STATE_DOWNLOADING ||
@@ -147,17 +148,27 @@ object TorrentCardActionHandler {
             else -> TorrentCardAction.START_DOWNLOAD
         }
 
-        val seeds = if (isBufferActive && activeBuffer.numSeeds > 0) {
+        val seeds = if (isBufferActive && activeBuffer.numSeeds >= 0 &&
+            (activeBuffer.numSeeds > 0 || (download?.numSeeds ?: 0) == 0)
+        ) {
             activeBuffer.numSeeds
         } else {
             download?.numSeeds ?: releaseSeeds
         }
-        val peers = if (isBufferActive && activeBuffer.numPeers > 0) {
+        val peers = if (isBufferActive && activeBuffer.numPeers >= 0 &&
+            (activeBuffer.numPeers > 0 || (download?.numPeers ?: 0) == 0)
+        ) {
             activeBuffer.numPeers
         } else {
             download?.numPeers ?: releasePeers
         }
-        val speed = if (isBufferActive) activeBuffer.downloadSpeedBytes else 0L
+        val speed = if (isBufferActive) activeBuffer.downloadSpeedBytes.coerceAtLeast(0L) else 0L
+        val isStalled = isDownloading &&
+            !isCompleted &&
+            progressPercent < 100 &&
+            seeds == 0 &&
+            peers == 0 &&
+            speed <= 0L
         val hasLocalState = download != null || isBufferActive || isCurrentPlayerItem
         val isActive = isBufferActive || isCurrentlyDownloading || isCurrentPlayerItem
         val canDelete = hasLocalState
@@ -179,36 +190,73 @@ object TorrentCardActionHandler {
             progressPercent = progressPercent,
             isDownloading = isDownloading,
             isPausedDownload = isPausedDownload,
-            isFailedDownload = isFailedDownload
+            isFailedDownload = isFailedDownload,
+            isStalled = isStalled
         )
+    }
+
+    private fun matchesCurrentPlayerHash(
+        releaseHash: String,
+        curInfoHash: String,
+        curMediaId: String
+    ): Boolean {
+        if (releaseHash.isBlank()) return false
+        if (curInfoHash.isNotBlank()) {
+            return curInfoHash.equals(releaseHash, ignoreCase = true)
+        }
+        return curMediaId.contains(releaseHash, ignoreCase = true)
+    }
+
+    private fun isControllerIdleOrEnded(
+        isMatchingItem: Boolean,
+        isPlaying: Boolean,
+        mediaController: MediaController?
+    ): Boolean {
+        if (!isMatchingItem || isPlaying) return false
+        val playbackState = mediaController?.playbackState
+        return playbackState == Player.STATE_IDLE || playbackState == Player.STATE_ENDED
     }
 
     /**
      * Preempts any other active torrent transfer or player session before starting/resuming [releaseHash].
      */
-    private fun preemptOtherTransfersAndPlayback(
+    internal fun preemptOtherTransfersAndPlayback(
         context: Context,
         releaseHash: String,
         activeBuffer: TorrentBufferState?,
         mediaController: MediaController?
     ) {
+        val normalizedReleaseHash = releaseHash.trim().lowercase(Locale.ROOT)
         val curMedia = mediaController?.currentMediaItem
+        val curMediaId = curMedia?.mediaId.orEmpty()
         val curInfoHash = curMedia?.mediaMetadata?.extras?.getString(LocalPlayerActivity.EXTRA_INFO_HASH).orEmpty()
-        val isDifferentPlayer = curInfoHash.isNotBlank() && !curInfoHash.equals(releaseHash, ignoreCase = true)
+        val matchesReleaseHash = matchesCurrentPlayerHash(normalizedReleaseHash, curInfoHash, curMediaId)
+        val isDifferentPlayer = curMedia != null && !matchesReleaseHash
         if (isDifferentPlayer) {
             try {
-                mediaController?.stop()
-                mediaController?.clearMediaItems()
-                LocalPlayerActivity.finishBackgroundPlayer(exceptInfoHash = null)
+                mediaController.stop()
+                mediaController.clearMediaItems()
+                LocalPlayerActivity.finishBackgroundPlayer(exceptInfoHash = normalizedReleaseHash.ifBlank { null })
             } catch (e: Exception) {
                 Log.w(TAG, "Error stopping previous player on preemption", e)
+            }
+            if (curInfoHash.isNotBlank() && !curInfoHash.equals(normalizedReleaseHash, ignoreCase = true)) {
+                val stopStreamIntent = Intent(context, TorrentDownloadService::class.java).apply {
+                    action = TorrentDownloadService.ACTION_STOP_STREAM
+                    putExtra(TorrentDownloadService.EXTRA_INFO_HASH, curInfoHash.trim().lowercase(Locale.ROOT))
+                }
+                context.startService(stopStreamIntent)
             }
         }
 
         val isDifferentBuffer = activeBuffer != null &&
             activeBuffer.infoHash.isNotBlank() &&
-            !activeBuffer.infoHash.equals(releaseHash, ignoreCase = true)
-        if (isDifferentBuffer && activeBuffer.state != TorrentDownloadService.STATE_PAUSED) {
+            !activeBuffer.infoHash.equals(normalizedReleaseHash, ignoreCase = true)
+        if (isDifferentBuffer &&
+            activeBuffer.state != TorrentDownloadService.STATE_PAUSED &&
+            activeBuffer.state != TorrentDownloadService.STATE_COMPLETED &&
+            activeBuffer.state != TorrentDownloadService.STATE_FAILED
+        ) {
             val pausePrevIntent = Intent(context, TorrentDownloadService::class.java).apply {
                 action = TorrentDownloadService.ACTION_PAUSE
                 putExtra(TorrentDownloadService.EXTRA_INFO_HASH, activeBuffer.infoHash.trim().lowercase(Locale.ROOT))
@@ -239,12 +287,13 @@ object TorrentCardActionHandler {
         val curMedia = mediaController?.currentMediaItem
         val curMediaId = curMedia?.mediaId.orEmpty()
         val curInfoHash = curMedia?.mediaMetadata?.extras?.getString(LocalPlayerActivity.EXTRA_INFO_HASH).orEmpty()
-        val isCurrentPlayerItem = normalizedHash.isNotBlank() && (
-            (curInfoHash.isNotBlank() && curInfoHash.equals(normalizedHash, ignoreCase = true)) ||
-            curMediaId.contains(normalizedHash, ignoreCase = true)
-        )
+        val isRawCurrentPlayerItem = matchesCurrentPlayerHash(normalizedHash, curInfoHash, curMediaId)
+        val isMediaPlaying = isRawCurrentPlayerItem && (mediaController?.isPlaying == true)
+        val isControllerIdleOrEnded = isControllerIdleOrEnded(isRawCurrentPlayerItem, isMediaPlaying, mediaController)
+        val isCurrentPlayerItem = isRawCurrentPlayerItem && (isMediaPlaying || !isControllerIdleOrEnded)
 
         val readyIntent = TorrentDownloadService.getReadyPlayerIntent(normalizedHash)
+            ?.takeIf { TorrentDownloadService.isReadyStreamAlive(normalizedHash) }
         val completedFile = download?.takeIf { it.state == TorrentDownloadService.STATE_COMPLETED }
             ?.mediaPath?.let(::File)?.takeIf { it.isFile && it.canRead() }
 
@@ -275,7 +324,7 @@ object TorrentCardActionHandler {
                     if (movieId > 0) putExtra(LocalPlayerActivity.EXTRA_MOVIE_ID, movieId)
                     if (!imdbId.isNullOrBlank()) putExtra(LocalPlayerActivity.EXTRA_IMDB_ID, imdbId)
                     if (nextEpisodeInfo != null) putStringArrayListExtra(LocalPlayerActivity.EXTRA_NEXT_EPISODE_INFO, nextEpisodeInfo)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 }
                 context.startActivity(launchIntent)
             }
@@ -285,7 +334,7 @@ object TorrentCardActionHandler {
                 if (seriesId > 0 && seasonNumber >= 0) putExtra(LocalPlayerActivity.EXTRA_SEASON_NUMBER, seasonNumber)
                 if (!imdbId.isNullOrBlank()) putExtra(LocalPlayerActivity.EXTRA_IMDB_ID, imdbId)
                 if (nextEpisodeInfo != null) putStringArrayListExtra(LocalPlayerActivity.EXTRA_NEXT_EPISODE_INFO, nextEpisodeInfo)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             }
             context.startActivity(launchIntent)
         } else if (completedFile != null) {
@@ -302,7 +351,7 @@ object TorrentCardActionHandler {
                 val effectiveImdbId = imdbId?.takeIf { it.isNotBlank() } ?: download.imdbId
                 if (!effectiveImdbId.isNullOrBlank()) putExtra(LocalPlayerActivity.EXTRA_IMDB_ID, effectiveImdbId)
                 if (nextEpisodeInfo != null) putStringArrayListExtra(LocalPlayerActivity.EXTRA_NEXT_EPISODE_INFO, nextEpisodeInfo)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             }
             context.startActivity(launchIntent)
         } else {
@@ -418,6 +467,19 @@ object TorrentCardActionHandler {
             return false
         }
 
+        val storageFailure = TorrentLaunchHelper.validateLocalStorage(
+            context = context,
+            mode = torrentHandlingMode,
+            requiredSizeBytes = releaseSizeBytes
+        )
+        if (storageFailure != null) {
+            if (storageFailure is TorrentLaunchResult.InsufficientStorage) {
+                onInsufficientStorage?.invoke(storageFailure.availableBytes, storageFailure.requiredBytes)
+            }
+            return false
+        }
+        preemptOtherTransfersAndPlayback(context, normalizedHash, activeBuffer, mediaController)
+
         val magnetUri = releaseMagnetUri.ifBlank {
             TorrentLaunchHelper.buildMagnetUri(normalizedHash, releaseTitle)
         }
@@ -439,7 +501,6 @@ object TorrentCardActionHandler {
             )
         ) {
             TorrentLaunchResult.Started -> {
-                preemptOtherTransfersAndPlayback(context, normalizedHash, activeBuffer, mediaController)
                 onDownloadStarted?.invoke()
                 true
             }
@@ -562,6 +623,7 @@ object TorrentCardActionHandler {
         }
 
         if (visualState.isDownloading) {
+            preemptOtherTransfersAndPlayback(context, normalizedHash, activeBuffer, mediaController)
             val magnetUri = releaseMagnetUri.ifBlank {
                 download?.magnetUri.orEmpty().ifBlank {
                     TorrentLaunchHelper.buildMagnetUri(normalizedHash, releaseTitle)
@@ -585,6 +647,19 @@ object TorrentCardActionHandler {
             return true
         }
 
+        val storageFailure = TorrentLaunchHelper.validateLocalStorage(
+            context = context,
+            mode = torrentHandlingMode,
+            requiredSizeBytes = releaseSizeBytes
+        )
+        if (storageFailure != null) {
+            if (storageFailure is TorrentLaunchResult.InsufficientStorage) {
+                onInsufficientStorage?.invoke(storageFailure.availableBytes, storageFailure.requiredBytes)
+            }
+            return false
+        }
+        preemptOtherTransfersAndPlayback(context, normalizedHash, activeBuffer, mediaController)
+
         val magnetUri = releaseMagnetUri.ifBlank {
             TorrentLaunchHelper.buildMagnetUri(normalizedHash, releaseTitle)
         }
@@ -607,7 +682,6 @@ object TorrentCardActionHandler {
             )
         ) {
             TorrentLaunchResult.Started -> {
-                preemptOtherTransfersAndPlayback(context, normalizedHash, activeBuffer, mediaController)
                 onDownloadStarted?.invoke()
                 true
             }
@@ -657,11 +731,6 @@ object TorrentCardActionHandler {
             mediaController = mediaController
         )
 
-        // Preempt any other running torrent download or player if this action starts/resumes a different torrent
-        if (visualState.action in listOf(TorrentCardAction.START_DOWNLOAD, TorrentCardAction.RESUME_DOWNLOAD, TorrentCardAction.PLAY_MEDIA)) {
-            preemptOtherTransfersAndPlayback(context, normalizedHash, activeBuffer, mediaController)
-        }
-
         return when (visualState.action) {
             TorrentCardAction.PAUSE_DOWNLOAD -> {
                 val pauseIntent = Intent(context, TorrentDownloadService::class.java).apply {
@@ -672,6 +741,7 @@ object TorrentCardActionHandler {
                 false
             }
             TorrentCardAction.RESUME_DOWNLOAD -> {
+                preemptOtherTransfersAndPlayback(context, normalizedHash, activeBuffer, mediaController)
                 val resumeIntent = Intent(context, TorrentDownloadService::class.java).apply {
                     action = TorrentDownloadService.ACTION_RESUME
                     putExtra(TorrentDownloadService.EXTRA_INFO_HASH, normalizedHash)
@@ -680,6 +750,18 @@ object TorrentCardActionHandler {
                 false
             }
             TorrentCardAction.START_DOWNLOAD -> {
+                val storageFailure = TorrentLaunchHelper.validateLocalStorage(
+                    context = context,
+                    mode = torrentHandlingMode,
+                    requiredSizeBytes = releaseSizeBytes
+                )
+                if (storageFailure != null) {
+                    if (storageFailure is TorrentLaunchResult.InsufficientStorage) {
+                        onInsufficientStorage?.invoke(storageFailure.availableBytes, storageFailure.requiredBytes)
+                    }
+                    return false
+                }
+                preemptOtherTransfersAndPlayback(context, normalizedHash, activeBuffer, mediaController)
                 val magnetUri = releaseMagnetUri.ifBlank {
                     TorrentLaunchHelper.buildMagnetUri(normalizedHash, releaseTitle)
                 }
@@ -715,9 +797,10 @@ object TorrentCardActionHandler {
                 false
             }
             TorrentCardAction.PLAY_MEDIA -> {
+                preemptOtherTransfersAndPlayback(context, normalizedHash, activeBuffer, mediaController)
                 launchReadyOrCompletedPlayback(
                     context = context,
-                    releaseHash = releaseHash,
+                    releaseHash = normalizedHash,
                     releaseTitle = releaseTitle,
                     download = download,
                     mediaController = mediaController,
@@ -748,8 +831,7 @@ object TorrentCardActionHandler {
             val curMedia = mediaController?.currentMediaItem
             val curMediaId = curMedia?.mediaId.orEmpty()
             val curInfoHash = curMedia?.mediaMetadata?.extras?.getString(LocalPlayerActivity.EXTRA_INFO_HASH).orEmpty()
-            val isCurrentPlayerItem = (curInfoHash.isNotBlank() && curInfoHash.equals(normalizedHash, ignoreCase = true)) ||
-                curMediaId.contains(normalizedHash, ignoreCase = true)
+            val isCurrentPlayerItem = matchesCurrentPlayerHash(normalizedHash, curInfoHash, curMediaId)
 
             if (isCurrentPlayerItem) {
                 mediaController?.stop()

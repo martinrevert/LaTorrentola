@@ -339,4 +339,63 @@ class TorrentLaunchHelperTest {
             unmockkConstructor(Intent::class)
         }
     }
+
+    @Test
+    fun `validateLocalStorage returns null when storage is sufficient and skips check for EXTERNAL_CLIENT`() {
+        val context = mockk<Context>()
+        val filesDir = mockk<File>()
+        every { context.filesDir } returns filesDir
+        every { filesDir.absolutePath } returns "/mock/files/dir"
+
+        mockkConstructor(StatFs::class)
+        try {
+            every { anyConstructed<StatFs>().availableBytes } returns 2_000_000_000L
+            assertThat(
+                TorrentLaunchHelper.validateLocalStorage(
+                    context = context,
+                    mode = TorrentHandlingMode.LOCAL_PLAYBACK,
+                    requiredSizeBytes = 1_500_000_000L
+                )
+            ).isNull()
+
+            every { anyConstructed<StatFs>().availableBytes } returns 100_000L
+            assertThat(
+                TorrentLaunchHelper.validateLocalStorage(
+                    context = context,
+                    mode = TorrentHandlingMode.EXTERNAL_CLIENT,
+                    requiredSizeBytes = 2_000_000_000L
+                )
+            ).isNull()
+        } finally {
+            unmockkConstructor(StatFs::class)
+        }
+    }
+
+    @Test
+    fun `validateLocalStorage returns InsufficientStorage when free space is below required`() {
+        val context = mockk<Context>()
+        val filesDir = mockk<File>()
+        every { context.filesDir } returns filesDir
+        every { filesDir.absolutePath } returns "/mock/files/dir"
+
+        mockkConstructor(StatFs::class)
+        try {
+            every { anyConstructed<StatFs>().availableBytes } returns 800_000_000L
+
+            val result = TorrentLaunchHelper.validateLocalStorage(
+                context = context,
+                mode = TorrentHandlingMode.LOCAL_PLAYBACK,
+                requiredSizeBytes = 1_500_000_000L
+            )
+
+            assertThat(result).isEqualTo(
+                TorrentLaunchResult.InsufficientStorage(
+                    availableBytes = 800_000_000L,
+                    requiredBytes = 1_500_000_000L
+                )
+            )
+        } finally {
+            unmockkConstructor(StatFs::class)
+        }
+    }
 }

@@ -1,10 +1,13 @@
 package com.martinrevert.latorrentola.ui.player
 
+import android.content.Intent
 import android.net.Uri
+import android.os.Bundle
 import android.util.Log
 import android.view.Surface
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -15,6 +18,7 @@ import com.martinrevert.latorrentola.model.YTS.Movie
 import com.martinrevert.latorrentola.model.torrent.TorrentDownload
 import com.martinrevert.latorrentola.network.OpenSubtitleResult
 import com.martinrevert.latorrentola.service.TorrentDownloadService
+import com.martinrevert.latorrentola.service.VerifiedTorrentHttpServer
 import com.martinrevert.latorrentola.ui.components.isObsoleteSurfaceError
 import com.martinrevert.latorrentola.ui.components.isStuckPlayerError
 import com.martinrevert.latorrentola.ui.components.resolvePlaybackDecodingError
@@ -27,6 +31,7 @@ import io.mockk.verify
 import kotlinx.coroutines.Job
 import org.junit.Before
 import org.junit.Test
+import java.io.File
 
 class LocalPlayerActivityTest {
 
@@ -1381,6 +1386,236 @@ class LocalPlayerActivityTest {
                 completedFileReadable = false
             )
         ).isTrue()
+    }
+
+    @Test
+    fun `resolveIsNewMedia detects torrent switch even when canonical mediaId is identical`() {
+        fun fakeStreamItem(mediaId: String, uriString: String, extraHash: String? = null): MediaItem {
+            val extras = mockk<android.os.Bundle>(relaxed = true)
+            every { extras.getString(LocalPlayerActivity.EXTRA_INFO_HASH) } returns extraHash
+            every { extras.getString(LocalPlayerActivity.EXTRA_STREAM_URL) } returns uriString
+            val metadata = androidx.media3.common.MediaMetadata.Builder()
+                .setExtras(extras)
+                .build()
+            val uri = mockk<Uri>(relaxed = true)
+            every { uri.toString() } returns uriString
+            return MediaItem.Builder()
+                .setMediaId(mediaId)
+                .setUri(uri)
+                .setMediaMetadata(metadata)
+                .build()
+        }
+
+        val itemA = fakeStreamItem(
+            mediaId = "tt0944947_s1_e2",
+            uriString = "http://127.0.0.1:41001/stream?token=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        )
+        val itemB = fakeStreamItem(
+            mediaId = "tt0944947_s1_e2",
+            uriString = "http://127.0.0.1:41002/stream?token=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        )
+        // Different infoHash extracted from URI with identical mediaId -> MUST be new media
+        assertThat(LocalPlayerActivity.resolveIsNewMedia(itemA, itemB)).isTrue()
+
+        // Different EXTRA_INFO_HASH with identical mediaId -> MUST be new media
+        val itemAExtra = fakeStreamItem("tt0111161", "file:///a.mp4", extraHash = "hash_a")
+        val itemBExtra = fakeStreamItem("tt0111161", "file:///b.mp4", extraHash = "hash_b")
+        assertThat(LocalPlayerActivity.resolveIsNewMedia(itemAExtra, itemBExtra)).isTrue()
+
+        // Same infoHash (case-insensitive) and same mediaId -> NOT new media
+        val itemASameHash = fakeStreamItem(
+            mediaId = "tt0944947_s1_e2",
+            uriString = "http://127.0.0.1:41009/stream?token=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        )
+        assertThat(LocalPlayerActivity.resolveIsNewMedia(itemA, itemASameHash)).isFalse()
+
+        // Switching from NAS/local (no hash) to torrent (with hash) on same canonical mediaId -> MUST be new media
+        val nasItem = fakeStreamItem(
+            mediaId = "tt0944947_s1_e2",
+            uriString = "remote://nas/show_s01e02.mkv"
+        )
+        assertThat(LocalPlayerActivity.resolveIsNewMedia(nasItem, itemB)).isTrue()
+    }
+
+    @Test
+    fun `shouldAutoResumeExistingController resumes on TV and Cast when paused`() {
+        val localType = androidx.media3.common.DeviceInfo.PLAYBACK_TYPE_LOCAL
+        val remoteType = androidx.media3.common.DeviceInfo.PLAYBACK_TYPE_REMOTE
+
+        assertThat(
+            LocalPlayerActivity.shouldAutoResumeExistingController(
+                isTv = true,
+                castEnabledExtra = false,
+                playbackType = localType,
+                isPlaying = false
+            )
+        ).isTrue()
+
+        assertThat(
+            LocalPlayerActivity.shouldAutoResumeExistingController(
+                isTv = false,
+                castEnabledExtra = true,
+                playbackType = localType,
+                isPlaying = false
+            )
+        ).isTrue()
+
+        assertThat(
+            LocalPlayerActivity.shouldAutoResumeExistingController(
+                isTv = false,
+                castEnabledExtra = false,
+                playbackType = remoteType,
+                isPlaying = false
+            )
+        ).isTrue()
+
+        assertThat(
+            LocalPlayerActivity.shouldAutoResumeExistingController(
+                isTv = false,
+                castEnabledExtra = false,
+                playbackType = localType,
+                isPlaying = false
+            )
+        ).isFalse()
+
+        assertThat(
+            LocalPlayerActivity.shouldAutoResumeExistingController(
+                isTv = false,
+                castEnabledExtra = true,
+                playbackType = remoteType,
+                isPlaying = true
+            )
+        ).isFalse()
+    }
+
+    @Test
+    fun `isReadyStreamIntentUsable requires both readyPlayerIntent and live stream server`() {
+        val hash = "0123456789abcdef0123456789abcdef01234567"
+        val tempFile = File.createTempFile("next_ep_ready_", ".mp4").apply {
+            writeBytes(ByteArray(256) { 3 })
+            deleteOnExit()
+        }
+        val server = VerifiedTorrentHttpServer(
+            mediaFile = tempFile,
+            expectedLength = 256L,
+            accessToken = hash,
+            isRangeVerified = { _, _ -> true }
+        )
+        try {
+            server.startServer()
+            TorrentDownloadService.registerTestReadyPlayerIntent(hash, mockk<Intent>(relaxed = true))
+            TorrentDownloadService.registerTestStreamServer(hash, server)
+
+            assertThat(isReadyStreamIntentUsable(hash)).isTrue()
+
+            // Stop the server while readyIntent remains registered: must NOT treat stale intent as usable
+            server.stop()
+            assertThat(isReadyStreamIntentUsable(hash)).isFalse()
+
+            val readyDownload = TorrentDownload(
+                infoHash = hash,
+                magnetUri = "magnet:?xt=urn:btih:$hash",
+                title = "Show S01E02",
+                state = TorrentDownloadService.STATE_READY,
+                progressPercent = 25,
+                mediaPath = tempFile.absolutePath,
+                castWhenReady = false,
+                updatedAtMillis = 1000L
+            )
+            assertThat(
+                isNextEpisodeAlreadyReady(
+                    isCurrentItem = false,
+                    matchingDownload = readyDownload,
+                    readyIntentPresent = isReadyStreamIntentUsable(hash),
+                    completedFileReadable = false
+                )
+            ).isFalse()
+        } finally {
+            server.stop()
+            tempFile.delete()
+            TorrentDownloadService.clearTestStreamTracking()
+        }
+    }
+
+    @Test
+    fun `resolveIsNewMedia treats two distinct files with blank mediaId as new media`() {
+        fun fakeLocalItem(uriString: String): MediaItem {
+            val uri = mockk<Uri>(relaxed = true)
+            every { uri.toString() } returns uriString
+            return MediaItem.Builder()
+                .setMediaId("")
+                .setUri(uri)
+                .build()
+        }
+
+        val fileA = fakeLocalItem("remote://nas/movie_a.mkv")
+        val fileB = fakeLocalItem("remote://nas/movie_b.mkv")
+
+        assertThat(LocalPlayerActivity.resolveIsNewMedia(fileA, fileB)).isTrue()
+        assertThat(LocalPlayerActivity.resolveIsNewMedia(fileA, fileA)).isFalse()
+    }
+
+    @Test
+    fun `shouldUsePipFastPath bypasses idle ended and new media while permitting matching ready playback`() {
+        fun fakeItem(mediaId: String, hash: String): MediaItem {
+            val extras = mockk<Bundle>(relaxed = true)
+            every { extras.getString(LocalPlayerActivity.EXTRA_INFO_HASH) } returns hash
+            val metadata = MediaMetadata.Builder()
+                .setExtras(extras)
+                .build()
+            return MediaItem.Builder()
+                .setMediaId(mediaId)
+                .setMediaMetadata(metadata)
+                .build()
+        }
+
+        val itemA = fakeItem("tt0944947_s1_e2", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        val itemB = fakeItem("tt0944947_s1_e2", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+
+        assertThat(
+            LocalPlayerActivity.shouldUsePipFastPath(
+                isFromPip = true,
+                activeItem = itemA,
+                newItem = itemA,
+                playbackState = Player.STATE_READY
+            )
+        ).isTrue()
+
+        assertThat(
+            LocalPlayerActivity.shouldUsePipFastPath(
+                isFromPip = true,
+                activeItem = itemA,
+                newItem = itemA,
+                playbackState = Player.STATE_IDLE
+            )
+        ).isFalse()
+
+        assertThat(
+            LocalPlayerActivity.shouldUsePipFastPath(
+                isFromPip = true,
+                activeItem = itemA,
+                newItem = itemA,
+                playbackState = Player.STATE_ENDED
+            )
+        ).isFalse()
+
+        assertThat(
+            LocalPlayerActivity.shouldUsePipFastPath(
+                isFromPip = true,
+                activeItem = itemA,
+                newItem = itemB,
+                playbackState = Player.STATE_READY
+            )
+        ).isFalse()
+
+        assertThat(
+            LocalPlayerActivity.shouldUsePipFastPath(
+                isFromPip = false,
+                activeItem = itemA,
+                newItem = itemA,
+                playbackState = Player.STATE_READY
+            )
+        ).isFalse()
     }
 }
 

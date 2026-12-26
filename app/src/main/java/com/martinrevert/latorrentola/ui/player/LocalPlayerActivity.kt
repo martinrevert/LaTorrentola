@@ -339,6 +339,11 @@ internal fun safeGetCastContext(context: Context): CastContext? {
     }
 }
 
+internal fun isReadyStreamIntentUsable(infoHash: String): Boolean =
+    infoHash.isNotBlank() &&
+        TorrentDownloadService.getReadyPlayerIntent(infoHash) != null &&
+        TorrentDownloadService.isReadyStreamAlive(infoHash)
+
 internal fun isNextEpisodeAlreadyReady(
     isCurrentItem: Boolean,
     matchingDownload: TorrentDownload?,
@@ -672,6 +677,7 @@ class LocalPlayerActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        TorrentDownloadService.clearPendingReadyStreamIntent()
         hasClearedVideoSurfaceForExit = false
         activeActivityRef = java.lang.ref.WeakReference(this)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -1285,8 +1291,7 @@ class LocalPlayerActivity : FragmentActivity() {
                                     }
                                     val completedFileReadable = matchingDownload?.mediaPath?.let(::File)
                                         ?.takeIf { it.isFile && it.canRead() } != null
-                                    val readyIntentPresent = torrent.hash.isNotBlank() &&
-                                        TorrentDownloadService.getReadyPlayerIntent(torrent.hash) != null
+                                    val readyIntentPresent = isReadyStreamIntentUsable(torrent.hash)
                                     val isAlreadyReady = isNextEpisodeAlreadyReady(
                                         isCurrentItem = isCurrentItem,
                                         matchingDownload = matchingDownload,
@@ -1408,6 +1413,7 @@ class LocalPlayerActivity : FragmentActivity() {
             Log.i(TAG, "Ignoring onNewIntent: activity is finishing or destroyed")
             return
         }
+        TorrentDownloadService.clearPendingReadyStreamIntent()
         deleteMediaJob?.cancel()
         deleteMediaJob = null
         isDeletingMedia = false
@@ -1924,18 +1930,25 @@ class LocalPlayerActivity : FragmentActivity() {
             Log.i(TAG, "setupControllerMedia: activeItem=${activeItem?.mediaId}, newItem=${newItem?.mediaId}, isFromPip=$isFromPip, isPlaying=${controller.isPlaying}, playWhenReady=${controller.playWhenReady}, state=${controller.playbackState}")
 
             // Fast-path for PIP expansion: zero interruption to active PlaybackService playback
-            if (isFromPip && activeItem != null) {
-                currentMediaItem = activeItem
-                val titleFromMetadata = activeItem.mediaMetadata.title?.toString()
+            if (shouldUsePipFastPath(
+                    isFromPip = isFromPip,
+                    activeItem = activeItem,
+                    newItem = newItem,
+                    playbackState = controller.playbackState
+                )
+            ) {
+                val pipActiveItem = activeItem!!
+                currentMediaItem = pipActiveItem
+                val titleFromMetadata = pipActiveItem.mediaMetadata.title?.toString()
                 if (!titleFromMetadata.isNullOrBlank() && mediaTitle.isBlank()) {
                     mediaTitle = titleFromMetadata
                 }
-                val artworkUri = activeItem.mediaMetadata.artworkUri?.toString()
+                val artworkUri = pipActiveItem.mediaMetadata.artworkUri?.toString()
                 if (!artworkUri.isNullOrBlank() && posterUrl.isNullOrBlank()) {
                     posterUrl = artworkUri
                 }
                 if (currentSeasonNumber <= 0 || currentEpisodeNumber <= 0) {
-                    val (s, e) = extractSeasonAndEpisode(mediaTitle, activeItem.mediaId)
+                    val (s, e) = extractSeasonAndEpisode(mediaTitle, pipActiveItem.mediaId)
                     if (currentSeasonNumber <= 0 && s > 0) currentSeasonNumber = s
                     if (currentEpisodeNumber <= 0 && e > 0) currentEpisodeNumber = e
                 }
@@ -1959,6 +1972,15 @@ class LocalPlayerActivity : FragmentActivity() {
                             }
                         }
                     }
+                }
+                if (shouldAutoResumeExistingController(
+                        isTv = isTvDevice(),
+                        castEnabledExtra = intent.getBooleanExtra(EXTRA_CAST_ENABLED, false),
+                        playbackType = controller.deviceInfo.playbackType,
+                        isPlaying = controller.isPlaying
+                    )
+                ) {
+                    controller.play()
                 }
                 startProgressTicker(controller)
                 updateCachedAudioTracks(controller.currentTracks)
@@ -2015,14 +2037,7 @@ class LocalPlayerActivity : FragmentActivity() {
             val uriChanged = (activeUri != null && newUri != null && activeUri != newUri) ||
                 (!activeExtraUrl.isNullOrBlank() && !newExtraUrl.isNullOrBlank() && activeExtraUrl != newExtraUrl)
 
-            val isNewMedia = when {
-                activeItem == null -> true
-                newItem == null -> false
-                activeItem.mediaId == newItem.mediaId -> false
-                activeUri != null && newUri != null && activeUri == newUri -> false
-                !activeExtraUrl.isNullOrBlank() && !newExtraUrl.isNullOrBlank() && activeExtraUrl == newExtraUrl -> false
-                else -> true
-            }
+            val isNewMedia = resolveIsNewMedia(activeItem = activeItem, newItem = newItem)
             if (isNewMedia) {
                 lastKnownPlaybackPositionMs = 0L
                 nextEpisodeTriggered = false
@@ -2252,7 +2267,13 @@ class LocalPlayerActivity : FragmentActivity() {
                         }
                     }
                 }
-                if (isTvDevice() && !controller.isPlaying) {
+                if (shouldAutoResumeExistingController(
+                        isTv = isTvDevice(),
+                        castEnabledExtra = intent.getBooleanExtra(EXTRA_CAST_ENABLED, false),
+                        playbackType = controller.deviceInfo.playbackType,
+                        isPlaying = controller.isPlaying
+                    )
+                ) {
                     controller.play()
                 }
                 startProgressTicker(controller)
@@ -3623,17 +3644,8 @@ class LocalPlayerActivity : FragmentActivity() {
         Log.i(TAG, "Attached subtitle: ${subtitle.file.name}, lang: ${subtitle.language}")
     }
 
-    private fun extractInfoHash(vararg candidates: String?): String {
-        val hashPattern = Regex("(?i)[a-f0-9]{40}")
-        for (candidate in candidates) {
-            if (candidate.isNullOrBlank()) continue
-            val match = hashPattern.find(candidate)
-            if (match != null) {
-                return match.value.lowercase(Locale.ROOT)
-            }
-        }
-        return ""
-    }
+    private fun extractInfoHash(vararg candidates: String?): String =
+        Companion.extractInfoHash(*candidates)
 
     override fun onStart() {
         super.onStart()
@@ -4066,6 +4078,80 @@ class LocalPlayerActivity : FragmentActivity() {
         /** Maximum automatic recoveries for an obsolete-surface MediaCodec failure before showing the dialog. */
         internal const val MAX_SURFACE_RECOVERY_ATTEMPTS = 2
         private const val SURFACE_RECOVERY_WINDOW_MS = 30_000L
+        private val INFO_HASH_REGEX = Regex("(?i)[a-f0-9]{40}")
+
+        @VisibleForTesting
+        internal fun extractInfoHash(vararg candidates: String?): String {
+            for (candidate in candidates) {
+                if (candidate.isNullOrBlank()) continue
+                val match = INFO_HASH_REGEX.find(candidate)
+                if (match != null) {
+                    return match.value.lowercase(Locale.ROOT)
+                }
+            }
+            return ""
+        }
+
+        @VisibleForTesting
+        internal fun resolveIsNewMedia(
+            activeItem: MediaItem?,
+            newItem: MediaItem?
+        ): Boolean {
+            if (activeItem == null) return true
+            if (newItem == null) return false
+
+            val activeUri = activeItem.localConfiguration?.uri
+            val newUri = newItem.localConfiguration?.uri
+            val activeExtraUrl = activeItem.mediaMetadata.extras?.getString(EXTRA_STREAM_URL)
+            val newExtraUrl = newItem.mediaMetadata.extras?.getString(EXTRA_STREAM_URL)
+
+            val activeHash = activeItem.mediaMetadata.extras?.getString(EXTRA_INFO_HASH)
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?: extractInfoHash(activeUri?.toString(), activeExtraUrl, activeItem.mediaId)
+            val newHash = newItem.mediaMetadata.extras?.getString(EXTRA_INFO_HASH)
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?: extractInfoHash(newUri?.toString(), newExtraUrl, newItem.mediaId)
+
+            if (activeHash.isNotBlank() && newHash.isNotBlank() && !activeHash.equals(newHash, ignoreCase = true)) {
+                return true
+            }
+            if (activeHash.isNotBlank() != newHash.isNotBlank()) {
+                return true
+            }
+
+            return when {
+                activeItem.mediaId.isNotBlank() && activeItem.mediaId == newItem.mediaId -> false
+                activeUri != null && newUri != null && activeUri == newUri -> false
+                !activeExtraUrl.isNullOrBlank() && !newExtraUrl.isNullOrBlank() && activeExtraUrl == newExtraUrl -> false
+                else -> true
+            }
+        }
+
+        @VisibleForTesting
+        internal fun shouldUsePipFastPath(
+            isFromPip: Boolean,
+            activeItem: MediaItem?,
+            newItem: MediaItem?,
+            playbackState: Int
+        ): Boolean {
+            if (!isFromPip || activeItem == null) return false
+            if (playbackState == Player.STATE_IDLE || playbackState == Player.STATE_ENDED) return false
+            if (newItem != null && resolveIsNewMedia(activeItem = activeItem, newItem = newItem)) return false
+            return true
+        }
+
+        @VisibleForTesting
+        internal fun shouldAutoResumeExistingController(
+            isTv: Boolean,
+            castEnabledExtra: Boolean,
+            playbackType: Int,
+            isPlaying: Boolean
+        ): Boolean {
+            val isCastingIntentOrRemote = castEnabledExtra || playbackType == DeviceInfo.PLAYBACK_TYPE_REMOTE
+            return (isTv || isCastingIntentOrRemote) && !isPlaying
+        }
 
         @VisibleForTesting
         internal fun nextSurfaceRecoveryAttempt(

@@ -3,11 +3,30 @@ package com.martinrevert.latorrentola.service
 import android.content.Intent
 import android.util.Log
 import com.google.common.truth.Truth.assertThat
+import com.martinrevert.latorrentola.MainActivity
+import com.martinrevert.latorrentola.database.TorrentDownloadDao
 import com.martinrevert.latorrentola.model.torrent.TorrentDownload
 import com.martinrevert.latorrentola.service.streaming.VerifiedPieceTracker
+import com.martinrevert.latorrentola.ui.player.LocalPlayerActivity
+import io.mockk.Runs
+import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.every
+import io.mockk.just
+import io.mockk.mockk
+import io.mockk.mockkConstructor
 import io.mockk.mockkStatic
+import io.mockk.slot
+import io.mockk.spyk
+import io.mockk.unmockkConstructor
 import io.mockk.unmockkStatic
+import io.mockk.verify
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Rule
 import org.junit.Test
@@ -121,6 +140,9 @@ class TorrentDownloadServiceTest {
     @After
     fun tearDown() {
         TorrentDownloadService.clearTestStreamTracking()
+        TorrentDownloadService.updateBufferState(null)
+        LocalPlayerActivity.isPlayerForeground = false
+        MainActivity.setResumedForegroundForTesting(false)
         unmockkStatic(Log::class)
     }
 
@@ -232,5 +254,365 @@ class TorrentDownloadServiceTest {
         TorrentDownloadService.clearTestStreamTracking()
         assertThat(TorrentDownloadService.queryStreamProgressSnapshot(hash, 0.0f)).isNull()
         assertThat(TorrentDownloadService.queryActiveServerProgress(hash)).isNull()
+    }
+
+    @Test
+    fun `isReadyStreamAlive verifies both server liveness and non-empty file availability`() {
+        mockkStatic(Log::class)
+        every { Log.d(any(), any()) } returns 0
+        every { Log.i(any(), any()) } returns 0
+        every { Log.w(any(), any<String>()) } returns 0
+
+        val hash = "0123456789ABCDEF0123456789ABCDEF01234567"
+        assertThat(TorrentDownloadService.isReadyStreamAlive(hash)).isFalse()
+
+        val file = tempFolder.newFile("ready_movie.mp4")
+        file.writeBytes(ByteArray(512) { 7 })
+        val server = VerifiedTorrentHttpServer(
+            mediaFile = file,
+            expectedLength = 512L,
+            accessToken = hash.lowercase(),
+            isRangeVerified = { _, _ -> true }
+        )
+        server.startServer()
+        TorrentDownloadService.registerTestStreamServer(hash, server)
+
+        assertThat(TorrentDownloadService.isReadyStreamAlive(hash)).isTrue()
+        assertThat(TorrentDownloadService.isReadyStreamAlive("  ${hash.lowercase()}  ")).isTrue()
+
+        file.delete()
+        assertThat(TorrentDownloadService.isReadyStreamAlive(hash)).isFalse()
+
+        server.stop()
+        assertThat(TorrentDownloadService.isReadyStreamAlive(hash)).isFalse()
+    }
+
+    @Test
+    fun `clearOtherStreamEntries stops and clears other hashes across all stream maps while preserving target`() {
+        mockkStatic(Log::class)
+        every { Log.d(any(), any()) } returns 0
+        every { Log.i(any(), any()) } returns 0
+        every { Log.w(any(), any<String>()) } returns 0
+
+        val hashA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        val hashB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+        val fileA = tempFolder.newFile("movieA.mp4").apply { writeBytes(ByteArray(128) { 1 }) }
+        val fileB = tempFolder.newFile("movieB.mp4").apply { writeBytes(ByteArray(128) { 2 }) }
+        val serverA = VerifiedTorrentHttpServer(
+            mediaFile = fileA,
+            expectedLength = 128L,
+            accessToken = hashA,
+            isRangeVerified = { _, _ -> true }
+        ).apply { startServer() }
+        val serverB = VerifiedTorrentHttpServer(
+            mediaFile = fileB,
+            expectedLength = 128L,
+            accessToken = hashB,
+            isRangeVerified = { _, _ -> true }
+        ).apply { startServer() }
+
+        TorrentDownloadService.registerTestStreamServer(hashA, serverA)
+        TorrentDownloadService.registerTestStreamServer(hashB, serverB)
+        TorrentDownloadService.registerTestReadyPlayerIntent(hashA, Intent())
+        TorrentDownloadService.registerTestReadyPlayerIntent(hashB, Intent())
+        TorrentDownloadService.registerTestStreamSource(
+            hashA, VerifiedPieceTracker(2, 0L, 64), 0L, 128L, 64, 0, 1
+        )
+        TorrentDownloadService.registerTestStreamSource(
+            hashB, VerifiedPieceTracker(2, 0L, 64), 0L, 128L, 64, 0, 1
+        )
+        TorrentDownloadService.registerTestOpenWhenReadyHash(hashA)
+        TorrentDownloadService.registerTestOpenWhenReadyHash(hashB)
+
+        TorrentDownloadService.clearOtherStreamEntries(exceptInfoHash = hashB.uppercase())
+
+        assertThat(serverA.isAlive()).isFalse()
+        assertThat(serverB.isAlive()).isTrue()
+        assertThat(TorrentDownloadService.getReadyPlayerIntent(hashA)).isNull()
+        assertThat(TorrentDownloadService.getReadyPlayerIntent(hashB)).isNotNull()
+        assertThat(TorrentDownloadService.queryStreamProgressSnapshot(hashA, 0f)).isNull()
+        assertThat(TorrentDownloadService.queryStreamProgressSnapshot(hashB, 0f)).isNotNull()
+        assertThat(TorrentDownloadService.isTestOpenWhenReadyHash(hashA)).isFalse()
+        assertThat(TorrentDownloadService.isTestOpenWhenReadyHash(hashB)).isTrue()
+    }
+
+    @Test
+    fun `pendingReadyStreamIntent supports atomic consume-once and clear`() {
+        TorrentDownloadService.clearTestStreamTracking()
+        val intent = io.mockk.mockk<Intent>(relaxed = true)
+        assertThat(TorrentDownloadService.pendingReadyStreamIntent.value).isNull()
+        assertThat(TorrentDownloadService.consumePendingReadyStreamIntent()).isNull()
+
+        TorrentDownloadService.setPendingReadyStreamIntentForTesting(intent)
+        assertThat(TorrentDownloadService.pendingReadyStreamIntent.value).isSameInstanceAs(intent)
+
+        // First consume returns intent and atomically clears it
+        assertThat(TorrentDownloadService.consumePendingReadyStreamIntent()).isSameInstanceAs(intent)
+        assertThat(TorrentDownloadService.pendingReadyStreamIntent.value).isNull()
+        assertThat(TorrentDownloadService.consumePendingReadyStreamIntent()).isNull()
+
+        // Clear idempotency
+        TorrentDownloadService.setPendingReadyStreamIntentForTesting(intent)
+        TorrentDownloadService.clearPendingReadyStreamIntent()
+        assertThat(TorrentDownloadService.pendingReadyStreamIntent.value).isNull()
+    }
+
+    @Test
+    fun `MainActivity isResumedForeground tracks foreground state cleanly`() {
+        com.martinrevert.latorrentola.MainActivity.setResumedForegroundForTesting(false)
+        assertThat(com.martinrevert.latorrentola.MainActivity.isResumedForeground()).isFalse()
+
+        com.martinrevert.latorrentola.MainActivity.setResumedForegroundForTesting(true)
+        assertThat(com.martinrevert.latorrentola.MainActivity.isResumedForeground()).isTrue()
+
+        com.martinrevert.latorrentola.MainActivity.setResumedForegroundForTesting(false)
+        assertThat(com.martinrevert.latorrentola.MainActivity.isResumedForeground()).isFalse()
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `ACTION_PAUSE for non-active torrent invokes stopSelf when canStopSelf is true`() {
+        mockkStatic(Log::class)
+        every { Log.d(any(), any()) } returns 0
+        every { Log.i(any(), any()) } returns 0
+        every { Log.w(any(), any<String>()) } returns 0
+
+        val testDispatcher = UnconfinedTestDispatcher()
+        Dispatchers.setMain(testDispatcher)
+        try {
+            val service = spyk(TorrentDownloadService())
+            val dao = mockk<TorrentDownloadDao>(relaxed = true)
+            coEvery { dao.get(any()) } returns null
+            service.torrentDownloadDao = dao
+            every { service.requestStopSelf(any()) } just Runs
+
+            val pauseIntent = mockk<Intent>(relaxed = true)
+            every { pauseIntent.action } returns TorrentDownloadService.ACTION_PAUSE
+            every { pauseIntent.getStringExtra(TorrentDownloadService.EXTRA_INFO_HASH) } returns "non_active_hash"
+
+            service.onStartCommand(pauseIntent, 0, 42)
+
+            verify(timeout = 3000, exactly = 1) { service.requestStopSelf(42) }
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `dispatchReadyStreamLaunch retains pendingReadyStreamIntent as BAL fallback when MainActivity is not resumed`() = runTest {
+        mockkStatic(Log::class)
+        every { Log.d(any(), any()) } returns 0
+        every { Log.i(any(), any()) } returns 0
+        every { Log.w(any(), any<String>()) } returns 0
+
+        val testDispatcher = UnconfinedTestDispatcher(testScheduler)
+        Dispatchers.setMain(testDispatcher)
+        try {
+            val service = spyk(TorrentDownloadService())
+            every { service.startActivity(any()) } just Runs
+            LocalPlayerActivity.isPlayerForeground = false
+            MainActivity.setResumedForegroundForTesting(false)
+
+            val playerIntent = mockk<Intent>(relaxed = true)
+
+            service.dispatchReadyStreamLaunch(playerIntent)
+
+            // Retains pending intent in case Android 10+ BAL silently blocks startActivity
+            assertThat(TorrentDownloadService.pendingReadyStreamIntent.value).isNotNull()
+            verify(exactly = 1) { service.startActivity(any()) }
+
+            // LocalPlayerActivity.onCreate/onNewIntent clears it idempotently once launched
+            TorrentDownloadService.clearPendingReadyStreamIntent()
+            assertThat(TorrentDownloadService.pendingReadyStreamIntent.value).isNull()
+
+            // When MainActivity IS resumed in foreground, queue in pendingReadyStreamIntent without startActivity
+            MainActivity.setResumedForegroundForTesting(true)
+            service.dispatchReadyStreamLaunch(playerIntent)
+
+            assertThat(TorrentDownloadService.pendingReadyStreamIntent.value).isNotNull()
+            verify(exactly = 1) { service.startActivity(any()) }
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `ACTION_PLAY_STREAM with missing Room record does not leak openWhenReadyHashes and calls stopSelf`() {
+        mockkStatic(Log::class)
+        every { Log.d(any(), any()) } returns 0
+        every { Log.i(any(), any()) } returns 0
+        every { Log.w(any(), any<String>()) } returns 0
+
+        val testDispatcher = UnconfinedTestDispatcher()
+        Dispatchers.setMain(testDispatcher)
+        try {
+            val service = spyk(TorrentDownloadService())
+            val dao = mockk<TorrentDownloadDao>(relaxed = true)
+            coEvery { dao.get(any()) } returns null
+            service.torrentDownloadDao = dao
+            every { service.requestStopSelf(any()) } just Runs
+
+            val missingHash = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+            val playIntent = mockk<Intent>(relaxed = true)
+            every { playIntent.action } returns TorrentDownloadService.ACTION_PLAY_STREAM
+            every { playIntent.getStringExtra(TorrentDownloadService.EXTRA_INFO_HASH) } returns missingHash
+            every { playIntent.getBooleanExtra(TorrentDownloadService.EXTRA_CAST_WHEN_READY, false) } returns false
+            every { playIntent.getStringExtra(TorrentDownloadService.EXTRA_POSTER_URL) } returns null
+            every { playIntent.getStringExtra(TorrentDownloadService.EXTRA_IMDB_ID) } returns null
+            every { playIntent.getStringArrayListExtra(TorrentDownloadService.EXTRA_NEXT_EPISODE_INFO) } returns null
+            every { playIntent.getIntExtra(any(), any()) } returns 0
+
+            service.onStartCommand(playIntent, 0, 77)
+
+            verify(timeout = 3000, exactly = 1) { service.requestStopSelf(77) }
+            assertThat(TorrentDownloadService.isTestOpenWhenReadyHash(missingHash)).isFalse()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `ACTION_RESUME with missing Room record stops idle service after pendingAsyncCommands completes`() {
+        mockkStatic(Log::class)
+        every { Log.d(any(), any()) } returns 0
+        every { Log.i(any(), any()) } returns 0
+        every { Log.w(any(), any<String>()) } returns 0
+
+        val testDispatcher = UnconfinedTestDispatcher()
+        Dispatchers.setMain(testDispatcher)
+        try {
+            val service = spyk(TorrentDownloadService())
+            val dao = mockk<TorrentDownloadDao>(relaxed = true)
+            coEvery { dao.get(any()) } returns null
+            service.torrentDownloadDao = dao
+            every { service.requestStopSelf(any()) } just Runs
+
+            val resumeIntent = mockk<Intent>(relaxed = true)
+            every { resumeIntent.action } returns TorrentDownloadService.ACTION_RESUME
+            every { resumeIntent.getStringExtra(TorrentDownloadService.EXTRA_INFO_HASH) } returns "missing_resume_hash"
+            every { resumeIntent.getBooleanExtra(TorrentDownloadService.EXTRA_AUTO_OPEN_PLAYER, false) } returns false
+            every { resumeIntent.hasExtra(TorrentDownloadService.EXTRA_CAST_WHEN_READY) } returns false
+
+            service.onStartCommand(resumeIntent, 0, 88)
+
+            verify(timeout = 3000, exactly = 1) { service.requestStopSelf(88) }
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `ACTION_PAUSE does not downgrade STATE_FAILED torrent to STATE_PAUSED`() {
+        mockkStatic(Log::class)
+        every { Log.d(any(), any()) } returns 0
+        every { Log.i(any(), any()) } returns 0
+        every { Log.w(any(), any<String>()) } returns 0
+
+        val testDispatcher = UnconfinedTestDispatcher()
+        Dispatchers.setMain(testDispatcher)
+        try {
+            val hash = "ffffffffffffffffffffffffffffffffffffffff"
+            val failedDownload = TorrentDownload(
+                infoHash = hash,
+                magnetUri = "magnet:?xt=urn:btih:$hash",
+                title = "Failed Movie",
+                state = TorrentDownloadService.STATE_FAILED,
+                progressPercent = 12,
+                mediaPath = null,
+                castWhenReady = false,
+                updatedAtMillis = 1_000L
+            )
+            val service = spyk(TorrentDownloadService())
+            val dao = mockk<TorrentDownloadDao>(relaxed = true)
+            coEvery { dao.get(hash) } returns failedDownload
+            service.torrentDownloadDao = dao
+            every { service.requestStopSelf(any()) } just Runs
+
+            val pauseIntent = mockk<Intent>(relaxed = true)
+            every { pauseIntent.action } returns TorrentDownloadService.ACTION_PAUSE
+            every { pauseIntent.getStringExtra(TorrentDownloadService.EXTRA_INFO_HASH) } returns hash
+
+            service.onStartCommand(pauseIntent, 0, 91)
+
+            verify(timeout = 3000, exactly = 1) { service.requestStopSelf(91) }
+            coVerify(exactly = 0) { dao.upsert(any()) }
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `openReadyPlayer forwards stored imdbId and incoming nextEpisodeInfo when resurrecting completed torrent`() = runTest {
+        mockkStatic(Log::class)
+        every { Log.d(any(), any()) } returns 0
+        every { Log.i(any(), any()) } returns 0
+        every { Log.w(any(), any<String>()) } returns 0
+
+        val testDispatcher = UnconfinedTestDispatcher(testScheduler)
+        Dispatchers.setMain(testDispatcher)
+        mockkConstructor(Intent::class)
+        try {
+            val hash = "1122334455667788990011223344556677889900"
+            val completedFile = tempFolder.newFile("completed_ep.mkv").apply {
+                writeBytes(ByteArray(256) { 5 })
+            }
+            val stored = TorrentDownload(
+                infoHash = hash,
+                magnetUri = "magnet:?xt=urn:btih:$hash",
+                title = "Breaking Bad S01E02",
+                state = TorrentDownloadService.STATE_COMPLETED,
+                progressPercent = 100,
+                mediaPath = completedFile.absolutePath,
+                castWhenReady = false,
+                updatedAtMillis = 1_000L,
+                seriesId = 1396,
+                seasonNumber = 1,
+                episodeNumber = 2,
+                imdbId = "tt0903747",
+                posterUrl = "https://img.example/poster.jpg"
+            )
+            val capturedStrings = mutableMapOf<String, String?>()
+            val capturedNextEp = slot<ArrayList<String>>()
+            every { anyConstructed<Intent>().putExtra(any<String>(), any<String>()) } answers {
+                capturedStrings[firstArg()] = secondArg()
+                self as Intent
+            }
+            every { anyConstructed<Intent>().putExtra(any<String>(), any<Boolean>()) } answers { self as Intent }
+            every { anyConstructed<Intent>().putExtra(any<String>(), any<Int>()) } answers { self as Intent }
+            every { anyConstructed<Intent>().addFlags(any()) } answers { self as Intent }
+            every {
+                anyConstructed<Intent>().putStringArrayListExtra(
+                    LocalPlayerActivity.EXTRA_NEXT_EPISODE_INFO,
+                    capture(capturedNextEp)
+                )
+            } answers { self as Intent }
+
+            val service = spyk(TorrentDownloadService())
+            val dao = mockk<TorrentDownloadDao>(relaxed = true)
+            coEvery { dao.get(hash) } returns stored
+            service.torrentDownloadDao = dao
+            every { service.startActivity(any()) } just Runs
+            LocalPlayerActivity.isPlayerForeground = false
+            MainActivity.setResumedForegroundForTesting(true)
+
+            val nextEp = arrayListOf("1396", "Breaking Bad", "1", "3", "And the Bag's in the River")
+            service.openReadyPlayer(
+                infoHash = hash,
+                castWhenReady = false,
+                incomingNextEpisodeInfo = nextEp
+            )
+
+            assertThat(capturedStrings[LocalPlayerActivity.EXTRA_IMDB_ID]).isEqualTo("tt0903747")
+            assertThat(capturedNextEp.captured).containsExactlyElementsIn(nextEp).inOrder()
+        } finally {
+            unmockkConstructor(Intent::class)
+            Dispatchers.resetMain()
+        }
     }
 }

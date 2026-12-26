@@ -17,6 +17,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
@@ -93,6 +94,10 @@ object MediaControllerHelper {
                 override fun onPlaybackStateChanged(playbackState: Int) {
                     playbackTick.intValue++
                 }
+
+                override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+                    playbackTick.intValue++
+                }
             }
             mediaController.addListener(listener)
             onDispose {
@@ -135,6 +140,10 @@ object MediaControllerHelper {
                         }
 
                         override fun onPlaybackStateChanged(playbackState: Int) {
+                            playbackTick.intValue++
+                        }
+
+                        override fun onTimelineChanged(timeline: Timeline, reason: Int) {
                             playbackTick.intValue++
                         }
                     }
