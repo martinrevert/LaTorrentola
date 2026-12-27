@@ -53,7 +53,9 @@ import kotlin.time.Duration.Companion.seconds
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import com.martinrevert.latorrentola.service.streaming.PlayerStreamingConfig
+import com.martinrevert.latorrentola.service.streaming.StreamingDownloadMode
 import com.martinrevert.latorrentola.service.streaming.StreamingPiecePlanner
 import com.martinrevert.latorrentola.service.streaming.TorrentSessionConfig
 import com.martinrevert.latorrentola.service.streaming.VerifiedPieceTracker
@@ -1341,9 +1343,10 @@ class TorrentDownloadService : Service() {
         var lastReportedState = ""
         var lastDbUpdateTime = 0L
         var lastPriorityUpdateTime = 0L
-        var lastAdaptiveModeCheckMs = 0L
+        val lastAdaptiveModeCheckMs = AtomicLong(0L)
         var lastPriorityModeTransitionMs = 0L
-        val isRarestFirstRelaxed = AtomicBoolean(false)
+        val currentDownloadMode = AtomicReference(StreamingDownloadMode.STRICT_SEQUENTIAL)
+        val needsPriorityRebalance = AtomicBoolean(false)
         val lastPlayheadByte = AtomicLong(0L)
         val activeTailProbePieceStart = AtomicInteger(-1)
 
@@ -1638,15 +1641,17 @@ class TorrentDownloadService : Service() {
                     val totalProgress = status.progress().coerceIn(0f, 1f)
                     val downloadSpeed = status.downloadRate().toLong()
 
-                    // Adaptive post-startup priority control: keep non-window pieces at Priority.LOW
-                    // (spare-bandwidth rarest-first) until contiguous verified cushion or late-stage
-                    // progress is healthy, then relax to Priority.DEFAULT (with hysteresis on re-entry).
+                    // Dynamic 3-tier post-startup priority control (STRICT_SEQUENTIAL -> HYBRID_PROTECTED -> FULL_RAREST_FIRST):
+                    // Keeps SEQUENTIAL_DOWNLOAD enabled while building a safe bitrate-scaled contiguous runway
+                    // ahead of the playhead (demoting skipped pieces behind the playhead to LOW), and only
+                    // relaxes to rarest-first when both runway AND download-speed headroom over bitrate are healthy.
                     if (readyNotified && target != null && tracker != null && !completed.get()) {
                         val nowAdaptive = System.currentTimeMillis()
-                        if (nowAdaptive - lastAdaptiveModeCheckMs >= 2000L) {
-                            lastAdaptiveModeCheckMs = nowAdaptive
+                        if (nowAdaptive - lastAdaptiveModeCheckMs.get() >= 2000L) {
+                            lastAdaptiveModeCheckMs.set(nowAdaptive)
                             val planner = piecePlanner
                             if (planner != null) {
+                                val forceRebalance = needsPriorityRebalance.getAndSet(false)
                                 val playhead = lastPlayheadByte.get().coerceIn(0L, target.length)
                                 val contiguousVerifiedEndByte = tracker.contiguousVerifiedEndByte(
                                     fromByteInFile = playhead,
@@ -1658,16 +1663,20 @@ class TorrentDownloadService : Service() {
                                 )
                                 val contiguousAhead = (contiguousVerifiedEndByte - playhead).coerceAtLeast(0L)
                                 val remainingBytesAhead = (target.length - playhead).coerceAtLeast(0L)
-                                val currentlyRelaxed = isRarestFirstRelaxed.get()
-                                val shouldRelax = planner.shouldRelaxToFullRarestFirst(
+                                val currentMode = currentDownloadMode.get() ?: StreamingDownloadMode.STRICT_SEQUENTIAL
+                                val nextMode = planner.evaluateDownloadMode(
                                     contiguousVerifiedAheadBytes = contiguousAhead,
+                                    downloadRateBytesPerSec = downloadSpeed,
+                                    durationMs = request.durationMs,
                                     totalProgress = totalProgress,
-                                    currentlyRelaxed = currentlyRelaxed,
+                                    currentMode = currentMode,
                                     remainingBytesAhead = remainingBytesAhead
                                 )
+                                val isTightening = nextMode.ordinal < currentMode.ordinal
                                 val minCooldownElapsed = nowAdaptive - lastPriorityModeTransitionMs >= 3000L
-                                if (shouldRelax != currentlyRelaxed && (minCooldownElapsed || !shouldRelax)) {
-                                    val targetPriority = if (shouldRelax) Priority.DEFAULT else Priority.LOW
+                                val shouldTransition = nextMode != currentMode && (minCooldownElapsed || isTightening)
+                                if (shouldTransition || forceRebalance) {
+                                    val effectiveMode = if (shouldTransition) nextMode else currentMode
                                     val activePlayheadPiece = ((target.fileOffset + playhead) / target.pieceLength)
                                         .toInt()
                                         .coerceIn(target.firstPiece, target.lastPiece)
@@ -1692,24 +1701,33 @@ class TorrentDownloadService : Service() {
                                         activeWindowStart = activePlayheadPiece,
                                         activeWindowEnd = activeWindowEnd,
                                         activeTailProbeStart = effectiveTailStart,
-                                        nonWindowPriority = targetPriority,
+                                        mode = effectiveMode,
                                         isPieceVerified = tracker::isPieceVerified
                                     )
                                     synchronized(sessionLock) {
                                         if (sessionManager === manager && handle.isValid) {
+                                            if (effectiveMode == StreamingDownloadMode.STRICT_SEQUENTIAL) {
+                                                try { handle.setFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD) } catch (_: Throwable) {}
+                                                try { handle.setSequentialRange(activePlayheadPiece) } catch (_: Throwable) {}
+                                            } else {
+                                                try { handle.unsetFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD) } catch (_: Throwable) {}
+                                                try { handle.setSequentialRange(activePlayheadPiece, activeWindowEnd) } catch (_: Throwable) {}
+                                            }
                                             try {
                                                 handle.prioritizePieces(priorities)
                                             } catch (_: Throwable) {}
-                                            isRarestFirstRelaxed.set(shouldRelax)
-                                            lastPriorityModeTransitionMs = nowAdaptive
-                                            Log.i(
-                                                TAG,
-                                                if (shouldRelax) {
-                                                    "Relaxing $infoHash to full rarest-first (DEFAULT): contiguousAhead=${contiguousAhead / (1024 * 1024)}MB, progress=${(totalProgress * 100).toInt()}%"
-                                                } else {
-                                                    "Re-engaging protective LOW priority for $infoHash: contiguousAhead=${contiguousAhead / (1024 * 1024)}MB, progress=${(totalProgress * 100).toInt()}%"
-                                                }
-                                            )
+                                            if (shouldTransition) {
+                                                currentDownloadMode.set(effectiveMode)
+                                                lastPriorityModeTransitionMs = nowAdaptive
+                                                val estBitrateKBps = planner.estimateBitrateBytesPerSec(request.durationMs) / 1024L
+                                                Log.i(
+                                                    TAG,
+                                                    "Streaming mode $currentMode -> $effectiveMode for $infoHash: " +
+                                                        "contiguousAhead=${contiguousAhead / (1024 * 1024)}MB, " +
+                                                        "speed=${downloadSpeed / 1024L}KB/s (estBitrate=${estBitrateKBps}KB/s), " +
+                                                        "progress=${(totalProgress * 100).toInt()}%"
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -1873,19 +1891,31 @@ class TorrentDownloadService : Service() {
                                             synchronized(sessionLock) {
                                                 if (sessionManager === manager && handle.isValid) {
                                                     try {
+                                                        val activeMode = currentDownloadMode.get() ?: StreamingDownloadMode.STRICT_SEQUENTIAL
                                                         if (!plan.isTailProbe && oldWindowStart != -1 && oldWindowStart != plan.sequentialRangeStart) {
                                                             for (p in oldWindowStart..minOf(oldWindowEnd, target.lastPiece)) {
                                                                 if (p !in newPrioritizedSet && !tracker.isPieceVerified(p)) {
                                                                     try { handle.resetPieceDeadline(p) } catch (_: Throwable) {}
-                                                                    val fallbackPriority = if (isRarestFirstRelaxed.get()) Priority.DEFAULT else Priority.LOW
+                                                                    val fallbackPriority = when (activeMode) {
+                                                                        StreamingDownloadMode.STRICT_SEQUENTIAL ->
+                                                                            if (p < plan.sequentialRangeStart) Priority.LOW else Priority.DEFAULT
+                                                                        StreamingDownloadMode.HYBRID_PROTECTED -> Priority.LOW
+                                                                        StreamingDownloadMode.FULL_RAREST_FIRST -> Priority.DEFAULT
+                                                                    }
                                                                     try { handle.piecePriority(p, fallbackPriority) } catch (_: Throwable) {}
                                                                 }
                                                             }
                                                         }
                                                         if (!plan.isTailProbe) {
-                                                            try {
-                                                                handle.setSequentialRange(plan.sequentialRangeStart, plan.sequentialRangeEnd)
-                                                            } catch (_: Throwable) {}
+                                                            if (plan.isSeekJump) {
+                                                                needsPriorityRebalance.set(true)
+                                                                lastAdaptiveModeCheckMs.set(0L)
+                                                            }
+                                                            if (activeMode != StreamingDownloadMode.STRICT_SEQUENTIAL) {
+                                                                try {
+                                                                    handle.setSequentialRange(plan.sequentialRangeStart, plan.sequentialRangeEnd)
+                                                                } catch (_: Throwable) {}
+                                                            }
                                                         }
                                                         for (p in plan.piecesToPrioritize) {
                                                             val priority = plan.piecePriorities[p] ?: Priority.TOP_PRIORITY
@@ -1965,11 +1995,12 @@ class TorrentDownloadService : Service() {
                         streamServers[infoHash]?.stop()
                         streamServers[infoHash] = server
 
-                        // Now that initial buffer is verified and ready, unset global SEQUENTIAL_DOWNLOAD and set
-                        // the sliding sequential window, while keeping non-window pieces at Priority.LOW (spare-bandwidth
-                        // rarest-first) until contiguous verified cushion or late-stage progress justifies full DEFAULT.
+                        // Now that initial buffer is verified and ready, keep SEQUENTIAL_DOWNLOAD active
+                        // in STRICT_SEQUENTIAL mode (ahead-of-playhead DEFAULT, behind-playhead LOW,
+                        // immediate window TOP_PRIORITY/SIX + staggered deadlines) until the dynamic
+                        // adaptive loop sees a healthy bitrate-scaled contiguous runway AND speed headroom.
                         // Guard with `!readyNotified` so mid-playback HTTP server restarts preserve live playhead,
-                        // relaxation state, and the active sequential window.
+                        // current download mode, and the active sequential window.
                         if (!readyNotified) {
                             synchronized(sessionLock) {
                                 if (sessionManager === manager && handle.isValid) {
@@ -1977,6 +2008,7 @@ class TorrentDownloadService : Service() {
                                         readyNotified = readyNotified,
                                         planner = piecePlanner,
                                         tracker = tracker,
+                                        totalPieces = target.totalPieces,
                                         firstPiece = target.firstPiece,
                                         lastPiece = target.lastPiece,
                                         fileLength = target.length,
@@ -1984,12 +2016,12 @@ class TorrentDownloadService : Service() {
                                         resumePositionMs = request.resumePositionMs,
                                         durationMs = request.durationMs,
                                         lastPlayheadByte = lastPlayheadByte,
-                                        isRarestFirstRelaxed = isRarestFirstRelaxed,
-                                        unsetSequentialDownload = {
-                                            try { handle.unsetFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD) } catch (_: Throwable) {}
+                                        currentDownloadMode = currentDownloadMode,
+                                        ensureSequentialDownload = {
+                                            try { handle.setFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD) } catch (_: Throwable) {}
                                         },
-                                        setSequentialRange = { startPiece, endPiece ->
-                                            try { handle.setSequentialRange(startPiece, endPiece) } catch (_: Throwable) {}
+                                        applyPriorities = { priorities ->
+                                            try { handle.prioritizePieces(priorities) } catch (_: Throwable) {}
                                         },
                                         setPiecePriority = { piece, priority ->
                                             try { handle.piecePriority(piece, priority) } catch (_: Throwable) {}
@@ -2000,11 +2032,11 @@ class TorrentDownloadService : Service() {
                                     )
                                     if (transitioned != null) {
                                         val nowReady = System.currentTimeMillis()
-                                        lastAdaptiveModeCheckMs = nowReady
+                                        lastAdaptiveModeCheckMs.set(nowReady)
                                         lastPriorityModeTransitionMs = nowReady
                                         Log.i(
                                             TAG,
-                                            "Startup ready for $infoHash; keeping protective LOW priority outside window (${transitioned.first}..${transitioned.second})"
+                                            "Startup ready for $infoHash; entering STRICT_SEQUENTIAL mode (window=${transitioned.first}..${transitioned.second})"
                                         )
                                     }
                                 }
@@ -2712,7 +2744,7 @@ class TorrentDownloadService : Service() {
             activeWindowStart: Int,
             activeWindowEnd: Int,
             activeTailProbeStart: Int,
-            nonWindowPriority: Priority,
+            mode: StreamingDownloadMode,
             isPieceVerified: (Int) -> Boolean
         ): Array<Priority> {
             val safeTotal = maxOf(totalPieces, lastPiece + 1).coerceAtLeast(0)
@@ -2720,11 +2752,27 @@ class TorrentDownloadService : Service() {
             if (safeTotal == 0) return priorities
             val safeFirst = firstPiece.coerceIn(0, safeTotal - 1)
             val safeLast = lastPiece.coerceIn(safeFirst, safeTotal - 1)
-            for (p in safeFirst..safeLast) {
-                priorities[p] = nonWindowPriority
-            }
             val safeWinStart = activeWindowStart.coerceIn(safeFirst, safeLast)
             val safeWinEnd = activeWindowEnd.coerceIn(safeWinStart, safeLast)
+
+            val behindWindowPriority = when (mode) {
+                StreamingDownloadMode.STRICT_SEQUENTIAL,
+                StreamingDownloadMode.HYBRID_PROTECTED -> Priority.LOW
+                StreamingDownloadMode.FULL_RAREST_FIRST -> Priority.DEFAULT
+            }
+            val aheadOfWindowPriority = when (mode) {
+                StreamingDownloadMode.STRICT_SEQUENTIAL,
+                StreamingDownloadMode.FULL_RAREST_FIRST -> Priority.DEFAULT
+                StreamingDownloadMode.HYBRID_PROTECTED -> Priority.LOW
+            }
+
+            for (p in safeFirst until safeWinStart) {
+                priorities[p] = behindWindowPriority
+            }
+            for (p in safeWinStart..safeLast) {
+                priorities[p] = aheadOfWindowPriority
+            }
+
             var unverifiedWindowRank = 0
             for (p in safeWinStart..safeWinEnd) {
                 if (!isPieceVerified(p)) {
@@ -2751,6 +2799,7 @@ class TorrentDownloadService : Service() {
             readyNotified: Boolean,
             planner: StreamingPiecePlanner?,
             tracker: VerifiedPieceTracker,
+            totalPieces: Int,
             firstPiece: Int,
             lastPiece: Int,
             fileLength: Long,
@@ -2758,9 +2807,9 @@ class TorrentDownloadService : Service() {
             resumePositionMs: Long,
             durationMs: Long,
             lastPlayheadByte: AtomicLong,
-            isRarestFirstRelaxed: AtomicBoolean,
-            unsetSequentialDownload: () -> Unit,
-            setSequentialRange: (Int, Int) -> Unit,
+            currentDownloadMode: AtomicReference<StreamingDownloadMode>,
+            ensureSequentialDownload: () -> Unit,
+            applyPriorities: (Array<Priority>) -> Unit,
             setPiecePriority: (Int, Priority) -> Unit,
             setPieceDeadline: (Int, Int) -> Unit
         ): Pair<Int, Int>? {
@@ -2775,9 +2824,19 @@ class TorrentDownloadService : Service() {
                 0L
             }
             lastPlayheadByte.set(initialPlayheadByte)
-            isRarestFirstRelaxed.set(false)
-            unsetSequentialDownload()
-            setSequentialRange(resumePiece, seqEnd)
+            currentDownloadMode.set(StreamingDownloadMode.STRICT_SEQUENTIAL)
+            ensureSequentialDownload()
+            val priorities = buildAdaptivePiecePriorities(
+                totalPieces = totalPieces,
+                firstPiece = firstPiece,
+                lastPiece = lastPiece,
+                activeWindowStart = resumePiece,
+                activeWindowEnd = seqEnd,
+                activeTailProbeStart = -1,
+                mode = StreamingDownloadMode.STRICT_SEQUENTIAL,
+                isPieceVerified = tracker::isPieceVerified
+            )
+            applyPriorities(priorities)
             if (planner != null && fileLength > 0L) {
                 val rangeEnd = minOf(fileLength - 1L, initialPlayheadByte + maxOf(1L, pieceLength.toLong()) - 1L)
                 val initialWindowPlan = planner.planForRange(
@@ -2792,12 +2851,6 @@ class TorrentDownloadService : Service() {
                     val deadline = initialWindowPlan.deadlines[p]
                     if (deadline != null) {
                         setPieceDeadline(p, deadline)
-                    }
-                }
-            } else {
-                for (p in resumePiece..seqEnd) {
-                    if (!tracker.isPieceVerified(p)) {
-                        setPiecePriority(p, Priority.SIX)
                     }
                 }
             }

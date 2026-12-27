@@ -236,67 +236,113 @@ class StreamingPiecePlannerTest {
     }
 
     @Test
-    fun `shouldRelaxToFullRarestFirst enforces cushion, hysteresis, and late-stage release`() {
-        val fileLength = 650L * 1024L * 1024L
+    fun `evaluateDownloadMode stays STRICT_SEQUENTIAL on 15GB 4K movie when speed barely exceeds bitrate`() {
+        val mb = 1024L * 1024L
+        val fileLength = 15L * 1024L * mb // 15 GB
+        val durationMs = 90L * 60L * 1000L // 90 min -> ~2.84 MB/s bitrate
         val planner = StreamingPiecePlanner(
             fileOffset = 0L,
             fileLength = fileLength,
-            pieceLength = 512 * 1024,
+            pieceLength = 4 * 1024 * 1024,
             firstPiece = 0,
-            lastPiece = 1299,
+            lastPiece = 3839,
             isMkv = true
         )
-        val mb = 1024L * 1024L
 
-        // Below 64 MB cushion and below 70% total progress -> stay in protective LOW mode
+        // At 2.9 MB/s (~1.02x bitrate), stay STRICT_SEQUENTIAL even with 300 MB ahead so zero bandwidth
+        // is wasted on scattered rarest-first pieces at the end of the movie.
         assertThat(
-            planner.shouldRelaxToFullRarestFirst(
-                contiguousVerifiedAheadBytes = 30L * mb,
-                totalProgress = 0.25f,
-                currentlyRelaxed = false
+            planner.evaluateDownloadMode(
+                contiguousVerifiedAheadBytes = 300L * mb,
+                downloadRateBytesPerSec = (2.9 * mb).toLong(),
+                durationMs = durationMs,
+                totalProgress = 0.20f,
+                currentMode = StreamingDownloadMode.STRICT_SEQUENTIAL
             )
-        ).isFalse()
+        ).isEqualTo(StreamingDownloadMode.STRICT_SEQUENTIAL)
 
-        // Reaching 64 MB contiguous cushion -> relax to full rarest-first (DEFAULT)
+        // With >= 1.5x bitrate (5 MB/s) but only 150 MB ahead (< ~256 MB 90s runway), stay STRICT_SEQUENTIAL.
         assertThat(
-            planner.shouldRelaxToFullRarestFirst(
-                contiguousVerifiedAheadBytes = 64L * mb,
-                totalProgress = 0.25f,
-                currentlyRelaxed = false
+            planner.evaluateDownloadMode(
+                contiguousVerifiedAheadBytes = 150L * mb,
+                downloadRateBytesPerSec = 5L * mb,
+                durationMs = durationMs,
+                totalProgress = 0.20f,
+                currentMode = StreamingDownloadMode.STRICT_SEQUENTIAL
             )
-        ).isTrue()
+        ).isEqualTo(StreamingDownloadMode.STRICT_SEQUENTIAL)
 
-        // Hysteresis: while relaxed, stay relaxed above 20 MB re-entry threshold
+        // With >= 1.5x bitrate (5 MB/s) AND >= 90s runway (260 MB), promote to HYBRID_PROTECTED.
         assertThat(
-            planner.shouldRelaxToFullRarestFirst(
-                contiguousVerifiedAheadBytes = 25L * mb,
+            planner.evaluateDownloadMode(
+                contiguousVerifiedAheadBytes = 260L * mb,
+                downloadRateBytesPerSec = 5L * mb,
+                durationMs = durationMs,
+                totalProgress = 0.20f,
+                currentMode = StreamingDownloadMode.STRICT_SEQUENTIAL
+            )
+        ).isEqualTo(StreamingDownloadMode.HYBRID_PROTECTED)
+
+        // Hysteresis in HYBRID_PROTECTED: stay HYBRID_PROTECTED while runway >= 45s (~128 MB) & speed >= 1.2x.
+        assertThat(
+            planner.evaluateDownloadMode(
+                contiguousVerifiedAheadBytes = 140L * mb,
+                downloadRateBytesPerSec = (3.6 * mb).toLong(),
+                durationMs = durationMs,
+                totalProgress = 0.25f,
+                currentMode = StreamingDownloadMode.HYBRID_PROTECTED
+            )
+        ).isEqualTo(StreamingDownloadMode.HYBRID_PROTECTED)
+
+        // Drop below 1.2x bitrate (3.0 MB/s) -> snap back to STRICT_SEQUENTIAL immediately.
+        assertThat(
+            planner.evaluateDownloadMode(
+                contiguousVerifiedAheadBytes = 200L * mb,
+                downloadRateBytesPerSec = 3L * mb,
+                durationMs = durationMs,
+                totalProgress = 0.25f,
+                currentMode = StreamingDownloadMode.HYBRID_PROTECTED
+            )
+        ).isEqualTo(StreamingDownloadMode.STRICT_SEQUENTIAL)
+
+        // Abundant runway (520 MB, > 3 min) + >= 2.0x bitrate (8 MB/s) -> promote to FULL_RAREST_FIRST.
+        assertThat(
+            planner.evaluateDownloadMode(
+                contiguousVerifiedAheadBytes = 520L * mb,
+                downloadRateBytesPerSec = 8L * mb,
+                durationMs = durationMs,
                 totalProgress = 0.30f,
-                currentlyRelaxed = true
+                currentMode = StreamingDownloadMode.HYBRID_PROTECTED
             )
-        ).isTrue()
+        ).isEqualTo(StreamingDownloadMode.FULL_RAREST_FIRST)
 
-        // Hysteresis: drop below 20 MB (e.g. seek into sparse area) -> re-engage protective LOW
+        // Seek into unverified region even at >= 80% progress -> snap back to STRICT_SEQUENTIAL.
         assertThat(
-            planner.shouldRelaxToFullRarestFirst(
+            planner.evaluateDownloadMode(
                 contiguousVerifiedAheadBytes = 10L * mb,
-                totalProgress = 0.30f,
-                currentlyRelaxed = true
+                downloadRateBytesPerSec = 8L * mb,
+                durationMs = durationMs,
+                totalProgress = 0.85f,
+                currentMode = StreamingDownloadMode.FULL_RAREST_FIRST
             )
-        ).isFalse()
+        ).isEqualTo(StreamingDownloadMode.STRICT_SEQUENTIAL)
 
-        // Late stage (>= 70% total progress) -> always relax to finish rare tail pieces quickly
+        // Late stage (>= 80% progress) with safe runway (>= 45s) -> FULL_RAREST_FIRST.
         assertThat(
-            planner.shouldRelaxToFullRarestFirst(
-                contiguousVerifiedAheadBytes = 0L,
-                totalProgress = 0.70f,
-                currentlyRelaxed = false
+            planner.evaluateDownloadMode(
+                contiguousVerifiedAheadBytes = 140L * mb,
+                downloadRateBytesPerSec = 2L * mb,
+                durationMs = durationMs,
+                totalProgress = 0.82f,
+                currentMode = StreamingDownloadMode.STRICT_SEQUENTIAL
             )
-        ).isTrue()
+        ).isEqualTo(StreamingDownloadMode.FULL_RAREST_FIRST)
     }
 
     @Test
-    fun `shouldRelaxToFullRarestFirst scales target cushion down for smaller files`() {
-        val smallFileLength = 200L * 1024L * 1024L // 15% = 30 MB
+    fun `evaluateDownloadMode scales thresholds down for smaller files`() {
+        val mb = 1024L * 1024L
+        val smallFileLength = 200L * mb // 20% = 40 MB hybrid, 35% = 70 MB full, 20 MB re-enter
         val planner = StreamingPiecePlanner(
             fileOffset = 0L,
             fileLength = smallFileLength,
@@ -305,43 +351,145 @@ class StreamingPiecePlannerTest {
             lastPiece = 799,
             isMkv = true
         )
-        val mb = 1024L * 1024L
 
         assertThat(
-            planner.shouldRelaxToFullRarestFirst(
-                contiguousVerifiedAheadBytes = 25L * mb,
-                totalProgress = 0.15f,
-                currentlyRelaxed = false
-            )
-        ).isFalse()
-
-        assertThat(
-            planner.shouldRelaxToFullRarestFirst(
+            planner.evaluateDownloadMode(
                 contiguousVerifiedAheadBytes = 30L * mb,
-                totalProgress = 0.20f,
-                currentlyRelaxed = false
+                downloadRateBytesPerSec = 5L * mb,
+                durationMs = 20L * 60L * 1000L,
+                totalProgress = 0.15f,
+                currentMode = StreamingDownloadMode.STRICT_SEQUENTIAL
             )
-        ).isTrue()
+        ).isEqualTo(StreamingDownloadMode.STRICT_SEQUENTIAL)
 
-        // Re-entry threshold scales to half of target cushion (15 MB)
         assertThat(
-            planner.shouldRelaxToFullRarestFirst(
-                contiguousVerifiedAheadBytes = 16L * mb,
+            planner.evaluateDownloadMode(
+                contiguousVerifiedAheadBytes = 40L * mb,
+                downloadRateBytesPerSec = 5L * mb,
+                durationMs = 20L * 60L * 1000L,
                 totalProgress = 0.20f,
-                currentlyRelaxed = true
+                currentMode = StreamingDownloadMode.STRICT_SEQUENTIAL
             )
-        ).isTrue()
+        ).isEqualTo(StreamingDownloadMode.HYBRID_PROTECTED)
+
         assertThat(
-            planner.shouldRelaxToFullRarestFirst(
-                contiguousVerifiedAheadBytes = 14L * mb,
-                totalProgress = 0.20f,
-                currentlyRelaxed = true
+            planner.evaluateDownloadMode(
+                contiguousVerifiedAheadBytes = 70L * mb,
+                downloadRateBytesPerSec = 5L * mb,
+                durationMs = 20L * 60L * 1000L,
+                totalProgress = 0.35f,
+                currentMode = StreamingDownloadMode.HYBRID_PROTECTED
             )
-        ).isFalse()
+        ).isEqualTo(StreamingDownloadMode.FULL_RAREST_FIRST)
+
+        // Re-entry threshold scales to half of hybrid target (20 MB)
+        assertThat(
+            planner.evaluateDownloadMode(
+                contiguousVerifiedAheadBytes = 22L * mb,
+                downloadRateBytesPerSec = 5L * mb,
+                durationMs = 20L * 60L * 1000L,
+                totalProgress = 0.20f,
+                currentMode = StreamingDownloadMode.HYBRID_PROTECTED
+            )
+        ).isEqualTo(StreamingDownloadMode.HYBRID_PROTECTED)
+        assertThat(
+            planner.evaluateDownloadMode(
+                contiguousVerifiedAheadBytes = 18L * mb,
+                downloadRateBytesPerSec = 5L * mb,
+                durationMs = 20L * 60L * 1000L,
+                totalProgress = 0.20f,
+                currentMode = StreamingDownloadMode.HYBRID_PROTECTED
+            )
+        ).isEqualTo(StreamingDownloadMode.STRICT_SEQUENTIAL)
     }
 
     @Test
-    fun `shouldRelaxToFullRarestFirst relaxes when fileLength is smaller than startupBufferBytes`() {
+    fun `evaluateDownloadMode relaxes to FULL_RAREST_FIRST when contiguous verification reaches EOF`() {
+        val mb = 1024L * 1024L
+        val largeFileLength = 2048L * mb
+        val planner = StreamingPiecePlanner(
+            fileOffset = 0L,
+            fileLength = largeFileLength,
+            pieceLength = 1024 * 1024,
+            firstPiece = 0,
+            lastPiece = 2047,
+            isMkv = true
+        )
+        val remainingNearEof = 30L * mb
+
+        assertThat(
+            planner.evaluateDownloadMode(
+                contiguousVerifiedAheadBytes = 10L * mb,
+                downloadRateBytesPerSec = 5L * mb,
+                durationMs = 90L * 60L * 1000L,
+                totalProgress = 0.35f,
+                currentMode = StreamingDownloadMode.STRICT_SEQUENTIAL,
+                remainingBytesAhead = remainingNearEof
+            )
+        ).isEqualTo(StreamingDownloadMode.STRICT_SEQUENTIAL)
+
+        assertThat(
+            planner.evaluateDownloadMode(
+                contiguousVerifiedAheadBytes = remainingNearEof,
+                downloadRateBytesPerSec = 0L,
+                durationMs = 90L * 60L * 1000L,
+                totalProgress = 0.35f,
+                currentMode = StreamingDownloadMode.STRICT_SEQUENTIAL,
+                remainingBytesAhead = remainingNearEof
+            )
+        ).isEqualTo(StreamingDownloadMode.FULL_RAREST_FIRST)
+    }
+
+    @Test
+    fun `evaluateDownloadMode handles FULL_RAREST_FIRST demotion and low-speed hysteresis`() {
+        val mb = 1024L * 1024L
+        val fileLength = 15L * 1024L * mb // 15 GB
+        val durationMs = 90L * 60L * 1000L // ~2.84 MB/s -> hybrid ~256 MB, strict ~128 MB, full 512 MB
+        val planner = StreamingPiecePlanner(
+            fileOffset = 0L,
+            fileLength = fileLength,
+            pieceLength = 4 * 1024 * 1024,
+            firstPiece = 0,
+            lastPiece = 3839,
+            isMkv = true
+        )
+
+        // Runway drops between strictReenterBytes (~128 MB) and hybridPromoteBytes (~256 MB) with safe speed -> HYBRID_PROTECTED
+        assertThat(
+            planner.evaluateDownloadMode(
+                contiguousVerifiedAheadBytes = 200L * mb,
+                downloadRateBytesPerSec = (3.6 * mb).toLong(),
+                durationMs = durationMs,
+                totalProgress = 0.35f,
+                currentMode = StreamingDownloadMode.FULL_RAREST_FIRST
+            )
+        ).isEqualTo(StreamingDownloadMode.HYBRID_PROTECTED)
+
+        // Low speed (< 1.2x bitrate) while runway < fullPromoteBytes (512 MB) -> STRICT_SEQUENTIAL
+        assertThat(
+            planner.evaluateDownloadMode(
+                contiguousVerifiedAheadBytes = 400L * mb,
+                downloadRateBytesPerSec = 2L * mb,
+                durationMs = durationMs,
+                totalProgress = 0.35f,
+                currentMode = StreamingDownloadMode.FULL_RAREST_FIRST
+            )
+        ).isEqualTo(StreamingDownloadMode.STRICT_SEQUENTIAL)
+
+        // Low speed (< 1.2x bitrate) while runway >= fullPromoteBytes (512 MB) -> stays FULL_RAREST_FIRST
+        assertThat(
+            planner.evaluateDownloadMode(
+                contiguousVerifiedAheadBytes = 550L * mb,
+                downloadRateBytesPerSec = 2L * mb,
+                durationMs = durationMs,
+                totalProgress = 0.35f,
+                currentMode = StreamingDownloadMode.FULL_RAREST_FIRST
+            )
+        ).isEqualTo(StreamingDownloadMode.FULL_RAREST_FIRST)
+    }
+
+    @Test
+    fun `evaluateDownloadMode handles tiny files smaller than startupBufferBytes`() {
         val mb = 1024L * 1024L
         val tinyFileLength = 5L * mb // smaller than 8 MB MIN_STARTUP_BUFFER_BYTES
         val planner = StreamingPiecePlanner(
@@ -353,59 +501,75 @@ class StreamingPiecePlannerTest {
             isMkv = false
         )
 
-        // Partial verification below file length stays protected
+        // Partial verification below file length stays STRICT_SEQUENTIAL
         assertThat(
-            planner.shouldRelaxToFullRarestFirst(
+            planner.evaluateDownloadMode(
                 contiguousVerifiedAheadBytes = 2L * mb,
+                downloadRateBytesPerSec = 5L * mb,
+                durationMs = 60_000L,
                 totalProgress = 0.40f,
-                currentlyRelaxed = false,
+                currentMode = StreamingDownloadMode.STRICT_SEQUENTIAL,
                 remainingBytesAhead = tinyFileLength
             )
-        ).isFalse()
+        ).isEqualTo(StreamingDownloadMode.STRICT_SEQUENTIAL)
 
-        // Reaching full file length relaxes even though fileLength < 8 MB startupBufferBytes
+        // Reaching full file length relaxes to FULL_RAREST_FIRST even though fileLength < startupBufferBytes
         assertThat(
-            planner.shouldRelaxToFullRarestFirst(
+            planner.evaluateDownloadMode(
                 contiguousVerifiedAheadBytes = tinyFileLength,
+                downloadRateBytesPerSec = 0L,
+                durationMs = 60_000L,
                 totalProgress = 0.40f,
-                currentlyRelaxed = false,
+                currentMode = StreamingDownloadMode.STRICT_SEQUENTIAL,
                 remainingBytesAhead = tinyFileLength
             )
-        ).isTrue()
+        ).isEqualTo(StreamingDownloadMode.FULL_RAREST_FIRST)
     }
 
     @Test
-    fun `shouldRelaxToFullRarestFirst relaxes when contiguous verification reaches EOF near end of large file`() {
+    fun `estimateBitrateBytesPerSec handles zero duration fallback and clamps bounds`() {
         val mb = 1024L * 1024L
-        val largeFileLength = 2048L * mb
-        val planner = StreamingPiecePlanner(
+        val emptyPlanner = StreamingPiecePlanner(
             fileOffset = 0L,
-            fileLength = largeFileLength,
+            fileLength = 0L,
+            pieceLength = 256 * 1024,
+            firstPiece = 0,
+            lastPiece = 0
+        )
+        assertThat(emptyPlanner.estimateBitrateBytesPerSec(durationMs = 5_400_000L))
+            .isEqualTo(StreamingPiecePlanner.MIN_ESTIMATED_BITRATE_BPS)
+
+        // 5.4 GB with unknown duration (0L) falls back to 5400s -> ~1 MB/s
+        val fallbackPlanner = StreamingPiecePlanner(
+            fileOffset = 0L,
+            fileLength = 5_400L * mb,
             pieceLength = 1024 * 1024,
             firstPiece = 0,
-            lastPiece = 2047,
-            isMkv = true
+            lastPiece = 5399
         )
-        val remainingNearEof = 30L * mb // < 64 MB target cushion
+        assertThat(fallbackPlanner.estimateBitrateBytesPerSec(durationMs = 0L))
+            .isEqualTo(mb)
 
-        // Still missing bytes ahead near EOF -> stay protected while totalProgress < 0.70f
-        assertThat(
-            planner.shouldRelaxToFullRarestFirst(
-                contiguousVerifiedAheadBytes = 10L * mb,
-                totalProgress = 0.35f,
-                currentlyRelaxed = false,
-                remainingBytesAhead = remainingNearEof
-            )
-        ).isFalse()
+        // Very low bitrate clamps to MIN_ESTIMATED_BITRATE_BPS (256 KB/s)
+        val lowBitratePlanner = StreamingPiecePlanner(
+            fileOffset = 0L,
+            fileLength = 100L * mb,
+            pieceLength = 256 * 1024,
+            firstPiece = 0,
+            lastPiece = 399
+        )
+        assertThat(lowBitratePlanner.estimateBitrateBytesPerSec(durationMs = 7_200_000L))
+            .isEqualTo(StreamingPiecePlanner.MIN_ESTIMATED_BITRATE_BPS)
 
-        // All remaining bytes through EOF are verified -> relax immediately to finish skipped pieces
-        assertThat(
-            planner.shouldRelaxToFullRarestFirst(
-                contiguousVerifiedAheadBytes = remainingNearEof,
-                totalProgress = 0.35f,
-                currentlyRelaxed = false,
-                remainingBytesAhead = remainingNearEof
-            )
-        ).isTrue()
+        // Very high bitrate clamps to MAX_ESTIMATED_BITRATE_BPS (10 MB/s)
+        val highBitratePlanner = StreamingPiecePlanner(
+            fileOffset = 0L,
+            fileLength = 50L * 1024L * mb,
+            pieceLength = 4 * 1024 * 1024,
+            firstPiece = 0,
+            lastPiece = 12799
+        )
+        assertThat(highBitratePlanner.estimateBitrateBytesPerSec(durationMs = 1_000_000L))
+            .isEqualTo(StreamingPiecePlanner.MAX_ESTIMATED_BITRATE_BPS)
     }
 }
