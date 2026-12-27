@@ -120,6 +120,33 @@ class PlayerStreamingConfigTest {
     }
 
     @Test
+    fun `resolveLoadControlBufferConfig uses 48 MB and 60s cap on 32-bit TVs while preserving 64-bit TV and mobile defaults`() {
+        val tv32 = PlayerStreamingConfig.resolveLoadControlBufferConfig(isTv = true, is64Bit = false)
+        assertThat(tv32.minBufferMs).isEqualTo(PlayerStreamingConfig.TV_32BIT_MIN_BUFFER_MS)
+        assertThat(tv32.maxBufferMs).isEqualTo(60_000)
+        assertThat(tv32.targetBufferBytes).isEqualTo(48 * 1024 * 1024)
+        assertThat(tv32.bufferForPlaybackMs).isEqualTo(2_000)
+        assertThat(tv32.bufferAfterRebufferMs).isEqualTo(3_000)
+        assertThat(tv32.prioritizeTimeOverSizeThresholds).isFalse()
+
+        val tv64 = PlayerStreamingConfig.resolveLoadControlBufferConfig(isTv = true, is64Bit = true)
+        assertThat(tv64.maxBufferMs).isEqualTo(120_000)
+        assertThat(tv64.targetBufferBytes).isEqualTo(96 * 1024 * 1024)
+        assertThat(tv64.prioritizeTimeOverSizeThresholds).isTrue()
+
+        val mobile = PlayerStreamingConfig.resolveLoadControlBufferConfig(isTv = false, is64Bit = false)
+        assertThat(mobile.maxBufferMs).isEqualTo(60_000)
+        assertThat(mobile.targetBufferBytes).isEqualTo(64 * 1024 * 1024)
+        assertThat(mobile.prioritizeTimeOverSizeThresholds).isTrue()
+    }
+
+    @Test
+    fun `buildLoadControl creates valid load control for 32-bit TV`() {
+        val loadControl = PlayerStreamingConfig.buildLoadControl(isTv = true, is64Bit = false)
+        assertThat(loadControl).isNotNull()
+    }
+
+    @Test
     fun `buildRenderersFactory configures audio sink with custom preference manager`() {
         val context = mockk<Context>(relaxed = true)
         val prefs = mockk<PreferenceManager>(relaxed = true)

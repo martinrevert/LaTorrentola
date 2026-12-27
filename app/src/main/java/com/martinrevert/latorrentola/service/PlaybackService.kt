@@ -78,7 +78,10 @@ class PlaybackService : MediaSessionService() {
 
         try {
             val isTv = isTvDevice()
-            val loadControl = PlayerStreamingConfig.buildLoadControl(isTv)
+            val loadControl = PlayerStreamingConfig.buildLoadControl(
+                isTv = isTv,
+                is64Bit = android.os.Process.is64Bit()
+            )
             val loadErrorHandlingPolicy = PlayerStreamingConfig.buildLoadErrorHandlingPolicy()
             val dataSourceFactory = PlayerStreamingConfig.buildDataSourceFactory(this, remoteStorageManager)
             val mediaSourceFactory = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(dataSourceFactory)

@@ -233,6 +233,7 @@ import com.google.android.gms.cast.MediaMetadata as CastMetadata
 import com.google.android.gms.cast.MediaQueueItem
 import com.google.android.gms.cast.MediaTrack
 import com.google.common.util.concurrent.ListenableFuture
+import coil3.SingletonImageLoader
 import com.martinrevert.latorrentola.R
 import com.martinrevert.latorrentola.database.TorrentDownloadDao
 import com.martinrevert.latorrentola.model.EZTV.EztvTorrent
@@ -691,6 +692,13 @@ class LocalPlayerActivity : FragmentActivity() {
 
         if (isTvDevice()) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            // Free decoded catalog poster bitmaps from RAM while fullscreen 4K playback runs on TV
+            // (Coil's DiskCache remains intact so posters reload instantaneously on exit).
+            try {
+                SingletonImageLoader.get(this).memoryCache?.clear()
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed clearing Coil memory cache on TV: ${e.message}")
+            }
         }
         if (!isTvDevice() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             window.attributes = window.attributes.apply {

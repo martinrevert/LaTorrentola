@@ -25,7 +25,11 @@ object PlayerStreamingConfig {
     const val TV_MAX_BUFFER_MS = 120_000 // 120 seconds (2 minutes) maximum forward buffer
     const val TV_BUFFER_FOR_PLAYBACK_MS = 2_000 // 2 seconds startup cushion to prevent stutter on network jitter
     const val TV_BUFFER_AFTER_REBUFFER_MS = 3_000 // 3 seconds re-buffer cushion to prevent stutter on network jitter
-    const val TV_TARGET_BUFFER_BYTES = 96 * 1024 * 1024 // 96 MB aggressive memory buffer for high-bitrate 1080p/4K
+    const val TV_TARGET_BUFFER_BYTES = 96 * 1024 * 1024 // 96 MB aggressive memory buffer for 64-bit 1080p/4K TVs
+
+    const val TV_32BIT_MIN_BUFFER_MS = 20_000 // 20 seconds minimum forward buffer on 32-bit ARM TVs (2 GB RAM)
+    const val TV_32BIT_MAX_BUFFER_MS = 60_000 // 60 seconds maximum forward buffer on 32-bit ARM TVs
+    const val TV_32BIT_TARGET_BUFFER_BYTES = 48 * 1024 * 1024 // 48 MB cap to cut Java heap & GC pressure on 32-bit TVs
 
     const val MOBILE_MIN_BUFFER_MS = 20_000 // 20 seconds
     const val MOBILE_MAX_BUFFER_MS = 60_000 // 60 seconds (1 minute)
@@ -33,20 +37,59 @@ object PlayerStreamingConfig {
     const val MOBILE_BUFFER_AFTER_REBUFFER_MS = 3_000
     const val MOBILE_TARGET_BUFFER_BYTES = 64 * 1024 * 1024 // 64 MB
 
+    data class LoadControlBufferConfig(
+        val minBufferMs: Int,
+        val maxBufferMs: Int,
+        val bufferForPlaybackMs: Int,
+        val bufferAfterRebufferMs: Int,
+        val targetBufferBytes: Int,
+        val prioritizeTimeOverSizeThresholds: Boolean = true
+    )
+
+    fun resolveLoadControlBufferConfig(
+        isTv: Boolean,
+        is64Bit: Boolean = true
+    ): LoadControlBufferConfig = when {
+        isTv && !is64Bit -> LoadControlBufferConfig(
+            minBufferMs = TV_32BIT_MIN_BUFFER_MS,
+            maxBufferMs = TV_32BIT_MAX_BUFFER_MS,
+            bufferForPlaybackMs = TV_BUFFER_FOR_PLAYBACK_MS,
+            bufferAfterRebufferMs = TV_BUFFER_AFTER_REBUFFER_MS,
+            targetBufferBytes = TV_32BIT_TARGET_BUFFER_BYTES,
+            prioritizeTimeOverSizeThresholds = false
+        )
+        isTv -> LoadControlBufferConfig(
+            minBufferMs = TV_MIN_BUFFER_MS,
+            maxBufferMs = TV_MAX_BUFFER_MS,
+            bufferForPlaybackMs = TV_BUFFER_FOR_PLAYBACK_MS,
+            bufferAfterRebufferMs = TV_BUFFER_AFTER_REBUFFER_MS,
+            targetBufferBytes = TV_TARGET_BUFFER_BYTES,
+            prioritizeTimeOverSizeThresholds = true
+        )
+        else -> LoadControlBufferConfig(
+            minBufferMs = MOBILE_MIN_BUFFER_MS,
+            maxBufferMs = MOBILE_MAX_BUFFER_MS,
+            bufferForPlaybackMs = MOBILE_BUFFER_FOR_PLAYBACK_MS,
+            bufferAfterRebufferMs = MOBILE_BUFFER_AFTER_REBUFFER_MS,
+            targetBufferBytes = MOBILE_TARGET_BUFFER_BYTES,
+            prioritizeTimeOverSizeThresholds = true
+        )
+    }
+
     /**
      * Builds a LoadControl that buffers smoothly and recovers quickly from buffer underflows.
      */
-    fun buildLoadControl(isTv: Boolean): LoadControl {
-        val minBuffer = if (isTv) TV_MIN_BUFFER_MS else MOBILE_MIN_BUFFER_MS
-        val maxBuffer = if (isTv) TV_MAX_BUFFER_MS else MOBILE_MAX_BUFFER_MS
-        val forPlayback = if (isTv) TV_BUFFER_FOR_PLAYBACK_MS else MOBILE_BUFFER_FOR_PLAYBACK_MS
-        val afterRebuffer = if (isTv) TV_BUFFER_AFTER_REBUFFER_MS else MOBILE_BUFFER_AFTER_REBUFFER_MS
-        val targetBytes = if (isTv) TV_TARGET_BUFFER_BYTES else MOBILE_TARGET_BUFFER_BYTES
-
+    fun buildLoadControl(isTv: Boolean, is64Bit: Boolean = true): LoadControl {
+        val cfg = resolveLoadControlBufferConfig(isTv = isTv, is64Bit = is64Bit)
         return DefaultLoadControl.Builder()
-            .setBufferDurationsMs(minBuffer, maxBuffer, forPlayback, afterRebuffer)
-            .setTargetBufferBytes(targetBytes)
-            .setPrioritizeTimeOverSizeThresholds(true)
+            .setBufferDurationsMs(
+                cfg.minBufferMs,
+                cfg.maxBufferMs,
+                cfg.bufferForPlaybackMs,
+                cfg.bufferAfterRebufferMs
+            )
+            .setTargetBufferBytes(cfg.targetBufferBytes)
+            .setPrioritizeTimeOverSizeThresholds(cfg.prioritizeTimeOverSizeThresholds)
             .setBackBuffer(10_000, true)
             .build()
     }
