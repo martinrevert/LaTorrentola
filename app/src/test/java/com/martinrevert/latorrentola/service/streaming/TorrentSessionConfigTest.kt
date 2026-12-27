@@ -35,6 +35,27 @@ class TorrentSessionConfigTest {
     }
 
     @Test
+    fun `32-bit ARM uses POSIX disk IO and bounded disk and request queues to prevent Scudo mmap exhaustion`() {
+        assertThat(TorrentSessionConfig.shouldUsePosixDiskIO(is64Bit = false)).isTrue()
+        assertThat(TorrentSessionConfig.shouldUsePosixDiskIO(is64Bit = true)).isFalse()
+
+        assertThat(
+            TorrentSessionConfig.resolveMaxQueuedDiskBytes(isTv = true, isLowRam = false, is64Bit = false)
+        ).isEqualTo(2 * 1024 * 1024)
+        assertThat(
+            TorrentSessionConfig.resolveMaxQueuedDiskBytes(isTv = true, isLowRam = false, is64Bit = true)
+        ).isEqualTo(8 * 1024 * 1024)
+        assertThat(
+            TorrentSessionConfig.resolveMaxQueuedDiskBytes(isTv = false, isLowRam = false, is64Bit = true)
+        ).isEqualTo(4 * 1024 * 1024)
+
+        assertThat(TorrentSessionConfig.resolveOutRequestQueueLimit(is64Bit = false)).isEqualTo(500)
+        assertThat(TorrentSessionConfig.resolveInRequestQueueLimit(is64Bit = false)).isEqualTo(800)
+        assertThat(TorrentSessionConfig.resolveOutRequestQueueLimit(is64Bit = true)).isEqualTo(1500)
+        assertThat(TorrentSessionConfig.resolveInRequestQueueLimit(is64Bit = true)).isEqualTo(2000)
+    }
+
+    @Test
     fun `buildSessionParams sets TV specific limits and high-throughput streaming flags`() {
         assumeTrue("Native libtorrent4j not available on host JVM", nativeLoaded)
         val params = TorrentSessionConfig.buildSessionParams(isTv = true)

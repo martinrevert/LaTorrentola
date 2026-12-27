@@ -21,16 +21,42 @@ object TorrentSessionConfig {
     private const val SESSION_STATE_FILENAME = "libtorrent_session_state.dat"
 
     /**
+     * Returns `true` when libtorrent must use POSIX disk I/O (`pread`/`pwrite`) instead of `mmap_disk_io`.
+     * On 32-bit Android processes (`armeabi-v7a`, e.g., Realtek RTD2851M Android TVs), mapping multi-GB
+     * 4K torrent files via `mmap_disk_io` exhausts the 3 GB virtual address space and crashes Scudo with
+     * `SIGABRT` (`scudo::dieOnMapUnmapError`). 64-bit processes keep `mmap_disk_io`.
+     */
+    fun shouldUsePosixDiskIO(is64Bit: Boolean): Boolean = !is64Bit
+
+    fun resolveMaxQueuedDiskBytes(
+        isTv: Boolean,
+        isLowRam: Boolean,
+        is64Bit: Boolean = true
+    ): Int = when {
+        isLowRam || !is64Bit -> 2 * 1024 * 1024
+        isTv -> 8 * 1024 * 1024
+        else -> 4 * 1024 * 1024
+    }
+
+    fun resolveOutRequestQueueLimit(is64Bit: Boolean = true): Int =
+        if (is64Bit) 1500 else 500
+
+    fun resolveInRequestQueueLimit(is64Bit: Boolean = true): Int =
+        if (is64Bit) 2000 else 800
+
+    /**
      * Builds a high-throughput [SessionParams] instance optionally restored from persisted DHT/session state.
      *
      * @param isTv Whether the device is an Android TV / Google TV device.
      * @param isLowRam Whether the device reports low RAM via ActivityManager.
      * @param sessionStateFile Optional file containing persisted bencoded libtorrent session state (DHT nodes).
+     * @param is64Bit Whether the current Android process is 64-bit (`Process.is64Bit()`).
      */
     fun buildSessionParams(
         isTv: Boolean,
         isLowRam: Boolean = false,
-        sessionStateFile: File? = null
+        sessionStateFile: File? = null,
+        is64Bit: Boolean = true
     ): SessionParams {
         val pack = SettingsPack()
 
@@ -71,9 +97,10 @@ object TorrentSessionConfig {
         )
 
         // 4. High-bandwidth request pipelining & anti-head-of-line-blocking timeouts:
-        // Allow deep 16 KB block pipelines on high-BDP connections and quickly re-request stalled blocks.
-        pack.setInteger(settings_pack.int_types.max_out_request_queue.swigValue(), 1500)
-        pack.setInteger(settings_pack.int_types.max_allowed_in_request_queue.swigValue(), 2000)
+        // Allow deep 16 KB block pipelines on 64-bit connections; bound queue depth on 32-bit ARM
+        // to avoid native Scudo virtual-address-space spikes during 4K streaming.
+        pack.setInteger(settings_pack.int_types.max_out_request_queue.swigValue(), resolveOutRequestQueueLimit(is64Bit))
+        pack.setInteger(settings_pack.int_types.max_allowed_in_request_queue.swigValue(), resolveInRequestQueueLimit(is64Bit))
         pack.setInteger(settings_pack.int_types.request_timeout.swigValue(), 10)
         pack.setInteger(settings_pack.int_types.piece_timeout.swigValue(), 10)
         pack.setInteger(settings_pack.int_types.peer_connect_timeout.swigValue(), 7)
@@ -87,35 +114,43 @@ object TorrentSessionConfig {
         pack.downloadRateLimit(0)
 
         // 6. Memory & socket buffer watermarks for gigabit/Wi-Fi 6 throughput
-        // On Android TV, allow an 8 MB disk write queue (2 MB on low-RAM) to absorb write stalls
-        // on external USB/NTFS storage without throttling libtorrent network requests.
-        val maxWatermark = when {
-            isLowRam -> 2 * 1024 * 1024
-            isTv -> 8 * 1024 * 1024
-            else -> 4 * 1024 * 1024
-        }
+        // On 64-bit Android TV, allow an 8 MB disk write queue (2 MB on low-RAM or 32-bit ARM)
+        // to absorb write stalls without exhausting 32-bit Scudo mmap address space.
+        val maxWatermark = resolveMaxQueuedDiskBytes(
+            isTv = isTv,
+            isLowRam = isLowRam,
+            is64Bit = is64Bit
+        )
         pack.setInteger(settings_pack.int_types.send_buffer_low_watermark.swigValue(), 64 * 1024)
         pack.setInteger(settings_pack.int_types.send_buffer_watermark.swigValue(), 1024 * 1024)
         pack.setInteger(settings_pack.int_types.send_buffer_watermark_factor.swigValue(), 150)
         pack.setInteger(settings_pack.int_types.max_queued_disk_bytes.swigValue(), maxWatermark)
+        if (!is64Bit) {
+            pack.setInteger(settings_pack.int_types.file_pool_size.swigValue(), 16)
+        }
 
         // 7. Optimized alert mask
         val mask = createOptimizedAlertMask()
         pack.setInteger(settings_pack.int_types.alert_mask.swigValue(), mask.to_int())
 
-        // Default native mmap_disk_io is multi-threaded and OS page-cache coherent.
-        // DO NOT call setPosixDiskIO() as it uses blocking synchronous pread/pwrite
-        // causing severe disk bottlenecks, peer stalls, and file cache collisions with NanoHTTPD.
-        if (sessionStateFile != null && sessionStateFile.isFile && sessionStateFile.length() in 1..65536) {
+        val usePosixDiskIo = shouldUsePosixDiskIO(is64Bit)
+        // On 64-bit Android, keep native mmap_disk_io (multi-threaded and OS page-cache coherent).
+        // On 32-bit Android (armeabi-v7a), switch to POSIX disk I/O so multi-GB 4K torrents cannot
+        // exhaust the 3 GB virtual address space and abort in scudo::dieOnMapUnmapError.
+        val params = if (sessionStateFile != null && sessionStateFile.isFile && sessionStateFile.length() in 1..65536) {
             try {
-                val params = SessionParams(sessionStateFile)
-                params.setSettings(pack)
-                return params
+                SessionParams(sessionStateFile).also { it.setSettings(pack) }
             } catch (e: Exception) {
                 Log.w(TAG, "Ignoring unreadable session state file, starting fresh DHT state: ${e.message}")
+                SessionParams(pack)
             }
+        } else {
+            SessionParams(pack)
         }
-        return SessionParams(pack)
+        if (usePosixDiskIo) {
+            params.setPosixDiskIO()
+        }
+        return params
     }
 
     /**

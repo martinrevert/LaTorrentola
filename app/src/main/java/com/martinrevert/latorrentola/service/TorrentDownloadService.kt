@@ -1273,10 +1273,12 @@ class TorrentDownloadService : Service() {
             false
         }
         val sessionStateFile = TorrentSessionConfig.resolveSessionStateFile(filesDir)
+        val is64Bit = android.os.Process.is64Bit()
         val sessionParams = TorrentSessionConfig.buildSessionParams(
             isTv = isTv,
             isLowRam = isLowRam,
-            sessionStateFile = sessionStateFile
+            sessionStateFile = sessionStateFile,
+            is64Bit = is64Bit
         )
         val manager = SessionManager()
         var pieceTracker: VerifiedPieceTracker? = null
