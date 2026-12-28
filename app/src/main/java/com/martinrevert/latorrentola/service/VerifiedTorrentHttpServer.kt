@@ -463,6 +463,9 @@ class VerifiedTorrentHttpServer(
         private var verifiedThrough = start - 1L
         private var raf: RandomAccessFile? = null
         private var rafPosition: Long = -1L
+        private var readBuffer: ByteArray? = null
+        private var bufferPos: Int = 0
+        private var bufferLimit: Int = 0
 
         private fun getOrOpenRaf(): RandomAccessFile {
             var r = raf
@@ -474,6 +477,19 @@ class VerifiedTorrentHttpServer(
             return r
         }
 
+        private fun getOrAllocateBuffer(): ByteArray {
+            var buf = readBuffer
+            if (buf == null) {
+                val size = minOf(
+                    VerifiedTorrentHttpServer.READ_BUFFER_BYTES.toLong(),
+                    maxOf(1L, end - start + 1L)
+                ).toInt()
+                buf = ByteArray(size)
+                readBuffer = buf
+            }
+            return buf
+        }
+
         private fun seekIfNeeded(r: RandomAccessFile, targetOffset: Long) {
             if (rafPosition != targetOffset) {
                 r.seek(targetOffset)
@@ -481,53 +497,28 @@ class VerifiedTorrentHttpServer(
             }
         }
 
-        /** Reads one byte after verifying the bounded piece range containing it. */
-        override fun read(): Int {
+        /**
+         * Refills [readBuffer] with up to [READ_BUFFER_BYTES] verified bytes starting at [currentOffset],
+         * never crossing [verifiedThrough] or [end].
+         */
+        private fun fillBuffer(): Int {
             if (currentOffset > end) return -1
             ensureVerified()
-            var r = getOrOpenRaf()
-            seekIfNeeded(r, currentOffset)
-            var value = r.read()
-            if (value < 0 && currentOffset <= end) {
-                for (retry in 1..10) {
-                    try { Thread.sleep(50) } catch (_: InterruptedException) { break }
-                    if (retry == 5) {
-                        try { raf?.close() } catch (_: Exception) {}
-                        raf = null
-                        rafPosition = -1L
-                    }
-                    r = getOrOpenRaf()
-                    r.seek(currentOffset)
-                    rafPosition = currentOffset
-                    value = r.read()
-                    if (value >= 0) break
-                }
-            }
-            if (value >= 0) {
-                currentOffset++
-                rafPosition = currentOffset
-                onOffsetAdvanced?.invoke(currentOffset)
-            } else {
-                rafPosition = -1L
-            }
-            return value
-        }
-
-        /** Reads only from the current verified chunk and never crosses into an unchecked range. */
-        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-            if (currentOffset > end) return -1
-            ensureVerified()
-            val safeLength = minOf(
-                length.toLong(),
+            val buf = getOrAllocateBuffer()
+            val toRead = minOf(
+                buf.size.toLong(),
                 verifiedThrough - currentOffset + 1L,
                 end - currentOffset + 1L
             ).toInt()
             var r = getOrOpenRaf()
             seekIfNeeded(r, currentOffset)
-            var count = r.read(buffer, offset, safeLength)
+            var count = r.read(buf, 0, toRead)
             if (count < 0 && currentOffset <= end) {
                 for (retry in 1..10) {
-                    try { Thread.sleep(50) } catch (_: InterruptedException) { break }
+                    try { Thread.sleep(50) } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        break
+                    }
                     if (retry == 5) {
                         try { raf?.close() } catch (_: Exception) {}
                         raf = null
@@ -536,18 +527,48 @@ class VerifiedTorrentHttpServer(
                     r = getOrOpenRaf()
                     r.seek(currentOffset)
                     rafPosition = currentOffset
-                    count = r.read(buffer, offset, safeLength)
+                    count = r.read(buf, 0, toRead)
                     if (count > 0) break
                 }
             }
             if (count > 0) {
-                currentOffset += count
-                rafPosition = currentOffset
-                onOffsetAdvanced?.invoke(currentOffset)
+                bufferPos = 0
+                bufferLimit = count
+                rafPosition = currentOffset + count
             } else {
+                bufferPos = 0
+                bufferLimit = 0
                 rafPosition = -1L
             }
             return count
+        }
+
+        /** Reads one byte after verifying the bounded piece range containing it. */
+        override fun read(): Int {
+            if (currentOffset > end) return -1
+            if (bufferPos >= bufferLimit && fillBuffer() <= 0) return -1
+            val buf = readBuffer ?: return -1
+            val value = buf[bufferPos++].toInt() and 0xFF
+            currentOffset++
+            onOffsetAdvanced?.invoke(currentOffset)
+            return value
+        }
+
+        /** Reads only from the current verified chunk and never crosses into an unchecked range. */
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+            if (offset < 0 || length < 0 || length > buffer.size - offset) {
+                throw IndexOutOfBoundsException("offset=$offset, length=$length, bufferSize=${buffer.size}")
+            }
+            if (length == 0) return 0
+            if (currentOffset > end) return -1
+            if (bufferPos >= bufferLimit && fillBuffer() <= 0) return -1
+            val buf = readBuffer ?: return -1
+            val toCopy = minOf(length, bufferLimit - bufferPos)
+            System.arraycopy(buf, bufferPos, buffer, offset, toCopy)
+            bufferPos += toCopy
+            currentOffset += toCopy
+            onOffsetAdvanced?.invoke(currentOffset)
+            return toCopy
         }
 
         /**
@@ -580,6 +601,9 @@ class VerifiedTorrentHttpServer(
             } catch (_: Exception) {}
             raf = null
             rafPosition = -1L
+            readBuffer = null
+            bufferPos = 0
+            bufferLimit = 0
         }
     }
 
@@ -591,6 +615,9 @@ class VerifiedTorrentHttpServer(
 
         /** Maximum timeout in ms to wait for a requested piece range to verify before failing. */
         const val RANGE_WAIT_TIMEOUT_MS = 30_000L
+
+        /** Internal sequential read buffer size (256 KB) to cut disk read syscalls ~16x vs NanoHTTPD's 16 KB loop. */
+        const val READ_BUFFER_BYTES = 256 * 1024
 
         /** Minimum byte interval required to unblock a stream read immediately. */
         const val MIN_VERIFIED_READ_BYTES = 256L * 1024L

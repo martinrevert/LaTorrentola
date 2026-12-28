@@ -17,6 +17,7 @@ import com.martinrevert.latorrentola.model.TMDB.TmdbTvSummary
 import com.martinrevert.latorrentola.model.YTS.Movie
 import com.martinrevert.latorrentola.model.torrent.TorrentDownload
 import com.martinrevert.latorrentola.network.OpenSubtitleResult
+import com.martinrevert.latorrentola.service.TorrentBufferState
 import com.martinrevert.latorrentola.service.TorrentDownloadService
 import com.martinrevert.latorrentola.service.VerifiedTorrentHttpServer
 import com.martinrevert.latorrentola.ui.components.isObsoleteSurfaceError
@@ -1680,6 +1681,46 @@ class LocalPlayerActivityTest {
         assertThat(LocalPlayerActivity.computeTimelineTickDelayMs(positionMs = -500L)).isEqualTo(1_000L)
         assertThat(LocalPlayerActivity.computeTimelineTickDelayMs(positionMs = 14_000L, playbackSpeed = 2f))
             .isEqualTo(500L)
+    }
+
+    @Test
+    fun `resolveStatsForNerdsTorrentSnapshot prefers live activeBuffer metrics over throttled Room record`() {
+        val stalePersisted = TorrentDownload(
+            infoHash = "0123456789abcdef0123456789abcdef01234567",
+            magnetUri = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            title = "Sample Movie",
+            state = TorrentDownloadService.STATE_READY,
+            progressPercent = 12,
+            mediaPath = "/tmp/sample.mkv",
+            castWhenReady = false,
+            updatedAtMillis = 1_000L,
+            numSeeds = 3,
+            numPeers = 5
+        )
+        val liveBuffer = TorrentBufferState(
+            infoHash = stalePersisted.infoHash,
+            title = stalePersisted.title,
+            state = TorrentDownloadService.STATE_READY,
+            readyProgress = 1.0f,
+            totalProgress = 0.64f,
+            downloadSpeedBytes = 4_200_000L,
+            numSeeds = 28,
+            numPeers = 41
+        )
+
+        val liveSnapshot = resolveStatsForNerdsTorrentSnapshot(stalePersisted, liveBuffer)
+        assertThat(liveSnapshot.progressPercent).isEqualTo(64)
+        assertThat(liveSnapshot.numSeeds).isEqualTo(28)
+        assertThat(liveSnapshot.numPeers).isEqualTo(41)
+        assertThat(liveSnapshot.state).isEqualTo(TorrentDownloadService.STATE_READY)
+        assertThat(liveSnapshot.downloadSpeedBytes).isEqualTo(4_200_000L)
+
+        val fallbackSnapshot = resolveStatsForNerdsTorrentSnapshot(stalePersisted, null)
+        assertThat(fallbackSnapshot.progressPercent).isEqualTo(12)
+        assertThat(fallbackSnapshot.numSeeds).isEqualTo(3)
+        assertThat(fallbackSnapshot.numPeers).isEqualTo(5)
+        assertThat(fallbackSnapshot.state).isEqualTo(TorrentDownloadService.STATE_READY)
+        assertThat(fallbackSnapshot.downloadSpeedBytes).isEqualTo(0L)
     }
 }
 

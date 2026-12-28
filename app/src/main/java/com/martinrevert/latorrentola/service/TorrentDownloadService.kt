@@ -1876,9 +1876,13 @@ class TorrentDownloadService : Service() {
                         isCheckingFiles = isCheckingFiles,
                         hasMediaTarget = mediaTarget != null
                     )
-                    val shouldUpdateDb = currentState != lastReportedState ||
-                        progress != lastReportedProgress ||
-                        (now - lastDbUpdateTime >= 5000L)
+                    val shouldUpdateDb = shouldPersistDownloadRecord(
+                        currentState = currentState,
+                        lastReportedState = lastReportedState,
+                        progress = progress,
+                        lastReportedProgress = lastReportedProgress,
+                        elapsedSinceLastUpdateMs = now - lastDbUpdateTime
+                    )
 
                     if (shouldUpdateDb) {
                         lastReportedState = currentState
@@ -2423,6 +2427,9 @@ class TorrentDownloadService : Service() {
                             )
                         )
                         updateDownloadRecord(request, STATE_READY, progress, target.file.absolutePath, numSeeds, numPeers)
+                        lastReportedState = STATE_READY
+                        lastReportedProgress = progress
+                        lastDbUpdateTime = System.currentTimeMillis()
                         if (openWhenReadyHashes.remove(infoHash)) {
                             dispatchReadyStreamLaunch(playerIntent)
                         }
@@ -3138,6 +3145,25 @@ class TorrentDownloadService : Service() {
                     pending
                 }
             }
+        }
+
+        internal const val DEFAULT_DB_UPDATE_INTERVAL_MS = 5_000L
+        internal const val READY_DB_UPDATE_INTERVAL_MS = 60_000L
+
+        @VisibleForTesting
+        internal fun shouldPersistDownloadRecord(
+            currentState: String,
+            lastReportedState: String,
+            progress: Int,
+            lastReportedProgress: Int,
+            elapsedSinceLastUpdateMs: Long
+        ): Boolean {
+            if (currentState != lastReportedState) return true
+            if (currentState == STATE_READY) {
+                return elapsedSinceLastUpdateMs >= READY_DB_UPDATE_INTERVAL_MS
+            }
+            return progress != lastReportedProgress ||
+                elapsedSinceLastUpdateMs >= DEFAULT_DB_UPDATE_INTERVAL_MS
         }
 
         @VisibleForTesting

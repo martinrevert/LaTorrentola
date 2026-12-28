@@ -514,4 +514,90 @@ class VerifiedTorrentHttpServerTest {
             server.stop()
         }
     }
+
+    @Test
+    fun `buffered 256KB stream preserves exact bytes across multi-chunk partial ranges and single-byte reads`() {
+        val totalSize = 700_000 // Spans multiple 256 KB read buffers
+        val expected = ByteArray(totalSize) { i -> ((i * 31 + 17) and 0xFF).toByte() }
+        val file = tempFolder.newFile("buffered_multi_chunk.mkv")
+        file.writeBytes(expected)
+        val server = VerifiedTorrentHttpServer(
+            mediaFile = file,
+            expectedLength = file.length(),
+            accessToken = "buftoken",
+            isRangeVerified = { _, _ -> true }
+        )
+        server.startServer()
+        try {
+            val rangeStart = 100_000
+            val rangeEnd = 650_000
+            val session = mockSession(
+                NanoHTTPD.Method.GET,
+                "/buftoken/buffered_multi_chunk.mkv",
+                mapOf("range" to "bytes=$rangeStart-$rangeEnd")
+            )
+            val response = server.serve(session)
+            assertThat(response.status).isEqualTo(NanoHTTPD.Response.Status.PARTIAL_CONTENT)
+            val actual = java.io.ByteArrayOutputStream()
+            response.data.use { stream ->
+                // Mix single-byte read (including bytes >= 0x80) and 16 KB reads like NanoHTTPD
+                val firstByte = stream.read()
+                assertThat(firstByte).isEqualTo(expected[rangeStart].toInt() and 0xFF)
+                actual.write(firstByte)
+
+                val chunk = ByteArray(16 * 1024)
+                while (true) {
+                    val read = stream.read(chunk)
+                    if (read < 0) break
+                    actual.write(chunk, 0, read)
+                }
+            }
+            val expectedSlice = expected.copyOfRange(rangeStart, rangeEnd + 1)
+            assertThat(actual.toByteArray()).isEqualTo(expectedSlice)
+        } finally {
+            server.stop()
+        }
+    }
+
+    @Test
+    fun `read with invalid offset or length throws IndexOutOfBoundsException before verifying range`() {
+        val file = tempFolder.newFile("bounds_check.mkv")
+        file.writeBytes(ByteArray(1024) { 1 })
+        var rangeChecked = false
+        val server = VerifiedTorrentHttpServer(
+            mediaFile = file,
+            expectedLength = file.length(),
+            accessToken = "boundstoken",
+            isRangeVerified = { _, _ ->
+                rangeChecked = true
+                false
+            }
+        )
+        server.startServer()
+        try {
+            val session = mockSession(NanoHTTPD.Method.GET, "/boundstoken/bounds_check.mkv")
+            val response = server.serve(session)
+            val buf = ByteArray(16)
+            response.data.use { stream ->
+                val cases = listOf(
+                    -1 to 0,
+                    0 to -1,
+                    10 to 8,
+                    17 to 0
+                )
+                for (case in cases) {
+                    var threw = false
+                    try {
+                        stream.read(buf, case.first, case.second)
+                    } catch (_: IndexOutOfBoundsException) {
+                        threw = true
+                    }
+                    assertThat(threw).isTrue()
+                }
+            }
+            assertThat(rangeChecked).isFalse()
+        } finally {
+            server.stop()
+        }
+    }
 }

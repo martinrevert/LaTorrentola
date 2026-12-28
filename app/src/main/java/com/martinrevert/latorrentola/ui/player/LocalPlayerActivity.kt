@@ -256,6 +256,7 @@ import com.martinrevert.latorrentola.network.UserLibraryRepository
 import com.martinrevert.latorrentola.network.YtsRepository
 import com.martinrevert.latorrentola.model.torrent.TorrentDownload
 import com.martinrevert.latorrentola.service.PlaybackService
+import com.martinrevert.latorrentola.service.TorrentBufferState
 import com.martinrevert.latorrentola.service.TorrentDownloadService
 import com.martinrevert.latorrentola.service.VerifiedTorrentHttpServer
 import com.martinrevert.latorrentola.service.streaming.Ac3TranscodingAudioSink
@@ -7127,12 +7128,9 @@ fun StatsForNerdsOverlay(
                     if (torrent != null) {
                         val activeBuffer = TorrentDownloadService.activeBufferState.value
                             ?.takeIf { it.infoHash.equals(torrentInfoHash, ignoreCase = true) }
-                        torrentSnapshot = StatsForNerdsTorrentSnapshot(
-                            progressPercent = torrent.progressPercent,
-                            numSeeds = torrent.numSeeds,
-                            numPeers = torrent.numPeers,
-                            state = torrent.state,
-                            downloadSpeedBytes = activeBuffer?.downloadSpeedBytes ?: 0L
+                        torrentSnapshot = resolveStatsForNerdsTorrentSnapshot(
+                            torrent = torrent,
+                            activeBuffer = activeBuffer
                         )
                     } else {
                         torrentSnapshot = null
@@ -7254,13 +7252,29 @@ private data class StatsForNerdsLocalSnapshot(
     val bufferSeconds: Long
 )
 
-private data class StatsForNerdsTorrentSnapshot(
+internal data class StatsForNerdsTorrentSnapshot(
     val progressPercent: Int,
     val numSeeds: Int,
     val numPeers: Int,
     val state: String,
     val downloadSpeedBytes: Long
 )
+
+internal fun resolveStatsForNerdsTorrentSnapshot(
+    torrent: TorrentDownload,
+    activeBuffer: TorrentBufferState?
+): StatsForNerdsTorrentSnapshot {
+    val progressPercent = activeBuffer?.let {
+        maxOf((it.totalProgress * 100f).toInt().coerceIn(0, 100), torrent.progressPercent)
+    } ?: torrent.progressPercent
+    return StatsForNerdsTorrentSnapshot(
+        progressPercent = progressPercent,
+        numSeeds = activeBuffer?.numSeeds ?: torrent.numSeeds,
+        numPeers = activeBuffer?.numPeers ?: torrent.numPeers,
+        state = activeBuffer?.state ?: torrent.state,
+        downloadSpeedBytes = activeBuffer?.downloadSpeedBytes ?: 0L
+    )
+}
 
 /**
  * Formats the optional live transfer rate segment for Stats for Nerds.

@@ -1111,4 +1111,51 @@ class TorrentDownloadServiceTest {
             99, StreamingPiecePlanner.IMMEDIATE_DEADLINE_MS + 150
         )
     }
+
+    @Test
+    fun `shouldPersistDownloadRecord throttles STATE_READY writes to 60s while keeping other states responsive`() {
+        // State transition into STATE_READY persists immediately
+        assertThat(
+            TorrentDownloadService.shouldPersistDownloadRecord(
+                currentState = TorrentDownloadService.STATE_READY,
+                lastReportedState = TorrentDownloadService.STATE_BUFFERING,
+                progress = 10,
+                lastReportedProgress = 10,
+                elapsedSinceLastUpdateMs = 0L
+            )
+        ).isTrue()
+
+        // Staying in STATE_READY skips DB writes before 60s even when progress advances
+        assertThat(
+            TorrentDownloadService.shouldPersistDownloadRecord(
+                currentState = TorrentDownloadService.STATE_READY,
+                lastReportedState = TorrentDownloadService.STATE_READY,
+                progress = 25,
+                lastReportedProgress = 24,
+                elapsedSinceLastUpdateMs = 59_999L
+            )
+        ).isFalse()
+
+        // Staying in STATE_READY persists once 60s have elapsed
+        assertThat(
+            TorrentDownloadService.shouldPersistDownloadRecord(
+                currentState = TorrentDownloadService.STATE_READY,
+                lastReportedState = TorrentDownloadService.STATE_READY,
+                progress = 25,
+                lastReportedProgress = 25,
+                elapsedSinceLastUpdateMs = 60_000L
+            )
+        ).isTrue()
+
+        // Non-ready states (e.g. STATE_BUFFERING) still persist on 1% progress changes or 5s cadence
+        assertThat(
+            TorrentDownloadService.shouldPersistDownloadRecord(
+                currentState = TorrentDownloadService.STATE_BUFFERING,
+                lastReportedState = TorrentDownloadService.STATE_BUFFERING,
+                progress = 5,
+                lastReportedProgress = 4,
+                elapsedSinceLastUpdateMs = 1_000L
+            )
+        ).isTrue()
+    }
 }
