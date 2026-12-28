@@ -17,6 +17,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.martinrevert.latorrentola.ui.navigation.findActivity
 import android.content.Intent
 import android.net.Uri
@@ -24,6 +25,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.util.Log
+import com.martinrevert.latorrentola.service.streaming.TorrentStreamDiagnostics
 import com.martinrevert.latorrentola.utils.AppLogger
 import android.view.WindowManager
 import androidx.fragment.app.FragmentActivity
@@ -146,7 +148,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -290,6 +291,8 @@ import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -826,19 +829,23 @@ class LocalPlayerActivity : FragmentActivity() {
                             }
                         }
 
-                        val activeTorrentBuffer by TorrentDownloadService.activeBufferState.collectAsStateWithLifecycle()
+                        val isActiveTorrentCompletedFlow = remember(torrentInfoHash) {
+                            TorrentDownloadService.activeBufferState
+                                .map { buffer ->
+                                    torrentInfoHash.isNotBlank() &&
+                                        buffer?.infoHash.equals(torrentInfoHash, ignoreCase = true) &&
+                                        buffer?.state == TorrentDownloadService.STATE_COMPLETED
+                                }
+                                .distinctUntilChanged()
+                        }
+                        val isActiveTorrentCompleted by isActiveTorrentCompletedFlow.collectAsStateWithLifecycle(initialValue = false)
                         var isTorrentCompleted by remember(torrentInfoHash, isPartialTorrentStream) {
                             mutableStateOf(torrentInfoHash.isNotBlank() && !isPartialTorrentStream)
                         }
-                        LaunchedEffect(torrentInfoHash, isPartialTorrentStream, activeTorrentBuffer?.infoHash, activeTorrentBuffer?.state) {
+                        LaunchedEffect(torrentInfoHash, isPartialTorrentStream, isActiveTorrentCompleted) {
                             if (torrentInfoHash.isBlank()) {
                                 isTorrentCompleted = false
-                            } else if (!isPartialTorrentStream) {
-                                isTorrentCompleted = true
-                            } else if (
-                                activeTorrentBuffer?.infoHash.equals(torrentInfoHash, ignoreCase = true) &&
-                                activeTorrentBuffer?.state == TorrentDownloadService.STATE_COMPLETED
-                            ) {
+                            } else if (!isPartialTorrentStream || isActiveTorrentCompleted) {
                                 isTorrentCompleted = true
                             } else {
                                 val dbState = withContext(Dispatchers.IO) {
@@ -1182,14 +1189,14 @@ class LocalPlayerActivity : FragmentActivity() {
                     }
 
                     if (showNextEpisodeDialog) {
-                        val nextData by tvPlayerViewModel.nextEpisodeData.collectAsState()
-                        val releases by tvPlayerViewModel.nextEpisodeReleases.collectAsState()
-                        val releasesByQuality by tvPlayerViewModel.nextEpisodeReleasesByQuality.collectAsState()
-                        val downloadedHashes by tvPlayerViewModel.downloadedHashes.collectAsState()
-                        val evaluation by tvPlayerViewModel.nextEpisodeEvaluation.collectAsState()
-                        val isLoading by tvPlayerViewModel.isLoading.collectAsState()
-                        val error by tvPlayerViewModel.error.collectAsState()
-                        val allDownloads by torrentDownloadDao.observeAll().collectAsState(initial = emptyList())
+                        val nextData by tvPlayerViewModel.nextEpisodeData.collectAsStateWithLifecycle()
+                        val releases by tvPlayerViewModel.nextEpisodeReleases.collectAsStateWithLifecycle()
+                        val releasesByQuality by tvPlayerViewModel.nextEpisodeReleasesByQuality.collectAsStateWithLifecycle()
+                        val downloadedHashes by tvPlayerViewModel.downloadedHashes.collectAsStateWithLifecycle()
+                        val evaluation by tvPlayerViewModel.nextEpisodeEvaluation.collectAsStateWithLifecycle()
+                        val isLoading by tvPlayerViewModel.isLoading.collectAsStateWithLifecycle()
+                        val error by tvPlayerViewModel.error.collectAsStateWithLifecycle()
+                        val allDownloads by torrentDownloadDao.observeAll().collectAsStateWithLifecycle(initialValue = emptyList())
                         val activeBuffer by TorrentDownloadService.activeBufferState.collectAsStateWithLifecycle()
                         val castRouteState = rememberCastRouteState()
                         val handlingMode = remember(preferenceManager) { preferenceManager.getTorrentHandlingMode() }
@@ -5298,6 +5305,78 @@ fun PlayerControlsOverlay(
     }
 
     val isPartialTorrent = torrentInfoHash.isNotBlank() && !isTorrentCompleted
+
+    // Emit low-frequency (0.5 Hz) + state-change ExoPlayer buffer diagnostics for active partial
+    // torrent streams when diagnostics are enabled (debug or `log.tag.TorrentStreamDiag DEBUG`),
+    // scoped to Lifecycle.State.STARTED so background/release sessions incur zero polling overhead.
+    LaunchedEffect(controller, torrentInfoHash, isPartialTorrent, lifecycleOwner) {
+        if (!isPartialTorrent || !TorrentStreamDiagnostics.isEnabled()) return@LaunchedEffect
+        var rebufferCount = 0
+        var rebufferTotalMs = 0L
+        var bufferingStartedAtMs = 0L
+        var lastState = controller.playbackState
+
+        fun stateLabel(state: Int): String = when (state) {
+            Player.STATE_IDLE -> "IDLE"
+            Player.STATE_BUFFERING -> "BUFFERING"
+            Player.STATE_READY -> "READY"
+            Player.STATE_ENDED -> "ENDED"
+            else -> "UNKNOWN($state)"
+        }
+
+        fun emitDiag(event: String) {
+            val nowMs = SystemClock.elapsedRealtime()
+            val ongoingRebufMs = if (bufferingStartedAtMs > 0L) (nowMs - bufferingStartedAtMs).coerceAtLeast(0L) else 0L
+            val pos = controller.currentPosition.coerceAtLeast(0L)
+            val dur = controller.duration.coerceAtLeast(0L)
+            val bufAhead = (controller.bufferedPosition - pos).coerceAtLeast(0L)
+            TorrentStreamDiagnostics.logPlayerTick(
+                TorrentStreamDiagnostics.formatPlayerTick(
+                    infoHash = torrentInfoHash,
+                    event = event,
+                    playbackStateLabel = stateLabel(controller.playbackState),
+                    isPlaying = controller.isPlaying,
+                    positionMs = pos,
+                    durationMs = dur,
+                    exoBufferAheadMs = bufAhead,
+                    rebufferCount = rebufferCount,
+                    rebufferTotalMs = rebufferTotalMs + ongoingRebufMs
+                )
+            )
+        }
+
+        val diagListener = object : Player.Listener {
+            override fun onPlaybackStateChanged(state: Int) {
+                val nowMs = SystemClock.elapsedRealtime()
+                if (state == Player.STATE_BUFFERING && lastState != Player.STATE_BUFFERING) {
+                    if (lastState == Player.STATE_READY) {
+                        rebufferCount++
+                        bufferingStartedAtMs = nowMs
+                    }
+                } else if (state != Player.STATE_BUFFERING && bufferingStartedAtMs > 0L) {
+                    rebufferTotalMs += (nowMs - bufferingStartedAtMs).coerceAtLeast(0L)
+                    bufferingStartedAtMs = 0L
+                }
+                lastState = state
+                emitDiag("STATE")
+            }
+        }
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            controller.addListener(diagListener)
+            try {
+                emitDiag("START")
+                while (true) {
+                    delay(2_000.milliseconds)
+                    if (controller.playbackState != Player.STATE_ENDED) {
+                        emitDiag("TICK")
+                    }
+                }
+            } finally {
+                controller.removeListener(diagListener)
+            }
+        }
+    }
+
     val isTimelineInteractive = controlsVisible || isScrubbing
     val shouldPollTimeline = LocalPlayerActivity.shouldPollControlsTimeline(
         controlsVisible = controlsVisible,

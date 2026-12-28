@@ -41,7 +41,10 @@ class TorrentSessionConfigTest {
 
         assertThat(
             TorrentSessionConfig.resolveMaxQueuedDiskBytes(isTv = true, isLowRam = false, is64Bit = false)
-        ).isEqualTo(2 * 1024 * 1024)
+        ).isEqualTo(6 * 1024 * 1024)
+        assertThat(
+            TorrentSessionConfig.resolveMaxQueuedDiskBytes(isTv = true, isLowRam = true, is64Bit = false)
+        ).isEqualTo(4 * 1024 * 1024)
         assertThat(
             TorrentSessionConfig.resolveMaxQueuedDiskBytes(isTv = true, isLowRam = false, is64Bit = true)
         ).isEqualTo(8 * 1024 * 1024)
@@ -53,6 +56,9 @@ class TorrentSessionConfigTest {
         assertThat(TorrentSessionConfig.resolveInRequestQueueLimit(is64Bit = false)).isEqualTo(800)
         assertThat(TorrentSessionConfig.resolveOutRequestQueueLimit(is64Bit = true)).isEqualTo(1500)
         assertThat(TorrentSessionConfig.resolveInRequestQueueLimit(is64Bit = true)).isEqualTo(2000)
+        assertThat(TorrentSessionConfig.resolveConnectionsLimit(isTv = true, isLowRam = false, is64Bit = false)).isEqualTo(45)
+        assertThat(TorrentSessionConfig.resolveConnectionsLimit(isTv = true, isLowRam = false, is64Bit = true)).isEqualTo(100)
+        assertThat(TorrentSessionConfig.resolveConnectionsLimit(isTv = false, isLowRam = false, is64Bit = true)).isEqualTo(180)
     }
 
     @Test
@@ -70,8 +76,8 @@ class TorrentSessionConfigTest {
         assertThat(sp.getBoolean(settings_pack.bool_types.announce_to_all_trackers.swigValue())).isTrue()
         assertThat(sp.getBoolean(settings_pack.bool_types.prioritize_partial_pieces.swigValue())).isTrue()
         assertThat(sp.getInteger(settings_pack.int_types.max_out_request_queue.swigValue())).isEqualTo(1500)
-        assertThat(sp.getInteger(settings_pack.int_types.request_timeout.swigValue())).isEqualTo(10)
-        assertThat(sp.getInteger(settings_pack.int_types.piece_timeout.swigValue())).isEqualTo(10)
+        assertThat(sp.getInteger(settings_pack.int_types.request_timeout.swigValue())).isEqualTo(6)
+        assertThat(sp.getInteger(settings_pack.int_types.piece_timeout.swigValue())).isEqualTo(6)
         assertThat(sp.activeSeeds()).isEqualTo(0)
         assertThat(sp.uploadRateLimit()).isEqualTo(0)
         assertThat(sp.getInteger(settings_pack.int_types.aio_threads.swigValue())).isEqualTo(1)
@@ -80,12 +86,12 @@ class TorrentSessionConfigTest {
     }
 
     @Test
-    fun `buildSessionParams keeps 2 MB disk queue on low-RAM TV devices`() {
+    fun `buildSessionParams keeps 4 MB disk queue on low-RAM TV devices`() {
         assumeTrue("Native libtorrent4j not available on host JVM", nativeLoaded)
         val params = TorrentSessionConfig.buildSessionParams(isTv = true, isLowRam = true)
         val sp = params.settings
 
-        assertThat(sp.getInteger(settings_pack.int_types.max_queued_disk_bytes.swigValue())).isEqualTo(2 * 1024 * 1024)
+        assertThat(sp.getInteger(settings_pack.int_types.max_queued_disk_bytes.swigValue())).isEqualTo(4 * 1024 * 1024)
     }
 
     @Test

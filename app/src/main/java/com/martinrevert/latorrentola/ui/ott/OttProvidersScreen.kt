@@ -36,11 +36,11 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -107,8 +107,8 @@ fun OttProvidersScreen(
     }
 
     val content = @Composable {
-        val uiState by viewModel.uiState.collectAsState()
-        val lastClickedProviderId by viewModel.lastClickedProviderId.collectAsState()
+        val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+        val lastClickedProviderId by viewModel.lastClickedProviderId.collectAsStateWithLifecycle()
         val gridState = rememberLazyGridState()
         val firstCardFocusRequester = remember { FocusRequester() }
 

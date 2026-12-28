@@ -23,10 +23,10 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -61,13 +61,13 @@ fun TvGenreResultsScreen(
     onSeriesClick: (TmdbTvSummary) -> Unit,
     onBackClick: () -> Unit
 ) {
-    val uiState by viewModel.uiState.collectAsState()
-    val selectedSort by viewModel.sort.collectAsState()
-    val descending by viewModel.descending.collectAsState()
-    val genres by viewModel.genres.collectAsState()
-    val genreCatalogError by viewModel.genreCatalogError.collectAsState()
-    val isLoadingMore by viewModel.isLoadingMore.collectAsState()
-    val lastClickedSeriesId by viewModel.lastClickedSeriesId.collectAsState()
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val selectedSort by viewModel.sort.collectAsStateWithLifecycle()
+    val descending by viewModel.descending.collectAsStateWithLifecycle()
+    val genres by viewModel.genres.collectAsStateWithLifecycle()
+    val genreCatalogError by viewModel.genreCatalogError.collectAsStateWithLifecycle()
+    val isLoadingMore by viewModel.isLoadingMore.collectAsStateWithLifecycle()
+    val lastClickedSeriesId by viewModel.lastClickedSeriesId.collectAsStateWithLifecycle()
     val gridState = rememberLazyGridState()
     val sortFocusRequester = remember { FocusRequester() }
     val coroutineScope = rememberCoroutineScope()

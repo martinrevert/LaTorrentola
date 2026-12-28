@@ -4,25 +4,27 @@ import org.libtorrent4j.Priority
 
 /**
  * Dynamic post-startup streaming download mode governing how libtorrent's piece picker
- * balances immediate playhead protection against full-swarm rarest-first throughput.
+ * balances immediate playhead protection against nearby-piece parallelism and swarm throughput.
  */
 enum class StreamingDownloadMode {
     /**
-     * Playhead protection mode: `TorrentFlags.SEQUENTIAL_DOWNLOAD` stays ENABLED, pieces ahead
-     * of the active window stay `Priority.DEFAULT` (strictly ascending order after the playhead),
-     * and skipped pieces behind the playhead drop to `Priority.LOW`.
+     * Emergency / startup playhead protection: `TorrentFlags.SEQUENTIAL_DOWNLOAD` is ENABLED
+     * while the byte-budgeted priority gradient (`TOP_PRIORITY` head -> `SIX` near -> `FIVE` medium
+     * -> `LOW` far/behind) focuses all peers on building an initial contiguous runway.
      */
     STRICT_SEQUENTIAL,
 
     /**
-     * Healthy runway mode (large contiguous cushion + >= 1.5x bitrate speed headroom):
-     * `TorrentFlags.SEQUENTIAL_DOWNLOAD` is UNSET so spare peers can fetch rarest-first pieces
-     * outside the sliding sequential window at `Priority.LOW`.
+     * Balanced streaming workhorse (sustained on both slow ~1.9 MB/s links and fast links once
+     * a modest contiguous runway is built): `TorrentFlags.SEQUENTIAL_DOWNLOAD` is UNSET so peers
+     * never stall on head-of-line blocking, while `setSequentialRange` + the 4-band byte-budgeted
+     * gradient (`TOP_PRIORITY` 16 MB head with realistic deadlines -> `SIX` +48 MB near -> `FIVE`
+     * +128 MB medium horizon -> `LOW` far/behind) keeps useful peers downloading nearby pieces first.
      */
     HYBRID_PROTECTED,
 
     /**
-     * Abundant runway (3 min+ ahead & >= 2.0x bitrate), late-stage (>= 80% verified with safe runway),
+     * Abundant runway (2.5 min+ ahead & >= 1.6x bitrate), late-stage (>= 80% verified with safe runway),
      * or contiguous verification all the way to EOF: `TorrentFlags.SEQUENTIAL_DOWNLOAD` is UNSET
      * and non-window pieces relax to `Priority.DEFAULT` for maximum swarm completion speed.
      */
@@ -30,8 +32,8 @@ enum class StreamingDownloadMode {
 }
 
 /**
- * Calculates priority windows, staggered staircase deadlines, sliding sequential bounds,
- * and bitrate/runway-aware dynamic download modes for torrent streaming.
+ * Calculates byte-budgeted priority gradients, realistic head-only piece deadlines, sliding
+ * sequential bounds, and bitrate/runway-aware dynamic download modes for torrent streaming.
  */
 class StreamingPiecePlanner(
     val fileOffset: Long,
@@ -48,47 +50,58 @@ class StreamingPiecePlanner(
         const val MP4_TAIL_BYTES = 2_000_000L // 2 MB
         const val MKV_TAIL_BYTES = 5_000_000L // 5 MB
         const val INITIAL_TAIL_PROBE_BYTES = 1_024_000L // 1 MB fast initial tail probe for TTFF
-        const val LOOKAHEAD_PIECES_DEFAULT = 32
+
+        // Byte-budgeted sliding gradient zones (independent of torrent piece size: 256 KB .. 8 MB)
+        const val EMERGENCY_HEAD_BYTES = 16L * 1024L * 1024L // 16 MB immediate head (TOP_PRIORITY + deadlines)
+        const val NEAR_LOOKAHEAD_BYTES = 48L * 1024L * 1024L // +48 MB near cushion (Priority.SIX, no deadlines)
+        const val MEDIUM_HORIZON_BYTES = 128L * 1024L * 1024L // +128 MB medium horizon (Priority.FIVE, no deadlines)
+
+        const val MIN_EMERGENCY_HEAD_PIECES = 2
+        const val MAX_EMERGENCY_HEAD_PIECES = 6
+        const val MIN_NEAR_LOOKAHEAD_PIECES = 4
+        const val MAX_NEAR_LOOKAHEAD_PIECES = 32
+        const val MIN_MEDIUM_HORIZON_PIECES = 8
+        const val MAX_MEDIUM_HORIZON_PIECES = 64
+
         const val SEQUENTIAL_WINDOW_PIECES = 48
         const val SEEK_JUMP_THRESHOLD_PIECES = 16
         const val CRITICAL_HEAD_PIECES = 4
         const val RESUME_CRITICAL_PIECES = 8
         const val IMMEDIATE_DEADLINE_MS = 150
-        const val LOOKAHEAD_BASE_DEADLINE_MS = 400
-        const val LOOKAHEAD_STEP_DEADLINE_MS = 100
-        const val MAX_DEADLINE_MS = 3000
+        const val MIN_REALISTIC_PIECE_MS = 500
+        const val MAX_REALISTIC_PIECE_MS = 4000
+        const val MAX_DEADLINE_MS = 12_000
 
         // Dynamic 3-tier bitrate + runway hysteresis thresholds
         const val DEFAULT_FALLBACK_DURATION_SEC = 5_400L // 90 min fallback when duration is unknown
         const val MIN_ESTIMATED_BITRATE_BPS = 256L * 1024L // 256 KB/s floor
         const val MAX_ESTIMATED_BITRATE_BPS = 10L * 1024L * 1024L // 10 MB/s ceiling
 
-        const val HYBRID_PROMOTE_RUNWAY_SEC = 90L // 90s contiguous runway to leave STRICT_SEQUENTIAL
-        const val STRICT_REENTER_RUNWAY_SEC = 45L // 45s hysteresis floor to re-engage STRICT_SEQUENTIAL
-        const val FULL_PROMOTE_RUNWAY_SEC = 180L // 180s (3 min) contiguous runway for FULL_RAREST_FIRST
+        // Balanced thresholds: allow HYBRID_PROTECTED gradient on tight ~1.9 MB/s links once a
+        // ~35s runway exists, with zero-cooldown re-entry to STRICT_SEQUENTIAL if runway < 18s.
+        const val HYBRID_PROMOTE_RUNWAY_SEC = 35L
+        const val STRICT_REENTER_RUNWAY_SEC = 18L
+        const val FULL_PROMOTE_RUNWAY_SEC = 150L
 
-        const val HYBRID_PROMOTE_MIN_BYTES = 128L * 1024L * 1024L // 128 MB floor
-        const val HYBRID_PROMOTE_MAX_BYTES = 384L * 1024L * 1024L // 384 MB cap
-        const val STRICT_REENTER_MIN_BYTES = 64L * 1024L * 1024L // 64 MB floor
-        const val STRICT_REENTER_MAX_BYTES = 192L * 1024L * 1024L // 192 MB cap
-        const val FULL_PROMOTE_MIN_BYTES = 256L * 1024L * 1024L // 256 MB floor
-        const val FULL_PROMOTE_MAX_BYTES = 512L * 1024L * 1024L // 512 MB cap
+        const val HYBRID_PROMOTE_MIN_BYTES = 48L * 1024L * 1024L // 48 MB floor
+        const val HYBRID_PROMOTE_MAX_BYTES = 160L * 1024L * 1024L // 160 MB cap
+        const val STRICT_REENTER_MIN_BYTES = 24L * 1024L * 1024L // 24 MB floor
+        const val STRICT_REENTER_MAX_BYTES = 80L * 1024L * 1024L // 80 MB cap
+        const val FULL_PROMOTE_MIN_BYTES = 192L * 1024L * 1024L // 192 MB floor
+        const val FULL_PROMOTE_MAX_BYTES = 384L * 1024L * 1024L // 384 MB cap
 
-        const val SMALL_FILE_HYBRID_RATIO = 0.20 // 20% contiguous ahead for smaller files
+        const val SMALL_FILE_HYBRID_RATIO = 0.15 // 15% contiguous ahead for smaller files
         const val SMALL_FILE_FULL_RATIO = 0.35 // 35% contiguous ahead for smaller files
 
-        const val HYBRID_PROMOTE_SPEED_RATIO = 1.5 // Need >= 1.5x bitrate to spare bandwidth on rarest-first
-        const val STRICT_REENTER_SPEED_RATIO = 1.2 // Re-engage STRICT_SEQUENTIAL if speed < 1.2x bitrate
-        const val FULL_PROMOTE_SPEED_RATIO = 2.0 // Need >= 2.0x bitrate for full rarest-first before late stage
+        const val HYBRID_PROMOTE_SPEED_RATIO = 0.55 // Allow balanced gradient when 35s+ runway exists even on tight links
+        const val STRICT_REENTER_SPEED_RATIO = 0.45 // Snap back to STRICT_SEQUENTIAL on severe speed collapse
+        const val FULL_PROMOTE_SPEED_RATIO = 1.60 // Need >= 1.6x bitrate for full rarest-first before late stage
 
         const val ADAPTIVE_RAREST_FIRST_PROGRESS_THRESHOLD = 0.80f // Late stage (>= 80% verified)
 
         /**
          * Calculates proportional, adaptive startup buffer size based on file size.
-         * 0.3% of file size, clamped between 8 MB and 32 MB:
-         * - 700 MB - 2 GB (720p/1080p): 8 MB buffer (~30-60s of playback)
-         * - 4 GB - 8 GB (High-bitrate 1080p): 12-24 MB buffer (~25s of playback)
-         * - 15 GB - 50 GB (4K UHD Remux): 32 MB max buffer (~10-15s of playback)
+         * 0.3% of file size, clamped between 8 MB and 32 MB.
          */
         fun calculateStartupBufferBytes(fileLength: Long): Long {
             if (fileLength <= 0L) return MIN_STARTUP_BUFFER_BYTES
@@ -110,8 +123,6 @@ class StreamingPiecePlanner(
 
         /**
          * Calculates the fast initial tail probe bytes required before launching the player.
-         * Capped at 1 MB so 4K remuxes don't wait on 8 MB of tail pieces before first frame,
-         * while any additional Cues/moov bytes are fetched on-demand via [planForRange].
          */
         fun calculateInitialTailBytes(fileLength: Long): Long {
             if (fileLength <= 0L) return 0L
@@ -120,6 +131,18 @@ class StreamingPiecePlanner(
     }
 
     private var lastPlannedPiece: Int = -1
+
+    val emergencyHeadPieceCount: Int = (
+        EMERGENCY_HEAD_BYTES / maxOf(1, pieceLength).toLong()
+    ).toInt().coerceIn(MIN_EMERGENCY_HEAD_PIECES, MAX_EMERGENCY_HEAD_PIECES)
+
+    val nearLookaheadPieceCount: Int = (
+        NEAR_LOOKAHEAD_BYTES / maxOf(1, pieceLength).toLong()
+    ).toInt().coerceIn(MIN_NEAR_LOOKAHEAD_PIECES, MAX_NEAR_LOOKAHEAD_PIECES)
+
+    val mediumHorizonPieceCount: Int = (
+        MEDIUM_HORIZON_BYTES / maxOf(1, pieceLength).toLong()
+    ).toInt().coerceIn(MIN_MEDIUM_HORIZON_PIECES, MAX_MEDIUM_HORIZON_PIECES)
 
     val startupPieceEnd: Int = (
         (fileOffset + minOf(maxOf(0L, fileLength - 1L), startupBufferBytes)) / pieceLength
@@ -132,6 +155,34 @@ class StreamingPiecePlanner(
     val initialTailPieceStart: Int = (
         (fileOffset + maxOf(0L, fileLength - initialTailBytes)) / pieceLength
     ).toInt().coerceIn(firstPiece, lastPiece)
+
+    /**
+     * Computes a realistic `setPieceDeadline` value in milliseconds for an unverified emergency-head
+     * piece at [unverifiedRank] (`0` = immediate next piece). Scaling by `pieceLength / speed`
+     * prevents libtorrent from expiring all deadlines simultaneously on slow links (e.g. 8 MB pieces
+     * at 1.9 MB/s) and wasting bandwidth on duplicate endgame block requests.
+     */
+    fun calculatePieceDeadlineMs(
+        unverifiedRank: Int,
+        downloadRateBytesPerSec: Long = 0L
+    ): Int {
+        val rank = unverifiedRank.coerceAtLeast(0)
+        // Keep rank 0 (the single blocking frontier piece) responsive (600ms) to rescue from slow
+        // peers without triggering excessive duplicate-block waste (250ms caused ~6 MB waste), while
+        // rank >= 1 uses realistic speed-scaled deadlines.
+        if (rank == 0) {
+            return if (downloadRateBytesPerSec <= 0L) IMMEDIATE_DEADLINE_MS else 600
+        }
+        if (downloadRateBytesPerSec <= 0L) {
+            return (IMMEDIATE_DEADLINE_MS + rank * 250).coerceAtMost(MAX_DEADLINE_MS)
+        }
+        val estPieceMs = ((pieceLength.toLong() * 1000L) / downloadRateBytesPerSec)
+            .coerceIn(MIN_REALISTIC_PIECE_MS.toLong(), MAX_REALISTIC_PIECE_MS.toLong())
+            .toInt()
+        val baseMs = maxOf(IMMEDIATE_DEADLINE_MS, estPieceMs / 2)
+        val stepMs = maxOf(500, estPieceMs)
+        return (baseMs + rank * stepMs).coerceAtMost(MAX_DEADLINE_MS)
+    }
 
     /**
      * Calculates the piece index for a given playback position in milliseconds.
@@ -203,7 +254,7 @@ class StreamingPiecePlanner(
             (bitrate * FULL_PROMOTE_RUNWAY_SEC).coerceIn(FULL_PROMOTE_MIN_BYTES, FULL_PROMOTE_MAX_BYTES)
         )
 
-        val hasHybridSpeedHeadroom = downloadRateBytesPerSec >= (bitrate * HYBRID_PROMOTE_SPEED_RATIO).toLong()
+        val hasHybridSpeed = downloadRateBytesPerSec >= (bitrate * HYBRID_PROMOTE_SPEED_RATIO).toLong()
         val hasSafeSustainedSpeed = downloadRateBytesPerSec >= (bitrate * STRICT_REENTER_SPEED_RATIO).toLong()
         val hasFullSpeedHeadroom = downloadRateBytesPerSec >= (bitrate * FULL_PROMOTE_SPEED_RATIO).toLong()
 
@@ -219,14 +270,15 @@ class StreamingPiecePlanner(
                 when {
                     contiguousVerifiedAheadBytes >= fullPromoteBytes && hasFullSpeedHeadroom ->
                         StreamingDownloadMode.FULL_RAREST_FIRST
-                    contiguousVerifiedAheadBytes >= hybridPromoteBytes && hasHybridSpeedHeadroom ->
+                    contiguousVerifiedAheadBytes >= hybridPromoteBytes && hasHybridSpeed ->
                         StreamingDownloadMode.HYBRID_PROTECTED
                     else -> StreamingDownloadMode.STRICT_SEQUENTIAL
                 }
             }
             StreamingDownloadMode.HYBRID_PROTECTED -> {
                 when {
-                    contiguousVerifiedAheadBytes < strictReenterBytes || !hasSafeSustainedSpeed ->
+                    contiguousVerifiedAheadBytes < strictReenterBytes ||
+                        (!hasSafeSustainedSpeed && contiguousVerifiedAheadBytes < hybridPromoteBytes) ->
                         StreamingDownloadMode.STRICT_SEQUENTIAL
                     contiguousVerifiedAheadBytes >= fullPromoteBytes && hasFullSpeedHeadroom ->
                         StreamingDownloadMode.FULL_RAREST_FIRST
@@ -247,22 +299,20 @@ class StreamingPiecePlanner(
     }
 
     /**
-     * Generates a streaming piece plan based on the current playhead or requested byte range.
+     * Generates a byte-budgeted streaming piece plan based on the current playhead or requested byte range.
      *
-     * Uses staggered staircase deadlines (`150ms` -> `3000ms`) and tiered priorities (`TOP_PRIORITY`
-     * for critical immediate pieces, `SIX` for lookahead) so `libtorrent`'s piece picker never suffers
-     * from flat-deadline starvation when 15-30 pieces are simultaneously queued.
-     *
-     * @param requestedStart Start byte of the HTTP request.
-     * @param requestedEnd End byte of the HTTP request.
-     * @param tracker In-memory tracker of which pieces are already verified.
-     * @param lookaheadPieces Number of pieces to prioritize ahead of the playhead.
+     * Assigns realistic `setPieceDeadline` values ONLY to the immediate emergency head
+     * ([emergencyHeadPieceCount] unverified pieces, ~16 MB, `Priority.TOP_PRIORITY`), while assigning
+     * deadline-free `Priority.SIX` to the near lookahead (~48 MB) and `Priority.FIVE` to the medium
+     * horizon (~128 MB). This eliminates duplicate-block bandwidth waste on slow links while keeping
+     * all peers focused on nearby pieces.
      */
     fun planForRange(
         requestedStart: Long,
         requestedEnd: Long,
         tracker: VerifiedPieceTracker,
-        lookaheadPieces: Int = LOOKAHEAD_PIECES_DEFAULT
+        lookaheadPieces: Int = emergencyHeadPieceCount + nearLookaheadPieceCount,
+        downloadRateBytesPerSec: Long = 0L
     ): StreamingPlan {
         val isTail = isTailProbe(requestedStart, requestedEnd)
         val isHead = requestedStart < startupBufferBytes
@@ -289,12 +339,10 @@ class StreamingPiecePlanner(
             for (p in firstPiece..startupPieceEnd) {
                 if (!tracker.isPieceVerified(p)) {
                     prioritizedPieces.add(p)
-                    if (headRank < CRITICAL_HEAD_PIECES) {
-                        deadlines[p] = IMMEDIATE_DEADLINE_MS + (headRank * 50)
+                    if (headRank < emergencyHeadPieceCount) {
+                        deadlines[p] = calculatePieceDeadlineMs(headRank, downloadRateBytesPerSec)
                         priorities[p] = Priority.TOP_PRIORITY
                     } else {
-                        val stepOffset = (headRank - CRITICAL_HEAD_PIECES) * LOOKAHEAD_STEP_DEADLINE_MS
-                        deadlines[p] = minOf(LOOKAHEAD_BASE_DEADLINE_MS + stepOffset, MAX_DEADLINE_MS)
                         priorities[p] = Priority.SIX
                     }
                     headRank++
@@ -315,32 +363,27 @@ class StreamingPiecePlanner(
             }
         }
 
-        // 3. Prioritize the active playback window with staggered staircase deadlines
+        // 3. Prioritize the active playback window with byte-budgeted gradient bands
         val windowStart = if (isTail) {
-            // For tail probes, do not move the sequential window forward
             lastPlannedPiece.takeIf { it != -1 } ?: firstPiece
         } else {
             currentPiece
         }
 
-        val windowEnd = minOf(windowStart + lookaheadPieces, lastPiece)
-        val seqRangeEnd = minOf(windowStart + maxOf(lookaheadPieces, SEQUENTIAL_WINDOW_PIECES), lastPiece)
+        val nearSpan = maxOf(lookaheadPieces, emergencyHeadPieceCount + nearLookaheadPieceCount)
+        val windowEnd = minOf(windowStart + nearSpan, lastPiece)
+        val seqRangeEnd = minOf(windowStart + maxOf(nearSpan, SEQUENTIAL_WINDOW_PIECES), lastPiece)
 
         var windowRank = 0
         for (p in windowStart..windowEnd) {
             if (!tracker.isPieceVerified(p)) {
                 prioritizedPieces.add(p)
-                val computedDeadline = if (windowRank < CRITICAL_HEAD_PIECES) {
-                    IMMEDIATE_DEADLINE_MS + (windowRank * 50)
-                } else {
-                    val stepOffset = (windowRank - CRITICAL_HEAD_PIECES) * LOOKAHEAD_STEP_DEADLINE_MS
-                    minOf(LOOKAHEAD_BASE_DEADLINE_MS + stepOffset, MAX_DEADLINE_MS)
-                }
-                val existingDeadline = deadlines[p]
-                if (existingDeadline == null || computedDeadline < existingDeadline) {
-                    deadlines[p] = computedDeadline
-                }
-                if (windowRank < CRITICAL_HEAD_PIECES) {
+                if (windowRank < emergencyHeadPieceCount) {
+                    val computedDeadline = calculatePieceDeadlineMs(windowRank, downloadRateBytesPerSec)
+                    val existingDeadline = deadlines[p]
+                    if (existingDeadline == null || computedDeadline < existingDeadline) {
+                        deadlines[p] = computedDeadline
+                    }
                     priorities[p] = Priority.TOP_PRIORITY
                 } else if (priorities[p] != Priority.TOP_PRIORITY) {
                     priorities[p] = Priority.SIX

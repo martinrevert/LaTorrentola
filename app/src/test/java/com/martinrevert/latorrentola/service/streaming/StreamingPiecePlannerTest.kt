@@ -162,31 +162,127 @@ class StreamingPiecePlannerTest {
     }
 
     @Test
-    fun `planForRange assigns staggered staircase deadlines and tiered priorities`() {
+    fun `planForRange assigns realistic head-only deadlines and deadline-free near lookahead`() {
         val planner = StreamingPiecePlanner(
             fileOffset = fileOffset,
             fileLength = fileLength,
-            pieceLength = pieceLength,
+            pieceLength = pieceLength, // 1 MB -> emergencyHeadPieceCount = 6 (clamped max)
             firstPiece = firstPiece,
             lastPiece = lastPiece
         )
         val tracker = VerifiedPieceTracker(totalPieces = 100)
 
-        val plan = planner.planForRange(0L, 1024L, tracker, lookaheadPieces = 12)
+        val plan = planner.planForRange(0L, 1024L, tracker, lookaheadPieces = 12, downloadRateBytesPerSec = 0L)
 
-        // First 4 unverified pieces get critical immediate staircase deadlines (150, 200, 250, 300) and TOP_PRIORITY
+        // Emergency head pieces get staggered deadlines and TOP_PRIORITY
+        val headCount = planner.emergencyHeadPieceCount
+        assertThat(headCount).isEqualTo(StreamingPiecePlanner.MAX_EMERGENCY_HEAD_PIECES)
         assertThat(plan.deadlines[0]).isEqualTo(150)
-        assertThat(plan.deadlines[1]).isEqualTo(200)
-        assertThat(plan.deadlines[2]).isEqualTo(250)
-        assertThat(plan.deadlines[3]).isEqualTo(300)
+        assertThat(plan.deadlines[1]).isEqualTo(400)
         assertThat(plan.piecePriorities[0]).isEqualTo(Priority.TOP_PRIORITY)
-        assertThat(plan.piecePriorities[3]).isEqualTo(Priority.TOP_PRIORITY)
+        assertThat(plan.piecePriorities[headCount - 1]).isEqualTo(Priority.TOP_PRIORITY)
 
-        // Subsequent lookahead pieces step up from 400ms and use Priority.SIX
-        assertThat(plan.deadlines[4]).isEqualTo(400)
-        assertThat(plan.deadlines[5]).isEqualTo(500)
-        assertThat(plan.piecePriorities[4]).isEqualTo(Priority.SIX)
-        assertThat(plan.piecePriorities[5]).isEqualTo(Priority.SIX)
+        // Subsequent near-lookahead pieces use Priority.SIX with NO deadline (preventing duplicate-block waste)
+        assertThat(plan.piecePriorities[headCount]).isEqualTo(Priority.SIX)
+        assertThat(plan.deadlines).doesNotContainKey(headCount)
+        assertThat(plan.piecePriorities[headCount + 1]).isEqualTo(Priority.SIX)
+        assertThat(plan.deadlines).doesNotContainKey(headCount + 1)
+    }
+
+    @Test
+    fun `14GB movie at 1_9 MBps uses byte-budgeted head deadlines and enters HYBRID_PROTECTED once runway builds`() {
+        val mb = 1024L * 1024L
+        val fileLength14Gb = 14L * 1024L * mb
+        val pieceLength8Mb = 8 * 1024 * 1024
+        val durationMs2Hr = 120L * 60L * 1000L // ~1.99 MB/s bitrate
+        val planner = StreamingPiecePlanner(
+            fileOffset = 0L,
+            fileLength = fileLength14Gb,
+            pieceLength = pieceLength8Mb,
+            firstPiece = 0,
+            lastPiece = (fileLength14Gb / pieceLength8Mb).toInt() - 1,
+            isMkv = true
+        )
+        val tracker = VerifiedPieceTracker(totalPieces = planner.lastPiece + 1)
+        val speed = (1.9 * mb).toLong()
+
+        // 8 MB pieces -> 16 MB emergency head = 2 pieces, +48 MB near = 6 pieces, +128 MB medium = 16 pieces
+        assertThat(planner.emergencyHeadPieceCount).isEqualTo(2)
+        assertThat(planner.nearLookaheadPieceCount).isEqualTo(6)
+        assertThat(planner.mediumHorizonPieceCount).isEqualTo(16)
+
+        // Rank 0 frontier piece stays snappy (600ms) to break HOL blocking; rank 1 scales to piece download time
+        val plan = planner.planForRange(
+            requestedStart = 80L * mb,
+            requestedEnd = 81L * mb,
+            tracker = tracker,
+            downloadRateBytesPerSec = speed
+        )
+        assertThat(plan.deadlines).hasSize(2)
+        assertThat(plan.deadlines[10]).isEqualTo(600)
+        assertThat(plan.deadlines[11]).isAtLeast(4000)
+        assertThat(plan.piecePriorities[10]).isEqualTo(Priority.TOP_PRIORITY)
+        assertThat(plan.piecePriorities[12]).isEqualTo(Priority.SIX)
+        assertThat(plan.deadlines).doesNotContainKey(12)
+
+        // At 1.9 MB/s (~0.95x bitrate): stays STRICT_SEQUENTIAL while runway is tiny (20 MB)
+        assertThat(
+            planner.evaluateDownloadMode(
+                contiguousVerifiedAheadBytes = 20L * mb,
+                downloadRateBytesPerSec = speed,
+                durationMs = durationMs2Hr,
+                totalProgress = 0.05f,
+                currentMode = StreamingDownloadMode.STRICT_SEQUENTIAL
+            )
+        ).isEqualTo(StreamingDownloadMode.STRICT_SEQUENTIAL)
+
+        // Once ~35s (~70 MB) contiguous runway builds, promotes to HYBRID_PROTECTED even at 1.9 MB/s!
+        assertThat(
+            planner.evaluateDownloadMode(
+                contiguousVerifiedAheadBytes = 75L * mb,
+                downloadRateBytesPerSec = speed,
+                durationMs = durationMs2Hr,
+                totalProgress = 0.08f,
+                currentMode = StreamingDownloadMode.STRICT_SEQUENTIAL
+            )
+        ).isEqualTo(StreamingDownloadMode.HYBRID_PROTECTED)
+
+        // If runway drops below ~18s (~36 MB), snaps back to STRICT_SEQUENTIAL immediately
+        assertThat(
+            planner.evaluateDownloadMode(
+                contiguousVerifiedAheadBytes = 25L * mb,
+                downloadRateBytesPerSec = speed,
+                durationMs = durationMs2Hr,
+                totalProgress = 0.10f,
+                currentMode = StreamingDownloadMode.HYBRID_PROTECTED
+            )
+        ).isEqualTo(StreamingDownloadMode.STRICT_SEQUENTIAL)
+    }
+
+    @Test
+    fun `calculatePieceDeadlineMs clamps very slow speeds as Long without 32-bit Int overflow`() {
+        val mb = 1024L * 1024L
+        val planner = StreamingPiecePlanner(
+            fileOffset = 0L,
+            fileLength = 14L * 1024L * mb,
+            pieceLength = 8 * 1024 * 1024,
+            firstPiece = 0,
+            lastPiece = 1791,
+            isMkv = true
+        )
+
+        val stalledDeadline = planner.calculatePieceDeadlineMs(
+            unverifiedRank = 1,
+            downloadRateBytesPerSec = 1L
+        )
+        assertThat(stalledDeadline).isAtLeast(StreamingPiecePlanner.MAX_REALISTIC_PIECE_MS)
+        assertThat(stalledDeadline).isEqualTo(6_000)
+
+        val nearZeroDeadline = planner.calculatePieceDeadlineMs(
+            unverifiedRank = 1,
+            downloadRateBytesPerSec = 3L
+        )
+        assertThat(nearZeroDeadline).isAtLeast(StreamingPiecePlanner.MAX_REALISTIC_PIECE_MS)
     }
 
     @Test
@@ -236,7 +332,7 @@ class StreamingPiecePlannerTest {
     }
 
     @Test
-    fun `evaluateDownloadMode stays STRICT_SEQUENTIAL on 15GB 4K movie when speed barely exceeds bitrate`() {
+    fun `evaluateDownloadMode balances STRICT_SEQUENTIAL, HYBRID_PROTECTED, and FULL_RAREST_FIRST on 15GB 4K movie`() {
         val mb = 1024L * 1024L
         val fileLength = 15L * 1024L * mb // 15 GB
         val durationMs = 90L * 60L * 1000L // 90 min -> ~2.84 MB/s bitrate
@@ -249,67 +345,66 @@ class StreamingPiecePlannerTest {
             isMkv = true
         )
 
-        // At 2.9 MB/s (~1.02x bitrate), stay STRICT_SEQUENTIAL even with 300 MB ahead so zero bandwidth
-        // is wasted on scattered rarest-first pieces at the end of the movie.
+        // With severe speed collapse (< 0.55x bitrate, 1.0 MB/s), stay STRICT_SEQUENTIAL even with 120 MB ahead.
         assertThat(
             planner.evaluateDownloadMode(
-                contiguousVerifiedAheadBytes = 300L * mb,
+                contiguousVerifiedAheadBytes = 120L * mb,
+                downloadRateBytesPerSec = (1.0 * mb).toLong(),
+                durationMs = durationMs,
+                totalProgress = 0.20f,
+                currentMode = StreamingDownloadMode.STRICT_SEQUENTIAL
+            )
+        ).isEqualTo(StreamingDownloadMode.STRICT_SEQUENTIAL)
+
+        // With fast speed (5 MB/s) but small runway (60 MB < ~100 MB 35s runway), stay STRICT_SEQUENTIAL.
+        assertThat(
+            planner.evaluateDownloadMode(
+                contiguousVerifiedAheadBytes = 60L * mb,
+                downloadRateBytesPerSec = 5L * mb,
+                durationMs = durationMs,
+                totalProgress = 0.20f,
+                currentMode = StreamingDownloadMode.STRICT_SEQUENTIAL
+            )
+        ).isEqualTo(StreamingDownloadMode.STRICT_SEQUENTIAL)
+
+        // With >= 0.55x bitrate (2.9 MB/s) AND >= 35s runway (110 MB), promote to HYBRID_PROTECTED.
+        assertThat(
+            planner.evaluateDownloadMode(
+                contiguousVerifiedAheadBytes = 110L * mb,
                 downloadRateBytesPerSec = (2.9 * mb).toLong(),
                 durationMs = durationMs,
                 totalProgress = 0.20f,
                 currentMode = StreamingDownloadMode.STRICT_SEQUENTIAL
             )
-        ).isEqualTo(StreamingDownloadMode.STRICT_SEQUENTIAL)
-
-        // With >= 1.5x bitrate (5 MB/s) but only 150 MB ahead (< ~256 MB 90s runway), stay STRICT_SEQUENTIAL.
-        assertThat(
-            planner.evaluateDownloadMode(
-                contiguousVerifiedAheadBytes = 150L * mb,
-                downloadRateBytesPerSec = 5L * mb,
-                durationMs = durationMs,
-                totalProgress = 0.20f,
-                currentMode = StreamingDownloadMode.STRICT_SEQUENTIAL
-            )
-        ).isEqualTo(StreamingDownloadMode.STRICT_SEQUENTIAL)
-
-        // With >= 1.5x bitrate (5 MB/s) AND >= 90s runway (260 MB), promote to HYBRID_PROTECTED.
-        assertThat(
-            planner.evaluateDownloadMode(
-                contiguousVerifiedAheadBytes = 260L * mb,
-                downloadRateBytesPerSec = 5L * mb,
-                durationMs = durationMs,
-                totalProgress = 0.20f,
-                currentMode = StreamingDownloadMode.STRICT_SEQUENTIAL
-            )
         ).isEqualTo(StreamingDownloadMode.HYBRID_PROTECTED)
 
-        // Hysteresis in HYBRID_PROTECTED: stay HYBRID_PROTECTED while runway >= 45s (~128 MB) & speed >= 1.2x.
+        // Hysteresis in HYBRID_PROTECTED: stay HYBRID_PROTECTED while runway >= 18s (~51 MB) & speed >= 0.45x.
         assertThat(
             planner.evaluateDownloadMode(
-                contiguousVerifiedAheadBytes = 140L * mb,
-                downloadRateBytesPerSec = (3.6 * mb).toLong(),
+                contiguousVerifiedAheadBytes = 70L * mb,
+                downloadRateBytesPerSec = (2.4 * mb).toLong(),
                 durationMs = durationMs,
                 totalProgress = 0.25f,
                 currentMode = StreamingDownloadMode.HYBRID_PROTECTED
             )
         ).isEqualTo(StreamingDownloadMode.HYBRID_PROTECTED)
 
-        // Drop below 1.2x bitrate (3.0 MB/s) -> snap back to STRICT_SEQUENTIAL immediately.
+        // Drop below 0.45x bitrate (1.0 MB/s) while runway < hybridPromoteBytes -> snap back to STRICT_SEQUENTIAL.
         assertThat(
             planner.evaluateDownloadMode(
-                contiguousVerifiedAheadBytes = 200L * mb,
-                downloadRateBytesPerSec = 3L * mb,
+                contiguousVerifiedAheadBytes = 80L * mb,
+                downloadRateBytesPerSec = (1.0 * mb).toLong(),
                 durationMs = durationMs,
                 totalProgress = 0.25f,
                 currentMode = StreamingDownloadMode.HYBRID_PROTECTED
             )
         ).isEqualTo(StreamingDownloadMode.STRICT_SEQUENTIAL)
 
-        // Abundant runway (520 MB, > 3 min) + >= 2.0x bitrate (8 MB/s) -> promote to FULL_RAREST_FIRST.
+        // Abundant runway (400 MB, > 384 MB cap) + >= 1.6x bitrate (5 MB/s) -> promote to FULL_RAREST_FIRST.
         assertThat(
             planner.evaluateDownloadMode(
-                contiguousVerifiedAheadBytes = 520L * mb,
-                downloadRateBytesPerSec = 8L * mb,
+                contiguousVerifiedAheadBytes = 400L * mb,
+                downloadRateBytesPerSec = 5L * mb,
                 durationMs = durationMs,
                 totalProgress = 0.30f,
                 currentMode = StreamingDownloadMode.HYBRID_PROTECTED
@@ -327,10 +422,10 @@ class StreamingPiecePlannerTest {
             )
         ).isEqualTo(StreamingDownloadMode.STRICT_SEQUENTIAL)
 
-        // Late stage (>= 80% progress) with safe runway (>= 45s) -> FULL_RAREST_FIRST.
+        // Late stage (>= 80% progress) with safe runway (>= 18s) -> FULL_RAREST_FIRST.
         assertThat(
             planner.evaluateDownloadMode(
-                contiguousVerifiedAheadBytes = 140L * mb,
+                contiguousVerifiedAheadBytes = 70L * mb,
                 downloadRateBytesPerSec = 2L * mb,
                 durationMs = durationMs,
                 totalProgress = 0.82f,
@@ -342,7 +437,7 @@ class StreamingPiecePlannerTest {
     @Test
     fun `evaluateDownloadMode scales thresholds down for smaller files`() {
         val mb = 1024L * 1024L
-        val smallFileLength = 200L * mb // 20% = 40 MB hybrid, 35% = 70 MB full, 20 MB re-enter
+        val smallFileLength = 200L * mb // 15% = 30 MB hybrid, 35% = 70 MB full, 15 MB re-enter
         val planner = StreamingPiecePlanner(
             fileOffset = 0L,
             fileLength = smallFileLength,
@@ -354,20 +449,20 @@ class StreamingPiecePlannerTest {
 
         assertThat(
             planner.evaluateDownloadMode(
-                contiguousVerifiedAheadBytes = 30L * mb,
+                contiguousVerifiedAheadBytes = 20L * mb,
                 downloadRateBytesPerSec = 5L * mb,
                 durationMs = 20L * 60L * 1000L,
-                totalProgress = 0.15f,
+                totalProgress = 0.10f,
                 currentMode = StreamingDownloadMode.STRICT_SEQUENTIAL
             )
         ).isEqualTo(StreamingDownloadMode.STRICT_SEQUENTIAL)
 
         assertThat(
             planner.evaluateDownloadMode(
-                contiguousVerifiedAheadBytes = 40L * mb,
+                contiguousVerifiedAheadBytes = 32L * mb,
                 downloadRateBytesPerSec = 5L * mb,
                 durationMs = 20L * 60L * 1000L,
-                totalProgress = 0.20f,
+                totalProgress = 0.16f,
                 currentMode = StreamingDownloadMode.STRICT_SEQUENTIAL
             )
         ).isEqualTo(StreamingDownloadMode.HYBRID_PROTECTED)
@@ -382,10 +477,10 @@ class StreamingPiecePlannerTest {
             )
         ).isEqualTo(StreamingDownloadMode.FULL_RAREST_FIRST)
 
-        // Re-entry threshold scales to half of hybrid target (20 MB)
+        // Re-entry threshold scales to half of hybrid target (15 MB)
         assertThat(
             planner.evaluateDownloadMode(
-                contiguousVerifiedAheadBytes = 22L * mb,
+                contiguousVerifiedAheadBytes = 18L * mb,
                 downloadRateBytesPerSec = 5L * mb,
                 durationMs = 20L * 60L * 1000L,
                 totalProgress = 0.20f,
@@ -394,7 +489,7 @@ class StreamingPiecePlannerTest {
         ).isEqualTo(StreamingDownloadMode.HYBRID_PROTECTED)
         assertThat(
             planner.evaluateDownloadMode(
-                contiguousVerifiedAheadBytes = 18L * mb,
+                contiguousVerifiedAheadBytes = 12L * mb,
                 downloadRateBytesPerSec = 5L * mb,
                 durationMs = 20L * 60L * 1000L,
                 totalProgress = 0.20f,
@@ -444,7 +539,7 @@ class StreamingPiecePlannerTest {
     fun `evaluateDownloadMode handles FULL_RAREST_FIRST demotion and low-speed hysteresis`() {
         val mb = 1024L * 1024L
         val fileLength = 15L * 1024L * mb // 15 GB
-        val durationMs = 90L * 60L * 1000L // ~2.84 MB/s -> hybrid ~256 MB, strict ~128 MB, full 512 MB
+        val durationMs = 90L * 60L * 1000L // ~2.84 MB/s -> hybrid ~100 MB, strict ~51 MB, full 384 MB
         val planner = StreamingPiecePlanner(
             fileOffset = 0L,
             fileLength = fileLength,
@@ -454,33 +549,33 @@ class StreamingPiecePlannerTest {
             isMkv = true
         )
 
-        // Runway drops between strictReenterBytes (~128 MB) and hybridPromoteBytes (~256 MB) with safe speed -> HYBRID_PROTECTED
+        // Runway drops between strictReenterBytes (~51 MB) and hybridPromoteBytes (~100 MB) with safe speed -> HYBRID_PROTECTED
         assertThat(
             planner.evaluateDownloadMode(
-                contiguousVerifiedAheadBytes = 200L * mb,
-                downloadRateBytesPerSec = (3.6 * mb).toLong(),
+                contiguousVerifiedAheadBytes = 75L * mb,
+                downloadRateBytesPerSec = (2.5 * mb).toLong(),
                 durationMs = durationMs,
                 totalProgress = 0.35f,
                 currentMode = StreamingDownloadMode.FULL_RAREST_FIRST
             )
         ).isEqualTo(StreamingDownloadMode.HYBRID_PROTECTED)
 
-        // Low speed (< 1.2x bitrate) while runway < fullPromoteBytes (512 MB) -> STRICT_SEQUENTIAL
+        // Low speed (< 0.45x bitrate) while runway < fullPromoteBytes (384 MB) -> STRICT_SEQUENTIAL
         assertThat(
             planner.evaluateDownloadMode(
-                contiguousVerifiedAheadBytes = 400L * mb,
-                downloadRateBytesPerSec = 2L * mb,
+                contiguousVerifiedAheadBytes = 250L * mb,
+                downloadRateBytesPerSec = (1.0 * mb).toLong(),
                 durationMs = durationMs,
                 totalProgress = 0.35f,
                 currentMode = StreamingDownloadMode.FULL_RAREST_FIRST
             )
         ).isEqualTo(StreamingDownloadMode.STRICT_SEQUENTIAL)
 
-        // Low speed (< 1.2x bitrate) while runway >= fullPromoteBytes (512 MB) -> stays FULL_RAREST_FIRST
+        // Low speed (< 0.45x bitrate) while runway >= fullPromoteBytes (384 MB) -> stays FULL_RAREST_FIRST
         assertThat(
             planner.evaluateDownloadMode(
-                contiguousVerifiedAheadBytes = 550L * mb,
-                downloadRateBytesPerSec = 2L * mb,
+                contiguousVerifiedAheadBytes = 400L * mb,
+                downloadRateBytesPerSec = (1.0 * mb).toLong(),
                 durationMs = durationMs,
                 totalProgress = 0.35f,
                 currentMode = StreamingDownloadMode.FULL_RAREST_FIRST

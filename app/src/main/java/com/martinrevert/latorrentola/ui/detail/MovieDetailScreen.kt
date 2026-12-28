@@ -61,6 +61,7 @@ import com.martinrevert.latorrentola.ui.theme.hazeSheetBackdropBlur
 import coil3.compose.AsyncImage
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.pierfrancescosoffritti.androidyoutubeplayer.core.player.PlayerConstants
 import com.pierfrancescosoffritti.androidyoutubeplayer.core.player.YouTubePlayer
 import com.pierfrancescosoffritti.androidyoutubeplayer.core.player.listeners.AbstractYouTubePlayerListener
@@ -129,14 +130,14 @@ fun MovieDetailScreen(
     onTvSeriesClick: (Int) -> Unit = {},
     themeMode: Int = PreferenceManager.THEME_SYSTEM
 ) {
-    val uiState by viewModel.uiState.collectAsState()
-    val downloadedHashes by viewModel.downloadedHashes.collectAsState()
-    val torrentHandlingMode by viewModel.torrentHandlingMode.collectAsState()
-    val selectedActorDetail by viewModel.selectedActorDetail.collectAsState()
-    val isActorLoading by viewModel.isActorLoading.collectAsState()
-    val allDownloads by viewModel.allDownloads.collectAsState()
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val downloadedHashes by viewModel.downloadedHashes.collectAsStateWithLifecycle()
+    val torrentHandlingMode by viewModel.torrentHandlingMode.collectAsStateWithLifecycle()
+    val selectedActorDetail by viewModel.selectedActorDetail.collectAsStateWithLifecycle()
+    val isActorLoading by viewModel.isActorLoading.collectAsStateWithLifecycle()
+    val allDownloads by viewModel.allDownloads.collectAsStateWithLifecycle()
     val mediaController by MediaControllerHelper.rememberMediaController()
-    val activeBuffer by TorrentDownloadService.activeBufferState.collectAsState()
+    val activeBuffer by TorrentDownloadService.activeBufferState.collectAsStateWithLifecycle()
     val castRouteState = rememberCastRouteState()
     var showActorSheet by remember { mutableStateOf(false) }
     val actorSheetState = rememberBottomSheetState(

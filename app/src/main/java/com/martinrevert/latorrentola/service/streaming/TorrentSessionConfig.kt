@@ -33,7 +33,8 @@ object TorrentSessionConfig {
         isLowRam: Boolean,
         is64Bit: Boolean = true
     ): Int = when {
-        isLowRam || !is64Bit -> 2 * 1024 * 1024
+        isLowRam -> 4 * 1024 * 1024
+        !is64Bit -> 6 * 1024 * 1024
         isTv -> 8 * 1024 * 1024
         else -> 4 * 1024 * 1024
     }
@@ -43,6 +44,16 @@ object TorrentSessionConfig {
 
     fun resolveInRequestQueueLimit(is64Bit: Boolean = true): Int =
         if (is64Bit) 2000 else 800
+
+    fun resolveConnectionsLimit(
+        isTv: Boolean,
+        isLowRam: Boolean,
+        is64Bit: Boolean = true
+    ): Int = when {
+        !is64Bit -> 45
+        isTv || isLowRam -> 100
+        else -> 180
+    }
 
     /**
      * Builds a high-throughput [SessionParams] instance optionally restored from persisted DHT/session state.
@@ -73,8 +84,13 @@ object TorrentSessionConfig {
         pack.setInteger(settings_pack.int_types.hashing_threads.swigValue(), hashingThreads)
 
         // 2. Peer connections & unchoking limits: optimized for fast streaming and swarm reciprocity
-        val connections = if (isTv || isLowRam) 100 else 180
-        val maxPeers = if (isTv || isLowRam) 250 else 500
+        // Cap 32-bit ARM TVs to 45 active peers so CPU/RAM/swap stay free for FUSE/USB I/O and decoding.
+        val connections = resolveConnectionsLimit(isTv = isTv, isLowRam = isLowRam, is64Bit = is64Bit)
+        val maxPeers = when {
+            !is64Bit -> 120
+            isTv || isLowRam -> 250
+            else -> 500
+        }
         val unchokeSlots = if (isTv || isLowRam) 8 else 12
         val connectionSpeed = if (isTv || isLowRam) 25 else 50
         pack.connectionsLimit(connections)
@@ -101,8 +117,8 @@ object TorrentSessionConfig {
         // to avoid native Scudo virtual-address-space spikes during 4K streaming.
         pack.setInteger(settings_pack.int_types.max_out_request_queue.swigValue(), resolveOutRequestQueueLimit(is64Bit))
         pack.setInteger(settings_pack.int_types.max_allowed_in_request_queue.swigValue(), resolveInRequestQueueLimit(is64Bit))
-        pack.setInteger(settings_pack.int_types.request_timeout.swigValue(), 10)
-        pack.setInteger(settings_pack.int_types.piece_timeout.swigValue(), 10)
+        pack.setInteger(settings_pack.int_types.request_timeout.swigValue(), 6)
+        pack.setInteger(settings_pack.int_types.piece_timeout.swigValue(), 6)
         pack.setInteger(settings_pack.int_types.peer_connect_timeout.swigValue(), 7)
         pack.setInteger(settings_pack.int_types.inactivity_timeout.swigValue(), 60)
         pack.setInteger(settings_pack.int_types.whole_pieces_threshold.swigValue(), 15)
@@ -114,7 +130,7 @@ object TorrentSessionConfig {
         pack.downloadRateLimit(0)
 
         // 6. Memory & socket buffer watermarks for gigabit/Wi-Fi 6 throughput
-        // On 64-bit Android TV, allow an 8 MB disk write queue (2 MB on low-RAM or 32-bit ARM)
+        // On 64-bit Android TV, allow an 8 MB disk write queue (6 MB on 32-bit ARM, 4 MB on low-RAM)
         // to absorb write stalls without exhausting 32-bit Scudo mmap address space.
         val maxWatermark = resolveMaxQueuedDiskBytes(
             isTv = isTv,

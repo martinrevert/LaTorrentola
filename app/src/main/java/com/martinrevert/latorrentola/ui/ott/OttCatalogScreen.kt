@@ -44,10 +44,10 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
@@ -129,17 +129,17 @@ fun OttCatalogScreen(
     val isTv = remember(context) { context.isTvDevice() }
 
     val content = @Composable {
-        val uiState by viewModel.uiState.collectAsState()
-        val selectedSort by viewModel.sort.collectAsState()
-        val descending by viewModel.descending.collectAsState()
-        val isLoadingMore by viewModel.isLoadingMore.collectAsState()
-        val lastClickedId by viewModel.lastClickedId.collectAsState()
-        val tvGenres by viewModel.tvGenres.collectAsState()
-        val focusedMovie by viewModel.focusedMovie.collectAsState()
-        val focusedSeries by viewModel.focusedSeries.collectAsState()
-        val focusedMovieBackdrop by viewModel.focusedMovieBackdrop.collectAsState()
-        val focusedMovieLogo by viewModel.focusedMovieLogo.collectAsState()
-        val isFocusedMovieLogoLoading by viewModel.isFocusedMovieLogoLoading.collectAsState()
+        val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+        val selectedSort by viewModel.sort.collectAsStateWithLifecycle()
+        val descending by viewModel.descending.collectAsStateWithLifecycle()
+        val isLoadingMore by viewModel.isLoadingMore.collectAsStateWithLifecycle()
+        val lastClickedId by viewModel.lastClickedId.collectAsStateWithLifecycle()
+        val tvGenres by viewModel.tvGenres.collectAsStateWithLifecycle()
+        val focusedMovie by viewModel.focusedMovie.collectAsStateWithLifecycle()
+        val focusedSeries by viewModel.focusedSeries.collectAsStateWithLifecycle()
+        val focusedMovieBackdrop by viewModel.focusedMovieBackdrop.collectAsStateWithLifecycle()
+        val focusedMovieLogo by viewModel.focusedMovieLogo.collectAsStateWithLifecycle()
+        val isFocusedMovieLogoLoading by viewModel.isFocusedMovieLogoLoading.collectAsStateWithLifecycle()
 
         val gridState = rememberLazyGridState()
         val sortFocusRequester = remember { FocusRequester() }

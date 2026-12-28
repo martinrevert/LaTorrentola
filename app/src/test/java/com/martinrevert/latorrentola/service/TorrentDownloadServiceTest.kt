@@ -779,21 +779,26 @@ class TorrentDownloadServiceTest {
             setPieceDeadline = { p, deadline -> appliedDeadlines[p] = deadline }
         )
 
-        assertThat(result).isEqualTo(0 to StreamingPiecePlanner.SEQUENTIAL_WINDOW_PIECES)
+        val expectedSeqEnd = minOf(
+            planner.emergencyHeadPieceCount + planner.nearLookaheadPieceCount,
+            999
+        )
+        assertThat(result).isEqualTo(0 to expectedSeqEnd)
         assertThat(lastPlayheadByte.get()).isEqualTo(0L)
         assertThat(currentDownloadMode.get()).isEqualTo(StreamingDownloadMode.STRICT_SEQUENTIAL)
         assertThat(sequentialEnsured).isTrue()
         assertThat(appliedBatch).isNotNull()
-        assertThat(appliedBatch!![StreamingPiecePlanner.SEQUENTIAL_WINDOW_PIECES + 1]).isEqualTo(Priority.DEFAULT)
+        assertThat(appliedBatch!![expectedSeqEnd + 1]).isEqualTo(Priority.LOW)
         val firstUnverifiedAfterStartup = planner.startupPieceEnd + 1
         assertThat(appliedPriorities[firstUnverifiedAfterStartup]).isEqualTo(Priority.TOP_PRIORITY)
-        assertThat(appliedPriorities[firstUnverifiedAfterStartup + StreamingPiecePlanner.CRITICAL_HEAD_PIECES])
+        assertThat(appliedPriorities[firstUnverifiedAfterStartup + planner.emergencyHeadPieceCount])
             .isEqualTo(Priority.SIX)
         assertThat(appliedDeadlines).containsKey(firstUnverifiedAfterStartup)
+        assertThat(appliedDeadlines).doesNotContainKey(firstUnverifiedAfterStartup + planner.emergencyHeadPieceCount)
     }
 
     @Test
-    fun `buildAdaptivePiecePriorities sets behind-playhead LOW and ahead DEFAULT in STRICT_SEQUENTIAL`() {
+    fun `buildAdaptivePiecePriorities applies 4-band gradient across STRICT_SEQUENTIAL, HYBRID_PROTECTED, and FULL_RAREST_FIRST`() {
         val verified = setOf(10, 11, 20)
         val strictPriorities = TorrentDownloadService.buildAdaptivePiecePriorities(
             totalPieces = 30,
@@ -803,25 +808,27 @@ class TorrentDownloadServiceTest {
             activeWindowEnd = 18,
             activeTailProbeStart = 22,
             mode = StreamingDownloadMode.STRICT_SEQUENTIAL,
-            isPieceVerified = { it in verified }
+            isPieceVerified = { it in verified },
+            emergencyHeadCount = 4,
+            mediumWindowEnd = 21
         )
 
         assertThat(strictPriorities).hasLength(30)
         // Non-target files stay IGNORE
         for (p in 0..4) assertThat(strictPriorities[p]).isEqualTo(Priority.IGNORE)
         for (p in 25..29) assertThat(strictPriorities[p]).isEqualTo(Priority.IGNORE)
-        // Skipped pieces behind playhead drop to LOW so SEQUENTIAL_DOWNLOAD never backfills them first
+        // Skipped pieces behind playhead drop to LOW
         for (p in 5..9) assertThat(strictPriorities[p]).isEqualTo(Priority.LOW)
-        // Pieces ahead of the active window stay DEFAULT so SEQUENTIAL_DOWNLOAD marches strictly forward
-        assertThat(strictPriorities[19]).isEqualTo(Priority.DEFAULT)
-        assertThat(strictPriorities[21]).isEqualTo(Priority.DEFAULT)
         // Unverified active window pieces preserve TOP_PRIORITY (first 4) then SIX
         for (p in 12..15) assertThat(strictPriorities[p]).isEqualTo(Priority.TOP_PRIORITY)
         for (p in 16..18) assertThat(strictPriorities[p]).isEqualTo(Priority.SIX)
+        // Medium horizon pieces stay LOW in STRICT_SEQUENTIAL (emergency focus on immediate playhead)
+        assertThat(strictPriorities[19]).isEqualTo(Priority.LOW)
+        assertThat(strictPriorities[21]).isEqualTo(Priority.LOW)
         // Unverified tail-probe pieces preserve TOP_PRIORITY
         for (p in 22..24) assertThat(strictPriorities[p]).isEqualTo(Priority.TOP_PRIORITY)
 
-        // HYBRID_PROTECTED sets both behind and ahead non-window pieces to LOW
+        // HYBRID_PROTECTED keeps behind & far-ahead at LOW while medium horizon stays FIVE
         val hybridPriorities = TorrentDownloadService.buildAdaptivePiecePriorities(
             totalPieces = 30,
             firstPiece = 5,
@@ -830,12 +837,15 @@ class TorrentDownloadServiceTest {
             activeWindowEnd = 18,
             activeTailProbeStart = -1,
             mode = StreamingDownloadMode.HYBRID_PROTECTED,
-            isPieceVerified = { it in verified }
+            isPieceVerified = { it in verified },
+            emergencyHeadCount = 4,
+            mediumWindowEnd = 20
         )
         for (p in 5..9) assertThat(hybridPriorities[p]).isEqualTo(Priority.LOW)
-        assertThat(hybridPriorities[19]).isEqualTo(Priority.LOW)
+        assertThat(hybridPriorities[19]).isEqualTo(Priority.FIVE)
+        assertThat(hybridPriorities[21]).isEqualTo(Priority.LOW)
 
-        // FULL_RAREST_FIRST sets both behind and ahead non-window pieces to DEFAULT
+        // FULL_RAREST_FIRST sets both behind and far-ahead non-window pieces to DEFAULT
         val fullPriorities = TorrentDownloadService.buildAdaptivePiecePriorities(
             totalPieces = 30,
             firstPiece = 5,
@@ -844,10 +854,13 @@ class TorrentDownloadServiceTest {
             activeWindowEnd = 18,
             activeTailProbeStart = -1,
             mode = StreamingDownloadMode.FULL_RAREST_FIRST,
-            isPieceVerified = { it in verified }
+            isPieceVerified = { it in verified },
+            emergencyHeadCount = 4,
+            mediumWindowEnd = 20
         )
         for (p in 5..9) assertThat(fullPriorities[p]).isEqualTo(Priority.DEFAULT)
-        assertThat(fullPriorities[19]).isEqualTo(Priority.DEFAULT)
+        assertThat(fullPriorities[19]).isEqualTo(Priority.FIVE)
+        assertThat(fullPriorities[21]).isEqualTo(Priority.DEFAULT)
     }
 
     @Test
@@ -971,5 +984,131 @@ class TorrentDownloadServiceTest {
         TorrentDownloadService.clearTestStreamTracking()
         assertThat(TorrentDownloadService.isDeletingHashForTesting(hashOk)).isFalse()
         assertThat(TorrentDownloadService.failureReasons.value).isEmpty()
+    }
+
+    @Test
+    fun `resolveEffectivePlayheadByte tracks local forward servedByte and honors backward seeks`() {
+        val fileLength = 1_000L * 1024L * 1024L
+        val mb = 1024L * 1024L
+
+        // Linear forward delivery within VERIFIED_CHUNK_BYTES (1 MB) uses servedByte
+        val linearPlayhead = TorrentDownloadService.resolveEffectivePlayheadByte(
+            requestedByte = 100L * mb,
+            servedByte = 100L * mb + 512L * 1024L,
+            forceRebalance = false,
+            fileLength = fileLength
+        )
+        assertThat(linearPlayhead).isEqualTo(100L * mb + 512L * 1024L)
+
+        // Backward seek with forceRebalance=true ignores stale higher servedByte
+        val backwardSeekForced = TorrentDownloadService.resolveEffectivePlayheadByte(
+            requestedByte = 100L * mb,
+            servedByte = 500L * mb,
+            forceRebalance = true,
+            fileLength = fileLength
+        )
+        assertThat(backwardSeekForced).isEqualTo(100L * mb)
+
+        // Backward seek even with forceRebalance=false ignores stale servedByte beyond VERIFIED_CHUNK_BYTES
+        val backwardSeekUnforced = TorrentDownloadService.resolveEffectivePlayheadByte(
+            requestedByte = 100L * mb,
+            servedByte = 500L * mb,
+            forceRebalance = false,
+            fileLength = fileLength
+        )
+        assertThat(backwardSeekUnforced).isEqualTo(100L * mb)
+    }
+
+    @Test
+    fun `applyStartupPlanPriorities sets deadlines exclusively on head pieces present in plan deadlines`() {
+        val pieceLength = 1024 * 1024
+        val fileLength = 100L * 1024L * 1024L
+        val planner = StreamingPiecePlanner(
+            fileOffset = 0L,
+            fileLength = fileLength,
+            pieceLength = pieceLength,
+            firstPiece = 0,
+            lastPiece = 99,
+            isMkv = true
+        )
+        val tracker = VerifiedPieceTracker(totalPieces = 100, fileOffset = 0L, pieceLength = pieceLength)
+        val plan = planner.planForRange(
+            requestedStart = 0L,
+            requestedEnd = planner.startupBufferBytes,
+            tracker = tracker,
+            lookaheadPieces = planner.startupPieceEnd
+        )
+
+        val appliedPriorities = mutableMapOf<Int, Priority>()
+        val appliedDeadlines = mutableMapOf<Int, Int>()
+        TorrentDownloadService.applyStartupPlanPriorities(
+            plan = plan,
+            setPiecePriority = { p, prio -> appliedPriorities[p] = prio },
+            setPieceDeadline = { p, deadline -> appliedDeadlines[p] = deadline }
+        )
+
+        val headCount = planner.emergencyHeadPieceCount
+        assertThat(appliedPriorities[0]).isEqualTo(Priority.TOP_PRIORITY)
+        assertThat(appliedDeadlines).containsKey(0)
+        assertThat(appliedPriorities[headCount]).isEqualTo(Priority.SIX)
+        assertThat(appliedDeadlines).doesNotContainKey(headCount)
+        assertThat(appliedDeadlines.keys).containsExactlyElementsIn(plan.deadlines.keys)
+    }
+
+    @Test
+    fun `shouldRunFullAdaptiveBatch and computeIncrementalWindowUpdates guard backward moves and medium forward jumps`() {
+        // Any backward movement triggers a full batch even when delta <= SEEK_JUMP_THRESHOLD_PIECES
+        assertThat(
+            TorrentDownloadService.shouldRunFullAdaptiveBatch(
+                shouldTransition = false,
+                forceRebalance = false,
+                lastBalancedPlayheadPiece = 50,
+                activePlayheadPiece = 45
+            )
+        ).isTrue()
+
+        // Medium forward jump (e.g. 12 pieces <= 16 on 8 MB pieces where nearSpan = 8) uses incremental updates
+        assertThat(
+            TorrentDownloadService.shouldRunFullAdaptiveBatch(
+                shouldTransition = false,
+                forceRebalance = false,
+                lastBalancedPlayheadPiece = 10,
+                activePlayheadPiece = 22
+            )
+        ).isFalse()
+
+        val (behindRange, nearUpdateRange, medUpdateRange) = TorrentDownloadService.computeIncrementalWindowUpdates(
+            firstPiece = 0,
+            previousBalancedPiece = 10,
+            activePlayheadPiece = 22,
+            prevNearEnd = 18,
+            nearWindowEnd = 30,
+            prevMedEnd = 34,
+            mediumWindowEnd = 46
+        )
+        assertThat(behindRange).isEqualTo(10..21)
+        // Near update must start at activePlayheadPiece (22), never at prevNearEnd + 1 (19) behind playhead
+        assertThat(nearUpdateRange).isEqualTo(22..30)
+        // Medium update must start at maxOf(prevMedEnd + 1, nearWindowEnd + 1) = 35
+        assertThat(medUpdateRange).isEqualTo(35..46)
+    }
+
+    @Test
+    fun `applyTailProbeDeadlines sets staggered deadlines on unverified tail pieces only`() {
+        val verified = setOf(98)
+        val deadlines = mutableMapOf<Int, Int>()
+        TorrentDownloadService.applyTailProbeDeadlines(
+            tailStart = 96,
+            firstPiece = 0,
+            lastPiece = 99,
+            isPieceVerified = { it in verified },
+            setPieceDeadline = { p, d -> deadlines[p] = d }
+        )
+
+        assertThat(deadlines).containsExactly(
+            96, StreamingPiecePlanner.IMMEDIATE_DEADLINE_MS,
+            97, StreamingPiecePlanner.IMMEDIATE_DEADLINE_MS + 75,
+            99, StreamingPiecePlanner.IMMEDIATE_DEADLINE_MS + 150
+        )
     }
 }

@@ -120,24 +120,27 @@ class PlayerStreamingConfigTest {
     }
 
     @Test
-    fun `resolveLoadControlBufferConfig uses 48 MB and 60s cap on 32-bit TVs while preserving 64-bit TV and mobile defaults`() {
+    fun `resolveLoadControlBufferConfig uses 28 MB and 3s back-buffer cap on 32-bit TVs while preserving 64-bit TV and mobile defaults`() {
         val tv32 = PlayerStreamingConfig.resolveLoadControlBufferConfig(isTv = true, is64Bit = false)
         assertThat(tv32.minBufferMs).isEqualTo(PlayerStreamingConfig.TV_32BIT_MIN_BUFFER_MS)
         assertThat(tv32.maxBufferMs).isEqualTo(60_000)
-        assertThat(tv32.targetBufferBytes).isEqualTo(48 * 1024 * 1024)
+        assertThat(tv32.targetBufferBytes).isEqualTo(28 * 1024 * 1024)
         assertThat(tv32.bufferForPlaybackMs).isEqualTo(2_000)
         assertThat(tv32.bufferAfterRebufferMs).isEqualTo(3_000)
         assertThat(tv32.prioritizeTimeOverSizeThresholds).isFalse()
+        assertThat(tv32.backBufferDurationMs).isEqualTo(3_000)
 
         val tv64 = PlayerStreamingConfig.resolveLoadControlBufferConfig(isTv = true, is64Bit = true)
         assertThat(tv64.maxBufferMs).isEqualTo(120_000)
         assertThat(tv64.targetBufferBytes).isEqualTo(96 * 1024 * 1024)
         assertThat(tv64.prioritizeTimeOverSizeThresholds).isTrue()
+        assertThat(tv64.backBufferDurationMs).isEqualTo(10_000)
 
         val mobile = PlayerStreamingConfig.resolveLoadControlBufferConfig(isTv = false, is64Bit = false)
         assertThat(mobile.maxBufferMs).isEqualTo(60_000)
         assertThat(mobile.targetBufferBytes).isEqualTo(64 * 1024 * 1024)
         assertThat(mobile.prioritizeTimeOverSizeThresholds).isTrue()
+        assertThat(mobile.backBufferDurationMs).isEqualTo(10_000)
     }
 
     @Test

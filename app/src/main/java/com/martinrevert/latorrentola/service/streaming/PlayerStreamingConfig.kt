@@ -27,9 +27,11 @@ object PlayerStreamingConfig {
     const val TV_BUFFER_AFTER_REBUFFER_MS = 3_000 // 3 seconds re-buffer cushion to prevent stutter on network jitter
     const val TV_TARGET_BUFFER_BYTES = 96 * 1024 * 1024 // 96 MB aggressive memory buffer for 64-bit 1080p/4K TVs
 
-    const val TV_32BIT_MIN_BUFFER_MS = 20_000 // 20 seconds minimum forward buffer on 32-bit ARM TVs (2 GB RAM)
+    const val TV_32BIT_MIN_BUFFER_MS = 15_000 // 15 seconds minimum forward buffer on 32-bit ARM TVs (2 GB RAM)
     const val TV_32BIT_MAX_BUFFER_MS = 60_000 // 60 seconds maximum forward buffer on 32-bit ARM TVs
-    const val TV_32BIT_TARGET_BUFFER_BYTES = 48 * 1024 * 1024 // 48 MB cap to cut Java heap & GC pressure on 32-bit TVs
+    const val TV_32BIT_TARGET_BUFFER_BYTES = 28 * 1024 * 1024 // 28 MB cap to cut Java heap & ART GC frame drops on 32-bit TVs
+    const val TV_32BIT_BACK_BUFFER_DURATION_MS = 3_000 // 3s back-buffer on 32-bit TVs to keep Java heap headroom for GC
+    const val DEFAULT_BACK_BUFFER_DURATION_MS = 10_000 // 10s back-buffer on 64-bit TVs and handheld devices
 
     const val MOBILE_MIN_BUFFER_MS = 20_000 // 20 seconds
     const val MOBILE_MAX_BUFFER_MS = 60_000 // 60 seconds (1 minute)
@@ -43,7 +45,8 @@ object PlayerStreamingConfig {
         val bufferForPlaybackMs: Int,
         val bufferAfterRebufferMs: Int,
         val targetBufferBytes: Int,
-        val prioritizeTimeOverSizeThresholds: Boolean = true
+        val prioritizeTimeOverSizeThresholds: Boolean = true,
+        val backBufferDurationMs: Int = DEFAULT_BACK_BUFFER_DURATION_MS
     )
 
     fun resolveLoadControlBufferConfig(
@@ -56,7 +59,8 @@ object PlayerStreamingConfig {
             bufferForPlaybackMs = TV_BUFFER_FOR_PLAYBACK_MS,
             bufferAfterRebufferMs = TV_BUFFER_AFTER_REBUFFER_MS,
             targetBufferBytes = TV_32BIT_TARGET_BUFFER_BYTES,
-            prioritizeTimeOverSizeThresholds = false
+            prioritizeTimeOverSizeThresholds = false,
+            backBufferDurationMs = TV_32BIT_BACK_BUFFER_DURATION_MS
         )
         isTv -> LoadControlBufferConfig(
             minBufferMs = TV_MIN_BUFFER_MS,
@@ -64,7 +68,8 @@ object PlayerStreamingConfig {
             bufferForPlaybackMs = TV_BUFFER_FOR_PLAYBACK_MS,
             bufferAfterRebufferMs = TV_BUFFER_AFTER_REBUFFER_MS,
             targetBufferBytes = TV_TARGET_BUFFER_BYTES,
-            prioritizeTimeOverSizeThresholds = true
+            prioritizeTimeOverSizeThresholds = true,
+            backBufferDurationMs = DEFAULT_BACK_BUFFER_DURATION_MS
         )
         else -> LoadControlBufferConfig(
             minBufferMs = MOBILE_MIN_BUFFER_MS,
@@ -72,7 +77,8 @@ object PlayerStreamingConfig {
             bufferForPlaybackMs = MOBILE_BUFFER_FOR_PLAYBACK_MS,
             bufferAfterRebufferMs = MOBILE_BUFFER_AFTER_REBUFFER_MS,
             targetBufferBytes = MOBILE_TARGET_BUFFER_BYTES,
-            prioritizeTimeOverSizeThresholds = true
+            prioritizeTimeOverSizeThresholds = true,
+            backBufferDurationMs = DEFAULT_BACK_BUFFER_DURATION_MS
         )
     }
 
@@ -90,7 +96,7 @@ object PlayerStreamingConfig {
             )
             .setTargetBufferBytes(cfg.targetBufferBytes)
             .setPrioritizeTimeOverSizeThresholds(cfg.prioritizeTimeOverSizeThresholds)
-            .setBackBuffer(10_000, true)
+            .setBackBuffer(cfg.backBufferDurationMs, true)
             .build()
     }
 
