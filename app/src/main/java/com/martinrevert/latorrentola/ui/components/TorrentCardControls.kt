@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.PauseCircle
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.SmartDisplay
 import androidx.compose.material.icons.filled.StopCircle
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.TaskAlt
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material3.CircularProgressIndicator
@@ -78,12 +79,14 @@ enum class TorrentPlayerStatusKind {
     PLAYING_LOCAL,
     PAUSED,
     READY,
+    CHECKING,
     WAITING,
     IDLE
 }
 
 /** Canonical Torrent transfer status categories displayed in both release cards and In-App Downloads. */
 enum class TorrentTransferStatusKind {
+    CHECKING,
     PAUSED,
     FAILED,
     COMPLETED,
@@ -101,7 +104,8 @@ data class TorrentCardStatusSnapshot(
     val progressPercent: Int,
     val numSeeds: Int,
     val numPeers: Int,
-    val downloadSpeedBytes: Long = 0L
+    val downloadSpeedBytes: Long = 0L,
+    val errorMessage: String? = null
 )
 
 /**
@@ -121,7 +125,8 @@ object TorrentCardStatusResolver {
         isCurrentPlayerItem: Boolean,
         isPlaying: Boolean,
         isCasting: Boolean,
-        activeRouteName: String = ""
+        activeRouteName: String = "",
+        failureReason: String? = null
     ): TorrentCardStatusSnapshot? {
         val isBufferActive = activeBuffer != null &&
             releaseHash.isNotBlank() &&
@@ -131,11 +136,18 @@ object TorrentCardStatusResolver {
             return null
         }
 
-        val isCompleted = download?.state == TorrentDownloadService.STATE_COMPLETED ||
-            (download?.progressPercent ?: 0) >= 100 ||
-            (isBufferActive && (activeBuffer.state == TorrentDownloadService.STATE_COMPLETED || activeBuffer.totalProgress >= 1.0f))
+        val isCheckingBuffer = isBufferActive && activeBuffer.state == TorrentDownloadService.STATE_CHECKING
+        val isCheckingPersisted = !isBufferActive && download?.state == TorrentDownloadService.STATE_CHECKING
+        val isChecking = isCheckingBuffer || isCheckingPersisted
+
+        val isCompleted = !isChecking && (
+            download?.state == TorrentDownloadService.STATE_COMPLETED ||
+                (download?.progressPercent ?: 0) >= 100 ||
+                (isBufferActive && (activeBuffer.state == TorrentDownloadService.STATE_COMPLETED || activeBuffer.totalProgress >= 1.0f))
+            )
 
         val effectiveState = when {
+            isChecking -> TorrentDownloadService.STATE_CHECKING
             isCompleted -> TorrentDownloadService.STATE_COMPLETED
             isBufferActive -> activeBuffer.state
             else -> download?.state
@@ -147,28 +159,43 @@ object TorrentCardStatusResolver {
             0
         }
         val persistedPercent = download?.progressPercent?.coerceIn(0, 100) ?: 0
-        val progressPercent = if (isCompleted) 100 else maxOf(bufferPercent, persistedPercent)
+        val progressPercent = when {
+            isCompleted -> 100
+            isChecking -> if (isBufferActive) bufferPercent else persistedPercent
+            else -> maxOf(bufferPercent, persistedPercent)
+        }
 
-        val numSeeds = if (isBufferActive && activeBuffer.numSeeds >= 0 &&
+        val numSeeds = if (isChecking) {
+            0
+        } else if (isBufferActive && activeBuffer.numSeeds >= 0 &&
             (activeBuffer.numSeeds > 0 || (download?.numSeeds ?: 0) == 0)
         ) {
             activeBuffer.numSeeds
         } else {
             download?.numSeeds ?: 0
         }
-        val numPeers = if (isBufferActive && activeBuffer.numPeers >= 0 &&
+        val numPeers = if (isChecking) {
+            0
+        } else if (isBufferActive && activeBuffer.numPeers >= 0 &&
             (activeBuffer.numPeers > 0 || (download?.numPeers ?: 0) == 0)
         ) {
             activeBuffer.numPeers
         } else {
             download?.numPeers ?: 0
         }
-        val speed = if (isBufferActive) activeBuffer.downloadSpeedBytes.coerceAtLeast(0L) else 0L
+        val speed = if (isBufferActive && !isChecking) activeBuffer.downloadSpeedBytes.coerceAtLeast(0L) else 0L
+        val resolvedErrorMessage = if (effectiveState == TorrentDownloadService.STATE_FAILED) {
+            failureReason?.takeIf { it.isNotBlank() }
+                ?: (if (isBufferActive) activeBuffer.errorMessage?.takeIf { it.isNotBlank() } else null)
+        } else {
+            null
+        }
 
         val playerKind = when {
             isCurrentPlayerItem && isCasting -> TorrentPlayerStatusKind.CASTING
             isCurrentPlayerItem && isPlaying -> TorrentPlayerStatusKind.PLAYING_LOCAL
             isCurrentPlayerItem && !isPlaying -> TorrentPlayerStatusKind.PAUSED
+            isChecking -> TorrentPlayerStatusKind.CHECKING
             effectiveState == TorrentDownloadService.STATE_READY ||
                 effectiveState == TorrentDownloadService.STATE_COMPLETED ||
                 progressPercent >= 100 -> TorrentPlayerStatusKind.READY
@@ -179,6 +206,7 @@ object TorrentCardStatusResolver {
         }
 
         val transferKind = when {
+            isChecking -> TorrentTransferStatusKind.CHECKING
             effectiveState == TorrentDownloadService.STATE_PAUSED -> TorrentTransferStatusKind.PAUSED
             effectiveState == TorrentDownloadService.STATE_FAILED -> TorrentTransferStatusKind.FAILED
             effectiveState == TorrentDownloadService.STATE_COMPLETED || progressPercent >= 100 -> TorrentTransferStatusKind.COMPLETED
@@ -199,7 +227,8 @@ object TorrentCardStatusResolver {
             progressPercent = progressPercent,
             numSeeds = numSeeds,
             numPeers = numPeers,
-            downloadSpeedBytes = speed
+            downloadSpeedBytes = speed,
+            errorMessage = resolvedErrorMessage
         )
     }
 }
@@ -248,6 +277,11 @@ fun TorrentStatusRows(
             playerDetail = stringResource(R.string.player_status_ready)
             playerColor = tertiaryColor
         }
+        TorrentPlayerStatusKind.CHECKING -> {
+            playerIcon = Icons.Default.HourglassTop
+            playerDetail = stringResource(R.string.player_status_checking)
+            playerColor = secondaryColor
+        }
         TorrentPlayerStatusKind.WAITING -> {
             playerIcon = Icons.Default.HourglassTop
             playerDetail = stringResource(R.string.player_status_waiting)
@@ -264,6 +298,14 @@ fun TorrentStatusRows(
     val torrentDetail: String
     val torrentColor: Color
     when (status.transferKind) {
+        TorrentTransferStatusKind.CHECKING -> {
+            torrentIcon = Icons.Default.Sync
+            torrentDetail = stringResource(
+                R.string.torrent_status_checking,
+                status.progressPercent
+            )
+            torrentColor = secondaryColor
+        }
         TorrentTransferStatusKind.PAUSED -> {
             torrentIcon = Icons.Default.PauseCircle
             torrentDetail = stringResource(
@@ -276,7 +318,11 @@ fun TorrentStatusRows(
         }
         TorrentTransferStatusKind.FAILED -> {
             torrentIcon = Icons.Default.ErrorOutline
-            torrentDetail = stringResource(R.string.torrent_status_failed)
+            torrentDetail = if (!status.errorMessage.isNullOrBlank()) {
+                stringResource(R.string.torrent_status_failed_with_reason, status.errorMessage)
+            } else {
+                stringResource(R.string.torrent_status_failed)
+            }
             torrentColor = errorColor
         }
         TorrentTransferStatusKind.COMPLETED -> {
@@ -395,6 +441,7 @@ fun TorrentActionButtonsRow(
     isPlayPending: Boolean = false,
     isDownloadPending: Boolean = false,
     isDeletePending: Boolean = false,
+    isChecking: Boolean = false,
     firstActionFocusRequester: FocusRequester? = null,
     focusUpTarget: FocusRequester? = null
 ) {
@@ -402,8 +449,13 @@ fun TorrentActionButtonsRow(
     val showDownloadButton = onDownloadClick != null && !isCompleted
     val showDeleteButton = onDeleteClick != null && canDelete
 
-    val firstButtonIsDownload = !showPlayButton && showDownloadButton
-    val firstButtonIsDelete = !showPlayButton && !showDownloadButton && showDeleteButton
+    val playEnabled = !isPlayPending && !isDeletePending && !isChecking
+    val downloadEnabled = !isDownloadPending && !isDeletePending && !isChecking
+    val deleteEnabled = !isDeletePending
+
+    val firstButtonIsPlay = showPlayButton && playEnabled
+    val firstButtonIsDownload = !firstButtonIsPlay && showDownloadButton && downloadEnabled
+    val firstButtonIsDelete = !firstButtonIsPlay && !firstButtonIsDownload && showDeleteButton && deleteEnabled
 
     fun Modifier.applyTvActionFocus(isFirst: Boolean): Modifier {
         if (!isTv) return this
@@ -418,7 +470,7 @@ fun TorrentActionButtonsRow(
         verticalAlignment = Alignment.CenterVertically
     ) {
         if (showPlayButton) {
-            val isVibrant = isPlayable || isCurrentPlayerItem
+            val isVibrant = (isPlayable || isCurrentPlayerItem) && !isChecking
             val playIcon = when {
                 isCurrentPlayerItem && isPlaying -> Icons.Default.PauseCircle
                 isCurrentPlayerItem && isCasting -> Icons.Default.CastConnected
@@ -432,7 +484,6 @@ fun TorrentActionButtonsRow(
                     else -> R.string.torrent_action_play_video
                 }
             )
-            val playEnabled = !isPlayPending && !isDeletePending
             val containerColor = if (isTv) {
                 if (isVibrant) TvMaterialTheme.colorScheme.primary else TvMaterialTheme.colorScheme.primaryContainer
             } else {
@@ -453,7 +504,7 @@ fun TorrentActionButtonsRow(
                 enabled = playEnabled,
                 isPending = isPlayPending,
                 onClick = { if (playEnabled) onPlayClick.invoke() },
-                modifier = Modifier.applyTvActionFocus(isFirst = true)
+                modifier = Modifier.applyTvActionFocus(isFirst = firstButtonIsPlay)
             )
         }
 
@@ -466,7 +517,6 @@ fun TorrentActionButtonsRow(
                     else -> R.string.torrent_action_download
                 }
             )
-            val downloadEnabled = !isDownloadPending && !isDeletePending
             val containerColor = if (isTv) {
                 if (isDownloading) TvMaterialTheme.colorScheme.secondaryContainer else TvMaterialTheme.colorScheme.tertiaryContainer
             } else {
@@ -485,7 +535,7 @@ fun TorrentActionButtonsRow(
                 contentColor = contentColor,
                 useFilledStyle = false,
                 enabled = downloadEnabled,
-                isPending = isDownloadPending,
+                isPending = isDownloadPending || isChecking,
                 onClick = { if (downloadEnabled) onDownloadClick.invoke() },
                 modifier = Modifier.applyTvActionFocus(isFirst = firstButtonIsDownload)
             )
@@ -493,7 +543,6 @@ fun TorrentActionButtonsRow(
 
         if (showDeleteButton) {
             val deleteDesc = stringResource(R.string.torrent_action_delete)
-            val deleteEnabled = !isDeletePending
             val containerColor = if (isTv) {
                 TvMaterialTheme.colorScheme.errorContainer
             } else {

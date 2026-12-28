@@ -43,9 +43,11 @@ data class TorrentCardVisualState(
     val effectiveState: String? = null,
     val progressPercent: Int = 0,
     val isDownloading: Boolean = false,
+    val isChecking: Boolean = false,
     val isPausedDownload: Boolean = false,
     val isFailedDownload: Boolean = false,
-    val isStalled: Boolean = false
+    val isStalled: Boolean = false,
+    val errorMessage: String? = null
 )
 
 object TorrentCardActionHandler {
@@ -86,30 +88,41 @@ object TorrentCardActionHandler {
         releasePeers: Int = 0,
         download: TorrentDownload?,
         activeBuffer: TorrentBufferState?,
-        mediaController: MediaController?
+        mediaController: MediaController?,
+        failureReason: String? = null
     ): TorrentCardVisualState {
         val isBufferActive = activeBuffer != null &&
             releaseHash.isNotBlank() &&
             activeBuffer.infoHash.equals(releaseHash, ignoreCase = true)
 
+        val isCheckingBuffer = isBufferActive && activeBuffer.state == TorrentDownloadService.STATE_CHECKING
+        val isCheckingPersisted = !isBufferActive && download?.state == TorrentDownloadService.STATE_CHECKING
+        val isChecking = isCheckingBuffer || isCheckingPersisted
+
         val bufferProgress = if (isBufferActive) activeBuffer.readyProgress else 0f
-        val isCompleted = download?.state == TorrentDownloadService.STATE_COMPLETED ||
-            (download?.progressPercent ?: 0) >= 100 ||
-            (isBufferActive && (activeBuffer.state == TorrentDownloadService.STATE_COMPLETED || activeBuffer.totalProgress >= 1.0f))
+        val isCompleted = !isChecking && (
+            download?.state == TorrentDownloadService.STATE_COMPLETED ||
+                (download?.progressPercent ?: 0) >= 100 ||
+                (isBufferActive && (activeBuffer.state == TorrentDownloadService.STATE_COMPLETED || activeBuffer.totalProgress >= 1.0f))
+            )
 
         val effectiveState = when {
+            isChecking -> TorrentDownloadService.STATE_CHECKING
             isCompleted -> TorrentDownloadService.STATE_COMPLETED
             isBufferActive -> activeBuffer.state
             else -> download?.state
         }
         val isFailedDownload = effectiveState == TorrentDownloadService.STATE_FAILED
         val isPausedDownload = effectiveState == TorrentDownloadService.STATE_PAUSED
-        val isReady = isCompleted ||
-            effectiveState == TorrentDownloadService.STATE_READY ||
-            (!isPausedDownload && !isFailedDownload && bufferProgress >= 1.0f)
+        val isReady = !isChecking && (
+            isCompleted ||
+                effectiveState == TorrentDownloadService.STATE_READY ||
+                (!isPausedDownload && !isFailedDownload && bufferProgress >= 1.0f)
+            )
 
         val effectiveReadyProgress = when {
             isCompleted -> 1.0f
+            isChecking -> if (isBufferActive) activeBuffer.totalProgress.coerceIn(0f, 1f) else (download?.progressPercent?.coerceIn(0, 100) ?: 0) / 100f
             isBufferActive -> bufferProgress
             isReady -> 1.0f
             download != null -> (download.progressPercent.coerceIn(0, 100)) / 100f
@@ -124,7 +137,7 @@ object TorrentCardActionHandler {
         val isControllerIdleOrEnded = isControllerIdleOrEnded(isRawCurrentPlayerItem, isMediaPlaying, mediaController)
         val isCurrentPlayerItem = isRawCurrentPlayerItem && (isMediaPlaying || !isControllerIdleOrEnded)
 
-        val isDownloading = !isCompleted && !isPausedDownload && !isFailedDownload && (
+        val isDownloading = !isCompleted && !isPausedDownload && !isFailedDownload && !isChecking && (
             effectiveState == TorrentDownloadService.STATE_DOWNLOADING ||
                 effectiveState == TorrentDownloadService.STATE_BUFFERING ||
                 effectiveState == TorrentDownloadService.STATE_QUEUED ||
@@ -137,10 +150,14 @@ object TorrentCardActionHandler {
             0
         }
         val persistedPercent = download?.progressPercent?.coerceIn(0, 100) ?: 0
-        val progressPercent = if (isCompleted) 100 else maxOf(bufferPercent, persistedPercent)
+        val progressPercent = when {
+            isCompleted -> 100
+            isChecking -> if (isBufferActive) bufferPercent else persistedPercent
+            else -> maxOf(bufferPercent, persistedPercent)
+        }
 
         val action = when {
-            isReady || effectiveReadyProgress >= 1.0f -> {
+            !isChecking && (isReady || effectiveReadyProgress >= 1.0f) -> {
                 if (isMediaPlaying) TorrentCardAction.PAUSE_MEDIA else TorrentCardAction.PLAY_MEDIA
             }
             isCurrentlyDownloading -> TorrentCardAction.PAUSE_DOWNLOAD
@@ -148,30 +165,41 @@ object TorrentCardActionHandler {
             else -> TorrentCardAction.START_DOWNLOAD
         }
 
-        val seeds = if (isBufferActive && activeBuffer.numSeeds >= 0 &&
+        val seeds = if (isChecking) {
+            0
+        } else if (isBufferActive && activeBuffer.numSeeds >= 0 &&
             (activeBuffer.numSeeds > 0 || (download?.numSeeds ?: 0) == 0)
         ) {
             activeBuffer.numSeeds
         } else {
             download?.numSeeds ?: releaseSeeds
         }
-        val peers = if (isBufferActive && activeBuffer.numPeers >= 0 &&
+        val peers = if (isChecking) {
+            0
+        } else if (isBufferActive && activeBuffer.numPeers >= 0 &&
             (activeBuffer.numPeers > 0 || (download?.numPeers ?: 0) == 0)
         ) {
             activeBuffer.numPeers
         } else {
             download?.numPeers ?: releasePeers
         }
-        val speed = if (isBufferActive) activeBuffer.downloadSpeedBytes.coerceAtLeast(0L) else 0L
+        val speed = if (isBufferActive && !isChecking) activeBuffer.downloadSpeedBytes.coerceAtLeast(0L) else 0L
         val isStalled = isDownloading &&
+            !isChecking &&
             !isCompleted &&
             progressPercent < 100 &&
             seeds == 0 &&
             peers == 0 &&
             speed <= 0L
         val hasLocalState = download != null || isBufferActive || isCurrentPlayerItem
-        val isActive = isBufferActive || isCurrentlyDownloading || isCurrentPlayerItem
+        val isActive = isBufferActive || isCurrentlyDownloading || isChecking || isCurrentPlayerItem
         val canDelete = hasLocalState
+        val resolvedErrorMessage = if (isFailedDownload) {
+            failureReason?.takeIf { it.isNotBlank() }
+                ?: (if (isBufferActive) activeBuffer.errorMessage?.takeIf { it.isNotBlank() } else null)
+        } else {
+            null
+        }
 
         return TorrentCardVisualState(
             isActive = isActive,
@@ -189,9 +217,11 @@ object TorrentCardActionHandler {
             effectiveState = effectiveState,
             progressPercent = progressPercent,
             isDownloading = isDownloading,
+            isChecking = isChecking,
             isPausedDownload = isPausedDownload,
             isFailedDownload = isFailedDownload,
-            isStalled = isStalled
+            isStalled = isStalled,
+            errorMessage = resolvedErrorMessage
         )
     }
 
@@ -447,7 +477,7 @@ object TorrentCardActionHandler {
             mediaController = mediaController
         )
 
-        if (visualState.isDownloaded) {
+        if (visualState.isDownloaded || visualState.isChecking) {
             return false
         }
 
@@ -587,6 +617,10 @@ object TorrentCardActionHandler {
                 }
                 else -> false
             }
+        }
+
+        if (visualState.isChecking) {
+            return false
         }
 
         if (visualState.isCurrentPlayerItem && visualState.isPlaying) {
@@ -734,6 +768,10 @@ object TorrentCardActionHandler {
             activeBuffer = activeBuffer,
             mediaController = mediaController
         )
+
+        if (visualState.isChecking) {
+            return false
+        }
 
         return when (visualState.action) {
             TorrentCardAction.PAUSE_DOWNLOAD -> {

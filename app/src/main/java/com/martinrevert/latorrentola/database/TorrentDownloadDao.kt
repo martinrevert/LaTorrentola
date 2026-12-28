@@ -16,7 +16,7 @@ interface TorrentDownloadDao {
     fun observeAll(): Flow<List<TorrentDownload>>
 
     /** Returns jobs that need to be resumed after process recreation. */
-    @Query("SELECT * FROM torrent_downloads WHERE state IN ('QUEUED', 'DOWNLOADING', 'BUFFERING', 'READY')")
+    @Query("SELECT * FROM torrent_downloads WHERE state IN ('QUEUED', 'CHECKING', 'DOWNLOADING', 'BUFFERING', 'READY')")
     suspend fun getRecoverable(): List<TorrentDownload>
 
     /** Returns a job by its stable info hash. */

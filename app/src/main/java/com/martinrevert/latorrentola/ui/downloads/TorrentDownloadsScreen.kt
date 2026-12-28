@@ -119,6 +119,7 @@ fun TorrentDownloadsScreen(
 ) {
     val downloads by viewModel.downloads.collectAsStateWithLifecycle()
     val activeBuffer by TorrentDownloadService.activeBufferState.collectAsStateWithLifecycle()
+    val failureReasons by TorrentDownloadService.failureReasons.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val effectiveThemeMode = remember(context, themeMode) {
         themeMode ?: PreferenceManager(context).getTheme()
@@ -510,6 +511,7 @@ fun TorrentDownloadsScreen(
                         TorrentDownloadItem(
                             download = download,
                             activeBuffer = activeBuffer,
+                            failureReason = failureReasons[download.infoHash.lowercase()],
                             isTv = isTv,
                             isActive = isActive,
                             isPlaying = isMediaPlaying,
@@ -657,6 +659,7 @@ private fun TorrentDownloadItem(
     download: TorrentDownload,
     isTv: Boolean,
     activeBuffer: TorrentBufferState? = null,
+    failureReason: String? = null,
     isActive: Boolean = false,
     isPlaying: Boolean = false,
     isCasting: Boolean = false,
@@ -671,13 +674,14 @@ private fun TorrentDownloadItem(
     initialChildFocused: Boolean = false
 ) {
     val effectiveState = resolveEffectiveDownloadState(download, activeBuffer)
-    val completed = effectiveState == TorrentDownloadService.STATE_COMPLETED
-    val playable = completed || effectiveState == TorrentDownloadService.STATE_READY
+    val isChecking = effectiveState == TorrentDownloadService.STATE_CHECKING
+    val completed = !isChecking && effectiveState == TorrentDownloadService.STATE_COMPLETED
+    val playable = !isChecking && (completed || effectiveState == TorrentDownloadService.STATE_READY)
     val pausedOrFailed = effectiveState == TorrentDownloadService.STATE_PAUSED ||
         effectiveState == TorrentDownloadService.STATE_FAILED
-    val isDownloading = !completed && !pausedOrFailed
+    val isDownloading = !completed && !pausedOrFailed && !isChecking
 
-    val statusSnapshot = remember(download, activeBuffer, isActive, isPlaying, isCasting, activeRouteName) {
+    val statusSnapshot = remember(download, activeBuffer, failureReason, isActive, isPlaying, isCasting, activeRouteName) {
         TorrentCardStatusResolver.resolve(
             download = download,
             activeBuffer = activeBuffer,
@@ -685,7 +689,8 @@ private fun TorrentDownloadItem(
             isCurrentPlayerItem = isActive,
             isPlaying = isPlaying,
             isCasting = isCasting,
-            activeRouteName = activeRouteName
+            activeRouteName = activeRouteName,
+            failureReason = failureReason
         ) ?: TorrentCardStatusSnapshot(
             playerKind = TorrentPlayerStatusKind.IDLE,
             transferKind = TorrentTransferStatusKind.DOWNLOADING,
@@ -750,6 +755,7 @@ private fun TorrentDownloadItem(
                 isPlayPending = isPlayPending,
                 isDownloadPending = isPauseResumePending,
                 isDeletePending = isDeletePending,
+                isChecking = isChecking,
                 onPlayClick = {
                     if (isActive) {
                         if ((isTv && shouldOpenFullscreenOnTvPlay(isTv = true, isActive = true, isPlaying = isPlaying)) ||
@@ -984,10 +990,15 @@ internal fun resolveEffectiveDownloadState(
     val isBufferActive = activeBuffer != null &&
         download.infoHash.isNotBlank() &&
         activeBuffer.infoHash.equals(download.infoHash, ignoreCase = true)
-    val completed = download.state == TorrentDownloadService.STATE_COMPLETED ||
-        download.progressPercent >= 100 ||
-        (isBufferActive && (activeBuffer.state == TorrentDownloadService.STATE_COMPLETED || activeBuffer.totalProgress >= 1.0f))
+    val isChecking = (isBufferActive && activeBuffer.state == TorrentDownloadService.STATE_CHECKING) ||
+        (!isBufferActive && download.state == TorrentDownloadService.STATE_CHECKING)
+    val completed = !isChecking && (
+        download.state == TorrentDownloadService.STATE_COMPLETED ||
+            download.progressPercent >= 100 ||
+            (isBufferActive && (activeBuffer.state == TorrentDownloadService.STATE_COMPLETED || activeBuffer.totalProgress >= 1.0f))
+        )
     return when {
+        isChecking -> TorrentDownloadService.STATE_CHECKING
         completed -> TorrentDownloadService.STATE_COMPLETED
         isBufferActive -> activeBuffer.state
         else -> download.state

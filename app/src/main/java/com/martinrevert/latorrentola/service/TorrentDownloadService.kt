@@ -64,6 +64,7 @@ import com.martinrevert.latorrentola.utils.isTvDevice
 import org.libtorrent4j.AlertListener
 import org.libtorrent4j.alerts.Alert
 import org.libtorrent4j.alerts.PieceFinishedAlert
+import org.libtorrent4j.alerts.TorrentErrorAlert
 import org.libtorrent4j.alerts.TorrentFinishedAlert
 
 /** Real-time buffer and download state emitted to in-app visual progress indicators. */
@@ -75,7 +76,8 @@ data class TorrentBufferState(
     val totalProgress: Float,
     val downloadSpeedBytes: Long,
     val numSeeds: Int,
-    val numPeers: Int
+    val numPeers: Int,
+    val errorMessage: String? = null
 )
 
 /**
@@ -425,11 +427,51 @@ class TorrentDownloadService : Service() {
                     pendingAsyncCommands.incrementAndGet()
                     serviceScope.launch(Dispatchers.IO) {
                         try {
+                            clearFailureReason(requestedHash)
+                            _deletingHashes.remove(requestedHash)
+                            deletedActiveHashes.remove(requestedHash)
                             val stored = torrentDownloadDao.get(requestedHash) ?: return@launch
                             val effectiveCast = castWhenReadyOverride ?: stored.castWhenReady
+                            if (requestedHash == activeInfoHash && pausedInfoHash != requestedHash) {
+                                if (autoOpenPlayer) {
+                                    openWhenReadyHashes.add(requestedHash)
+                                } else {
+                                    openWhenReadyHashes.remove(requestedHash)
+                                }
+                                activeRequest?.castWhenReady = effectiveCast
+                                synchronized(sessionLock) {
+                                    sessionManager
+                                        ?.find(Sha1Hash.parseHex(requestedHash))
+                                        ?.takeIf { it.isValid }
+                                        ?.resume()
+                                }
+                                return@launch
+                            }
                             preemptActiveTransfersAndPlayback(requestedHash, stored.title)
                             if (autoOpenPlayer && (stored.state == STATE_READY || stored.state == STATE_COMPLETED)) {
                                 openReadyPlayer(requestedHash, effectiveCast)
+                                return@launch
+                            }
+                            if (stored.state != STATE_COMPLETED &&
+                                !TorrentLaunchHelper.hasEnoughStorage(this@TorrentDownloadService)
+                            ) {
+                                val reason = getString(R.string.torrent_error_storage_full)
+                                recordFailureReason(requestedHash, reason)
+                                openWhenReadyHashes.remove(requestedHash)
+                                updateDownloadState(requestedHash, STATE_FAILED)
+                                updateBufferState(
+                                    TorrentBufferState(
+                                        infoHash = requestedHash,
+                                        title = stored.title,
+                                        state = STATE_FAILED,
+                                        readyProgress = 0f,
+                                        totalProgress = (stored.progressPercent.coerceIn(0, 100)) / 100f,
+                                        downloadSpeedBytes = 0L,
+                                        numSeeds = 0,
+                                        numPeers = 0,
+                                        errorMessage = reason
+                                    )
+                                )
                                 return@launch
                             }
                             if (autoOpenPlayer) {
@@ -437,12 +479,26 @@ class TorrentDownloadService : Service() {
                             } else {
                                 openWhenReadyHashes.remove(requestedHash)
                             }
+                            val hasPartialFileOnDisk = stored.mediaPath?.let(::File)?.let { it.isFile && it.length() > 0L } == true
+                            val initialResumeState = if (hasPartialFileOnDisk) STATE_CHECKING else STATE_QUEUED
                             val resumed = stored.copy(
-                                state = STATE_QUEUED,
+                                state = initialResumeState,
                                 castWhenReady = effectiveCast,
                                 updatedAtMillis = System.currentTimeMillis()
                             )
                             torrentDownloadDao.upsert(resumed)
+                            updateBufferState(
+                                TorrentBufferState(
+                                    infoHash = requestedHash,
+                                    title = resumed.title,
+                                    state = initialResumeState,
+                                    readyProgress = 0.05f,
+                                    totalProgress = (resumed.progressPercent.coerceIn(0, 100)) / 100f,
+                                    downloadSpeedBytes = 0L,
+                                    numSeeds = 0,
+                                    numPeers = 0
+                                )
+                            )
                             val (resumePos, dur) = resolveResumeProgress(resumed)
                             synchronized(queueLock) {
                                 if (downloadQueue.none { it.infoHash == requestedHash }) {
@@ -512,8 +568,9 @@ class TorrentDownloadService : Service() {
         if (intent?.action == ACTION_DELETE) {
             val requestedHash = intent.getStringExtra(EXTRA_INFO_HASH).orEmpty().trim().lowercase(Locale.ROOT)
             if (requestedHash.isNotBlank()) {
+                _deletingHashes.add(requestedHash)
                 pendingAsyncCommands.incrementAndGet()
-                serviceScope.launch {
+                serviceScope.launch(Dispatchers.IO) {
                     var wasActive = false
                     try {
                         wasActive = synchronized(queueLock) {
@@ -526,6 +583,7 @@ class TorrentDownloadService : Service() {
                                 false
                             }
                         }
+                        clearFailureReason(requestedHash)
                         if (_activeBufferState.value?.infoHash.equals(requestedHash, ignoreCase = true)) {
                             _activeBufferState.value = null
                         }
@@ -540,6 +598,10 @@ class TorrentDownloadService : Service() {
                         readyPlayerIntents.remove(requestedHash)
                         openWhenReadyHashes.remove(requestedHash)
                         clearPendingReadyStreamIntentForHash(requestedHash)
+                        // Delete Room row immediately before acquiring sessionLock so UI removes the card
+                        // on the first tap even while libtorrent is busy hashing in CHECKING_FILES.
+                        // _deletingHashes / deletedActiveHashes prevent updateDownloadRecord from reviving it.
+                        torrentDownloadDao.delete(requestedHash)
                         if (wasActive) {
                             synchronized(sessionLock) {
                                 sessionManager?.let { manager ->
@@ -553,8 +615,12 @@ class TorrentDownloadService : Service() {
                             TorrentStorageResolver.findTorrentDirectory(this@TorrentDownloadService, requestedHash)?.deleteRecursively()
                             File(filesDir, "$TORRENT_DIRECTORY/$requestedHash").deleteRecursively()
                             torrentDownloadDao.delete(requestedHash)
+                            _deletingHashes.remove(requestedHash)
                         }
                     } finally {
+                        if (!wasActive) {
+                            _deletingHashes.remove(requestedHash)
+                        }
                         pendingAsyncCommands.decrementAndGet()
                         if (!wasActive && isActive) {
                             stopSelfIfIdle(startId)
@@ -589,6 +655,9 @@ class TorrentDownloadService : Service() {
         }
 
         val autoOpenPlayer = intent.getBooleanExtra(EXTRA_AUTO_OPEN_PLAYER, true)
+        clearFailureReason(infoHash)
+        _deletingHashes.remove(infoHash)
+        deletedActiveHashes.remove(infoHash)
         if (autoOpenPlayer) {
             openWhenReadyHashes.add(infoHash)
         } else {
@@ -733,6 +802,8 @@ class TorrentDownloadService : Service() {
             )
 
             if (!TorrentLaunchHelper.hasEnoughStorage(this@TorrentDownloadService)) {
+                val storageReason = getString(R.string.torrent_error_storage_full)
+                recordFailureReason(infoHash, storageReason)
                 openWhenReadyHashes.remove(infoHash)
                 torrentDownloadDao.upsert(
                     TorrentDownload(
@@ -761,7 +832,8 @@ class TorrentDownloadService : Service() {
                         totalProgress = 0f,
                         downloadSpeedBytes = 0L,
                         numSeeds = 0,
-                        numPeers = 0
+                        numPeers = 0,
+                        errorMessage = storageReason
                     )
                 )
                 return@launch
@@ -1166,6 +1238,8 @@ class TorrentDownloadService : Service() {
                 throw e
             } catch (e: IllegalArgumentException) {
                 AppLogger.e(TAG, "Invalid torrent download request", e)
+                val reason = e.message?.takeIf { it.isNotBlank() } ?: getString(R.string.torrent_error_generic)
+                recordFailureReason(request.infoHash, reason)
                 streamServers.remove(request.infoHash)?.stop()
                 _streamProgressSources.remove(request.infoHash.lowercase(Locale.ROOT))
                 readyPlayerIntents.remove(request.infoHash)
@@ -1181,11 +1255,14 @@ class TorrentDownloadService : Service() {
                         totalProgress = 0f,
                         downloadSpeedBytes = 0L,
                         numSeeds = 0,
-                        numPeers = 0
+                        numPeers = 0,
+                        errorMessage = reason
                     )
                 )
             } catch (e: IllegalStateException) {
                 AppLogger.e(TAG, "Torrent download could not be completed", e)
+                val reason = e.message?.takeIf { it.isNotBlank() } ?: getString(R.string.torrent_error_generic)
+                recordFailureReason(request.infoHash, reason)
                 streamServers.remove(request.infoHash)?.stop()
                 _streamProgressSources.remove(request.infoHash.lowercase(Locale.ROOT))
                 readyPlayerIntents.remove(request.infoHash)
@@ -1201,11 +1278,14 @@ class TorrentDownloadService : Service() {
                         totalProgress = 0f,
                         downloadSpeedBytes = 0L,
                         numSeeds = 0,
-                        numPeers = 0
+                        numPeers = 0,
+                        errorMessage = reason
                     )
                 )
             } catch (e: SecurityException) {
                 AppLogger.e(TAG, "Torrent download was blocked by the platform", e)
+                val reason = e.message?.takeIf { it.isNotBlank() } ?: getString(R.string.torrent_error_generic)
+                recordFailureReason(request.infoHash, reason)
                 streamServers.remove(request.infoHash)?.stop()
                 _streamProgressSources.remove(request.infoHash.lowercase(Locale.ROOT))
                 readyPlayerIntents.remove(request.infoHash)
@@ -1221,22 +1301,32 @@ class TorrentDownloadService : Service() {
                         totalProgress = 0f,
                         downloadSpeedBytes = 0L,
                         numSeeds = 0,
-                        numPeers = 0
+                        numPeers = 0,
+                        errorMessage = reason
                     )
                 )
             } finally {
                 stopSessionManager()
-                if (deletedActiveHashes.remove(request.infoHash)) {
+                val normalizedRequestHash = request.infoHash.trim().lowercase(Locale.ROOT)
+                synchronized(queueLock) {
+                    if (activeInfoHash == request.infoHash) {
+                        activeInfoHash = null
+                    }
+                    activeRequest = null
+                    pausedInfoHash = null
+                }
+                if (deletedActiveHashes.remove(request.infoHash) ||
+                    deletedActiveHashes.remove(normalizedRequestHash) ||
+                    normalizedRequestHash in _deletingHashes
+                ) {
                     TorrentStorageResolver.findTorrentDirectory(this@TorrentDownloadService, request.infoHash)?.deleteRecursively()
                     File(filesDir, "$TORRENT_DIRECTORY/${request.infoHash}").deleteRecursively()
                     torrentDownloadDao.delete(request.infoHash)
+                    _deletingHashes.remove(normalizedRequestHash)
                 }
                 if (_activeBufferState.value?.infoHash.equals(request.infoHash, ignoreCase = true)) {
                     updateBufferState(null)
                 }
-                activeInfoHash = null
-                activeRequest = null
-                pausedInfoHash = null
             }
         }
 
@@ -1285,6 +1375,7 @@ class TorrentDownloadService : Service() {
         val manager = SessionManager()
         var pieceTracker: VerifiedPieceTracker? = null
         var piecePlanner: StreamingPiecePlanner? = null
+        val torrentErrorMessage = AtomicReference<String?>(null)
 
         val alertListener = object : AlertListener {
             override fun types(): IntArray = intArrayOf(
@@ -1299,6 +1390,18 @@ class TorrentDownloadService : Service() {
                     }
                     is TorrentFinishedAlert -> {
                         pieceTracker?.setAllVerified()
+                    }
+                    is TorrentErrorAlert -> {
+                        val errMsg = try { alert.error()?.message } catch (_: Throwable) { null }
+                        val file = try { alert.filename() } catch (_: Throwable) { null }
+                        val detail = listOfNotNull(
+                            errMsg?.takeIf { it.isNotBlank() },
+                            file?.takeIf { it.isNotBlank() }
+                        ).joinToString(" · ")
+                        torrentErrorMessage.compareAndSet(
+                            null,
+                            detail.ifBlank { getString(R.string.torrent_error_io) }
+                        )
                     }
                     else -> {}
                 }
@@ -1349,10 +1452,15 @@ class TorrentDownloadService : Service() {
         val needsPriorityRebalance = AtomicBoolean(false)
         val lastPlayheadByte = AtomicLong(0L)
         val activeTailProbePieceStart = AtomicInteger(-1)
+        var wasCheckingFiles = false
+        var lastReannounceMs = System.currentTimeMillis()
 
         try {
             while (true) {
-                if (request.infoHash in deletedActiveHashes) return
+                if (request.infoHash in deletedActiveHashes || request.infoHash.lowercase(Locale.ROOT) in _deletingHashes) return
+                torrentErrorMessage.get()?.let { errorDetail ->
+                    throw IllegalStateException(errorDetail)
+                }
                 if (pausedInfoHash == infoHash) {
                     Log.i(TAG, "Transfer $infoHash is paused/preempted, exiting verification loop")
                     return
@@ -1490,15 +1598,131 @@ class TorrentDownloadService : Service() {
                 }
                 if (handle != null) {
                     val target = mediaTarget
-                    if (target != null && targetWasMissing) {
-                        updateDownloadRecord(request, STATE_BUFFERING, 0, target.file.absolutePath)
+
+                    // First query lightweight status to detect CHECKING_FILES / CHECKING_RESUME_DATA
+                    // and native torrent errors before issuing QUERY_PIECES or startup priorities.
+                    var status: TorrentStatus? = synchronized(sessionLock) {
+                        if (sessionManager === manager && handle.isValid) handle.status() else null
+                    }
+                    if (status == null) {
+                        delay(200L)
+                        continue
                     }
 
-                    // Periodic startup buffer sync + gentle deadline reinforcement (avoid resetting deadlines every 1s)
-                    // Reuse the single TorrentStatus fetched with QUERY_PIECES so we only make one synchronous
-                    // handle.status(...) JNI call per 200ms iteration during startup buffering.
-                    var status: TorrentStatus? = null
-                    if (!readyNotified && target != null) {
+                    val nativeError = try { status.errorCode() } catch (_: Throwable) { null }
+                    if (nativeError != null && nativeError.isError) {
+                        val reason = try { nativeError.message } catch (_: Throwable) { null }
+                            ?.takeIf { it.isNotBlank() }
+                            ?: getString(R.string.torrent_error_io)
+                        throw IllegalStateException(reason)
+                    }
+
+                    val nativeState = try { status.state() } catch (_: Throwable) { null }
+                    val isCheckingFiles = isCheckingTorrentState(nativeState)
+
+                    if (isCheckingFiles) {
+                        wasCheckingFiles = true
+                    } else if (wasCheckingFiles && target != null) {
+                        // Transitioned out of CHECKING_FILES -> DOWNLOADING/FINISHED:
+                        // 1) Sync full verified bitfield from disk into VerifiedPieceTracker.
+                        // 2) Re-apply file & startup priorities/deadlines on missing critical pieces.
+                        // 3) Explicitly unset AUTO_MANAGED, resume(), and force tracker + DHT reannounce
+                        //    so resumed partial transfers immediately discover peers/seeds at full speed.
+                        wasCheckingFiles = false
+                        val tracker = pieceTracker
+                        val planner = piecePlanner
+                        synchronized(sessionLock) {
+                            if (sessionManager === manager && handle.isValid) {
+                                val postCheckStatus = try {
+                                    handle.status(TorrentHandle.QUERY_PIECES)
+                                } catch (_: Throwable) {
+                                    null
+                                }
+                                if (postCheckStatus != null) {
+                                    status = postCheckStatus
+                                }
+                                val fullBitfield = try {
+                                    postCheckStatus?.pieces()
+                                } catch (_: Throwable) {
+                                    null
+                                }
+                                if (tracker != null && fullBitfield != null) {
+                                    for (p in target.firstPiece..target.lastPiece) {
+                                        if (!tracker.isPieceVerified(p) && fullBitfield.hasPiece(p)) {
+                                            tracker.markPieceVerified(p)
+                                        }
+                                    }
+                                }
+                                for (index in 0 until target.fileCount) {
+                                    try {
+                                        handle.filePriority(
+                                            index,
+                                            if (index == target.fileIndex) Priority.LOW else Priority.IGNORE
+                                        )
+                                    } catch (_: Throwable) {}
+                                }
+                                if (tracker != null && planner != null && !readyNotified) {
+                                    val startupBytes = planner.startupBufferBytes
+                                    val startupLookahead = (planner.startupPieceEnd - target.firstPiece).coerceAtLeast(0)
+                                    val initialPlan = planner.planForRange(
+                                        requestedStart = 0L,
+                                        requestedEnd = minOf(target.length - 1, startupBytes),
+                                        tracker = tracker,
+                                        lookaheadPieces = startupLookahead
+                                    )
+                                    for (p in initialPlan.piecesToPrioritize) {
+                                        val priority = initialPlan.piecePriorities[p] ?: Priority.TOP_PRIORITY
+                                        val deadline = initialPlan.deadlines[p] ?: StreamingPiecePlanner.IMMEDIATE_DEADLINE_MS
+                                        try { handle.piecePriority(p, priority) } catch (_: Throwable) {}
+                                        try { handle.setPieceDeadline(p, deadline) } catch (_: Throwable) {}
+                                    }
+                                    val isIndexedContainer = target.file.extension.equals("mkv", ignoreCase = true) ||
+                                        target.file.extension.equals("webm", ignoreCase = true) ||
+                                        target.file.extension.equals("mp4", ignoreCase = true)
+                                    if (isIndexedContainer) {
+                                        var tailRank = 0
+                                        for (p in planner.initialTailPieceStart..target.lastPiece) {
+                                            if (!tracker.isPieceVerified(p)) {
+                                                try { handle.piecePriority(p, Priority.TOP_PRIORITY) } catch (_: Throwable) {}
+                                                val deadline = minOf(StreamingPiecePlanner.IMMEDIATE_DEADLINE_MS + (tailRank * 75), 900)
+                                                try { handle.setPieceDeadline(p, deadline) } catch (_: Throwable) {}
+                                                tailRank++
+                                            }
+                                        }
+                                    }
+                                    val resumeP = planner.calculateResumePiece(request.resumePositionMs, request.durationMs)
+                                    if (resumeP > target.firstPiece) {
+                                        var resumeRank = 0
+                                        val resumeEnd = minOf(resumeP + StreamingPiecePlanner.RESUME_CRITICAL_PIECES - 1, target.lastPiece)
+                                        for (p in resumeP..resumeEnd) {
+                                            if (!tracker.isPieceVerified(p)) {
+                                                try { handle.piecePriority(p, Priority.TOP_PRIORITY) } catch (_: Throwable) {}
+                                                val deadline = minOf(StreamingPiecePlanner.IMMEDIATE_DEADLINE_MS + (resumeRank * 50), 900)
+                                                try { handle.setPieceDeadline(p, deadline) } catch (_: Throwable) {}
+                                                resumeRank++
+                                            }
+                                        }
+                                    }
+                                    lastPriorityUpdateTime = System.currentTimeMillis()
+                                }
+                                try { handle.unsetFlags(TorrentFlags.AUTO_MANAGED) } catch (_: Throwable) {}
+                                try { handle.resume() } catch (_: Throwable) {}
+                                try { handle.forceReannounce() } catch (_: Throwable) {}
+                                try { handle.forceDHTAnnounce() } catch (_: Throwable) {}
+                                lastReannounceMs = System.currentTimeMillis()
+                                Log.i(TAG, "Finished checking local files for $infoHash; synced bitfield, resumed, and forced tracker/DHT reannounce")
+                            }
+                        }
+                    }
+
+                    if (target != null && targetWasMissing) {
+                        val initialTargetState = if (isCheckingFiles) STATE_CHECKING else STATE_BUFFERING
+                        val initialProgress = (status.progress() * 100).toInt().coerceIn(0, 100)
+                        updateDownloadRecord(request, initialTargetState, initialProgress, target.file.absolutePath)
+                    }
+
+                    // Periodic startup buffer sync + gentle deadline reinforcement (skipped while CHECKING_FILES)
+                    if (!isCheckingFiles && !readyNotified && target != null) {
                         val nowLoop = System.currentTimeMillis()
                         val shouldReapplyDeadlines = nowLoop - lastPriorityUpdateTime >= 5000L
                         val tracker = pieceTracker
@@ -1506,12 +1730,10 @@ class TorrentDownloadService : Service() {
                         if (tracker != null && planner != null) {
                             synchronized(sessionLock) {
                                 if (sessionManager === manager && handle.isValid) {
-                                    // Sync tracker from libtorrent ground-truth bitfield so missed/delayed alerts
-                                    // cannot stall startup readiness detection.
                                     status = try {
                                         handle.status(TorrentHandle.QUERY_PIECES)
                                     } catch (_: Throwable) {
-                                        null
+                                        status
                                     }
                                     val liveBitfield = try {
                                         status?.pieces()
@@ -1599,26 +1821,33 @@ class TorrentDownloadService : Service() {
                         }
                     }
 
-                    if (status == null) {
-                        status = synchronized(sessionLock) {
-                            if (sessionManager === manager && handle.isValid) handle.status() else null
-                        }
-                    }
-                    if (status == null) {
+                    val activeStatus = status ?: run {
                         delay(200L)
                         continue
                     }
-                    val progress = (status.progress() * 100).toInt().coerceIn(0, 100)
-                    val numSeeds = status.numSeeds()
-                    val numPeers = status.numPeers()
+                    val progress = (activeStatus.progress() * 100).toInt().coerceIn(0, 100)
+                    val numSeeds = if (isCheckingFiles) 0 else activeStatus.numSeeds()
+                    val numPeers = if (isCheckingFiles) 0 else activeStatus.numPeers()
                     val readyIntent = readyPlayerIntent
 
-                    val currentState = when {
-                        readyIntent != null -> STATE_READY
-                        mediaTarget == null -> STATE_DOWNLOADING
-                        else -> STATE_BUFFERING
-                    }
                     val now = System.currentTimeMillis()
+                    if (!isCheckingFiles && !readyNotified && numSeeds == 0 && numPeers == 0 &&
+                        now - lastReannounceMs >= 15_000L
+                    ) {
+                        lastReannounceMs = now
+                        synchronized(sessionLock) {
+                            if (sessionManager === manager && handle.isValid) {
+                                try { handle.forceReannounce() } catch (_: Throwable) {}
+                                try { handle.forceDHTAnnounce() } catch (_: Throwable) {}
+                            }
+                        }
+                    }
+
+                    val currentState = resolveTransferState(
+                        readyIntentPresent = readyIntent != null,
+                        isCheckingFiles = isCheckingFiles,
+                        hasMediaTarget = mediaTarget != null
+                    )
                     val shouldUpdateDb = currentState != lastReportedState ||
                         progress != lastReportedProgress ||
                         (now - lastDbUpdateTime >= 5000L)
@@ -1638,14 +1867,14 @@ class TorrentDownloadService : Service() {
                     }
 
                     val tracker = pieceTracker
-                    val totalProgress = status.progress().coerceIn(0f, 1f)
-                    val downloadSpeed = status.downloadRate().toLong()
+                    val totalProgress = activeStatus.progress().coerceIn(0f, 1f)
+                    val downloadSpeed = if (isCheckingFiles) 0L else activeStatus.downloadRate().toLong()
 
                     // Dynamic 3-tier post-startup priority control (STRICT_SEQUENTIAL -> HYBRID_PROTECTED -> FULL_RAREST_FIRST):
                     // Keeps SEQUENTIAL_DOWNLOAD enabled while building a safe bitrate-scaled contiguous runway
                     // ahead of the playhead (demoting skipped pieces behind the playhead to LOW), and only
                     // relaxes to rarest-first when both runway AND download-speed headroom over bitrate are healthy.
-                    if (readyNotified && target != null && tracker != null && !completed.get()) {
+                    if (!isCheckingFiles && readyNotified && target != null && tracker != null && !completed.get()) {
                         val nowAdaptive = System.currentTimeMillis()
                         if (nowAdaptive - lastAdaptiveModeCheckMs.get() >= 2000L) {
                             lastAdaptiveModeCheckMs.set(nowAdaptive)
@@ -1798,7 +2027,7 @@ class TorrentDownloadService : Service() {
 
                     val currentServer = streamServers[infoHash]
                     val serverNeedsRestart = readyNotified && (currentServer == null || !currentServer.isAlive() || !currentServer.isMediaFileAvailable())
-                    val isReady = (!readyNotified || serverNeedsRestart) && target != null && tracker != null && run {
+                    val isReady = !isCheckingFiles && (!readyNotified || serverNeedsRestart) && target != null && tracker != null && run {
                         val startupBytes = piecePlanner?.startupBufferBytes ?: StreamingPiecePlanner.calculateStartupBufferBytes(target.length)
                         val startupEnd = minOf(target.length - 1, startupBytes - 1)
                         val headVerified = tracker.isRangeVerified(0, startupEnd)
@@ -2086,7 +2315,7 @@ class TorrentDownloadService : Service() {
                         }
                         readyNotified = true
                     }
-                    if (progress == 100 && status.totalWanted() > 0L && status.totalWantedDone() >= status.totalWanted()) {
+                    if (!isCheckingFiles && progress == 100 && activeStatus.totalWanted() > 0L && activeStatus.totalWantedDone() >= activeStatus.totalWanted()) {
                         val playableFile = target?.file
                             ?: findLargestVideoFile(downloadDirectory)
                             ?: throw IllegalStateException("The completed torrent contains no supported video file")
@@ -2137,7 +2366,10 @@ class TorrentDownloadService : Service() {
                 val step = 100L
                 var elapsed = 0L
                 while (elapsed < pollDelay) {
-                    if (pausedInfoHash == infoHash || request.infoHash in deletedActiveHashes) {
+                    if (pausedInfoHash == infoHash ||
+                        request.infoHash in deletedActiveHashes ||
+                        request.infoHash.lowercase(Locale.ROOT) in _deletingHashes
+                    ) {
                         return
                     }
                     delay(step)
@@ -2303,6 +2535,13 @@ class TorrentDownloadService : Service() {
         numSeeds: Int = 0,
         numPeers: Int = 0
     ) {
+        val normalizedHash = request.infoHash.trim().lowercase(Locale.ROOT)
+        if (request.infoHash in deletedActiveHashes ||
+            normalizedHash in deletedActiveHashes ||
+            normalizedHash in _deletingHashes
+        ) {
+            return
+        }
         val existing = torrentDownloadDao.get(request.infoHash)
         val sId = if (request.seriesId > 0) request.seriesId else existing?.seriesId
         val sNum = if (request.seasonNumber > 0) request.seasonNumber else existing?.seasonNumber
@@ -2341,6 +2580,13 @@ class TorrentDownloadService : Service() {
      * @param state New transfer state.
      */
     private suspend fun updateDownloadState(infoHash: String, state: String) {
+        val normalizedHash = infoHash.trim().lowercase(Locale.ROOT)
+        if (infoHash in deletedActiveHashes ||
+            normalizedHash in deletedActiveHashes ||
+            normalizedHash in _deletingHashes
+        ) {
+            return
+        }
         torrentDownloadDao.get(infoHash)?.let { download ->
             if (state == STATE_PAUSED &&
                 (download.state == STATE_COMPLETED || download.state == STATE_FAILED)
@@ -2526,6 +2772,8 @@ class TorrentDownloadService : Service() {
         const val TAG = "TorrentDownloadService"
         /** Locally queued transfer state. */
         const val STATE_QUEUED = "QUEUED"
+        /** Libtorrent is verifying existing partial files on disk before resuming download. */
+        const val STATE_CHECKING = "CHECKING"
         /** Active transfer state. */
         const val STATE_DOWNLOADING = "DOWNLOADING"
         /** Torrent metadata is available and the video buffer is being acquired. */
@@ -2554,6 +2802,40 @@ class TorrentDownloadService : Service() {
         private val _streamServers = ConcurrentHashMap<String, VerifiedTorrentHttpServer>()
         private val _streamProgressSources = ConcurrentHashMap<String, ActiveTorrentStreamSource>()
         private val _openWhenReadyHashes = ConcurrentHashMap.newKeySet<String>()
+        private val _deletingHashes = ConcurrentHashMap.newKeySet<String>()
+        private val _failureReasons = MutableStateFlow<Map<String, String>>(emptyMap())
+        val failureReasons: StateFlow<Map<String, String>> = _failureReasons.asStateFlow()
+
+        internal fun recordFailureReason(infoHash: String, reason: String) {
+            val normalized = infoHash.trim().lowercase(Locale.ROOT)
+            if (normalized.isBlank() || reason.isBlank()) return
+            _failureReasons.getAndUpdate { it + (normalized to reason) }
+        }
+
+        internal fun clearFailureReason(infoHash: String) {
+            val normalized = infoHash.trim().lowercase(Locale.ROOT)
+            if (normalized.isBlank()) return
+            _failureReasons.getAndUpdate { if (normalized in it) it - normalized else it }
+        }
+
+        internal fun isCheckingTorrentState(state: TorrentStatus.State?): Boolean =
+            isCheckingTorrentStateName(state?.name)
+
+        @VisibleForTesting
+        internal fun isCheckingTorrentStateName(stateName: String?): Boolean =
+            stateName == "CHECKING_FILES" || stateName == "CHECKING_RESUME_DATA"
+
+        @VisibleForTesting
+        internal fun resolveTransferState(
+            readyIntentPresent: Boolean,
+            isCheckingFiles: Boolean,
+            hasMediaTarget: Boolean
+        ): String = when {
+            isCheckingFiles -> STATE_CHECKING
+            readyIntentPresent -> STATE_READY
+            !hasMediaTarget -> STATE_DOWNLOADING
+            else -> STATE_BUFFERING
+        }
         @Volatile
         private var _sessionManager: SessionManager? = null
         private val _sessionLock = Any()
@@ -2687,13 +2969,21 @@ class TorrentDownloadService : Service() {
             _openWhenReadyHashes.contains(infoHash.trim().lowercase(Locale.ROOT))
 
         @VisibleForTesting
+        internal fun isDeletingHashForTesting(infoHash: String): Boolean =
+            infoHash.trim().lowercase(Locale.ROOT) in _deletingHashes
+
+        @VisibleForTesting
         internal fun clearTestStreamTracking() {
             _streamProgressSources.clear()
-            _streamServers.values.forEach { runCatching { it.stop() } }
+            _streamServers.values.forEach {
+                try { it.stop() } catch (_: Throwable) {}
+            }
             _streamServers.clear()
             _readyPlayerIntents.clear()
             _openWhenReadyHashes.clear()
             _pendingReadyStreamIntent.value = null
+            _deletingHashes.clear()
+            _failureReasons.value = emptyMap()
         }
 
         private val _readyStreamEvents = MutableSharedFlow<Intent>(replay = 0, extraBufferCapacity = 10)
@@ -2890,43 +3180,53 @@ class TorrentDownloadService : Service() {
         ) = withContext(Dispatchers.IO) {
             if (infoHash.isBlank()) return@withContext
             val normalizedHash = infoHash.lowercase(Locale.ROOT)
-            _readyPlayerIntents.remove(infoHash)
-            _readyPlayerIntents.remove(normalizedHash)
-            _openWhenReadyHashes.remove(infoHash)
-            _openWhenReadyHashes.remove(normalizedHash)
-            clearPendingReadyStreamIntentForHash(infoHash)
-            removeAndStopStreamServer(infoHash)
-            _streamProgressSources.remove(normalizedHash)
-
+            _deletingHashes.add(normalizedHash)
+            clearFailureReason(normalizedHash)
+            var deleteDispatchedToService = false
             try {
-                PlaybackService.stopPlayback(context, exceptInfoHash = null)
-            } catch (_: Exception) {}
+                _readyPlayerIntents.remove(infoHash)
+                _readyPlayerIntents.remove(normalizedHash)
+                _openWhenReadyHashes.remove(infoHash)
+                _openWhenReadyHashes.remove(normalizedHash)
+                clearPendingReadyStreamIntentForHash(infoHash)
+                removeAndStopStreamServer(infoHash)
+                _streamProgressSources.remove(normalizedHash)
 
-            synchronized(_sessionLock) {
-                _sessionManager?.let { manager ->
-                    try {
-                        manager.find(Sha1Hash.parseHex(infoHash))?.let(manager::remove)
-                    } catch (_: Exception) {}
+                try {
+                    PlaybackService.stopPlayback(context, exceptInfoHash = null)
+                } catch (_: Exception) {}
+
+                synchronized(_sessionLock) {
+                    _sessionManager?.let { manager ->
+                        try {
+                            manager.find(Sha1Hash.parseHex(infoHash))?.let(manager::remove)
+                        } catch (_: Exception) {}
+                    }
+                }
+
+                val deleteIntent = Intent(context, TorrentDownloadService::class.java).apply {
+                    action = ACTION_DELETE
+                    putExtra(EXTRA_INFO_HASH, infoHash)
+                }
+                try {
+                    context.startService(deleteIntent)
+                    deleteDispatchedToService = true
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to start TorrentDownloadService for deletion: ${e.message}")
+                }
+
+                val stored = try { dao.get(infoHash) } catch (_: Exception) { null }
+                stored?.mediaPath?.let(::File)?.let { mediaFile ->
+                    try { mediaFile.delete() } catch (_: Exception) {}
+                }
+                try { TorrentStorageResolver.findTorrentDirectory(context, infoHash)?.deleteRecursively() } catch (_: Exception) {}
+                try { File(context.filesDir, "$TORRENT_DIRECTORY/$infoHash").deleteRecursively() } catch (_: Exception) {}
+                try { dao.delete(infoHash) } catch (_: Exception) {}
+            } finally {
+                if (!deleteDispatchedToService) {
+                    _deletingHashes.remove(normalizedHash)
                 }
             }
-
-            val deleteIntent = Intent(context, TorrentDownloadService::class.java).apply {
-                action = ACTION_DELETE
-                putExtra(EXTRA_INFO_HASH, infoHash)
-            }
-            try {
-                context.startService(deleteIntent)
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed to start TorrentDownloadService for deletion: ${e.message}")
-            }
-
-            val stored = try { dao.get(infoHash) } catch (_: Exception) { null }
-            stored?.mediaPath?.let(::File)?.let { mediaFile ->
-                try { mediaFile.delete() } catch (_: Exception) {}
-            }
-            try { TorrentStorageResolver.findTorrentDirectory(context, infoHash)?.deleteRecursively() } catch (_: Exception) {}
-            try { File(context.filesDir, "$TORRENT_DIRECTORY/$infoHash").deleteRecursively() } catch (_: Exception) {}
-            try { dao.delete(infoHash) } catch (_: Exception) {}
         }
 
         /**

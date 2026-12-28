@@ -1594,4 +1594,93 @@ class TorrentCardActionHandlerTest {
             TorrentDownloadService.clearTestStreamTracking()
         }
     }
+
+    @Test
+    fun `resolveVisualState marks isChecking and blocks play and download actions while checking`() {
+        val context = mockk<Context>(relaxed = true)
+        val hash = "dddddddddddddddddddddddddddddddddddddddd"
+        val checkingDownload = createDownload(
+            infoHash = hash,
+            state = TorrentDownloadService.STATE_CHECKING,
+            progressPercent = 45
+        )
+        val visual = TorrentCardActionHandler.resolveVisualState(
+            releaseHash = hash,
+            download = checkingDownload,
+            activeBuffer = null,
+            mediaController = null
+        )
+
+        assertThat(visual.isChecking).isTrue()
+        assertThat(visual.isReady).isFalse()
+        assertThat(visual.isStalled).isFalse()
+        assertThat(visual.isDownloading).isFalse()
+        assertThat(visual.canDelete).isTrue()
+
+        val playStarted = TorrentCardActionHandler.performVideoPlayAction(
+            context = context,
+            releaseHash = hash,
+            releaseTitle = "Checking Movie",
+            releaseMagnetUri = "magnet:?xt=urn:btih:$hash",
+            releaseSizeBytes = 1000L,
+            download = checkingDownload,
+            activeBuffer = null,
+            mediaController = null,
+            torrentHandlingMode = TorrentHandlingMode.LOCAL_PLAYBACK
+        )
+        TorrentCardActionHandler.resetDebounceForTesting()
+        val downloadStarted = TorrentCardActionHandler.performTorrentDownloadAction(
+            context = context,
+            releaseHash = hash,
+            releaseTitle = "Checking Movie",
+            releaseMagnetUri = "magnet:?xt=urn:btih:$hash",
+            releaseSizeBytes = 1000L,
+            download = checkingDownload,
+            activeBuffer = null,
+            mediaController = null,
+            torrentHandlingMode = TorrentHandlingMode.LOCAL_PLAYBACK
+        )
+
+        assertThat(playStarted).isFalse()
+        assertThat(downloadStarted).isFalse()
+        verify(exactly = 0) { context.startService(any()) }
+    }
+
+    @Test
+    fun `performCardClick and resolveVisualState block actions while STATE_CHECKING even at 100 percent`() {
+        val context = mockk<Context>(relaxed = true)
+        val hash = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        val checkingAt100 = createDownload(
+            infoHash = hash,
+            state = TorrentDownloadService.STATE_CHECKING,
+            progressPercent = 100
+        )
+
+        val visual = TorrentCardActionHandler.resolveVisualState(
+            releaseHash = hash,
+            download = checkingAt100,
+            activeBuffer = null,
+            mediaController = null
+        )
+        assertThat(visual.isChecking).isTrue()
+        assertThat(visual.isReady).isFalse()
+        assertThat(visual.action).isNotEqualTo(TorrentCardAction.PLAY_MEDIA)
+
+        val clicked = TorrentCardActionHandler.performCardClick(
+            context = context,
+            releaseHash = hash,
+            releaseTitle = "Checking 100 Movie",
+            releaseMagnetUri = "magnet:?xt=urn:btih:$hash",
+            releaseSizeBytes = 1000L,
+            download = checkingAt100,
+            activeBuffer = null,
+            mediaController = null,
+            isTv = false,
+            torrentHandlingMode = TorrentHandlingMode.LOCAL_PLAYBACK
+        )
+
+        assertThat(clicked).isFalse()
+        verify(exactly = 0) { context.startService(any()) }
+        verify(exactly = 0) { context.startActivity(any()) }
+    }
 }

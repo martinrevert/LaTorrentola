@@ -427,10 +427,13 @@ fun MovieTorrentShimmerCard(
             mediaController = mediaController
         )
     }
+    val failureReasons by TorrentDownloadService.failureReasons.collectAsStateWithLifecycle()
+    val failureReason = failureReasons[torrentHash.lowercase()]
 
     val statusSnapshot = remember(
         download,
         activeBuffer,
+        failureReason,
         torrentHash,
         visualState.isCurrentPlayerItem,
         visualState.isPlaying,
@@ -444,7 +447,8 @@ fun MovieTorrentShimmerCard(
             isCurrentPlayerItem = visualState.isCurrentPlayerItem,
             isPlaying = visualState.isPlaying,
             isCasting = isCasting,
-            activeRouteName = activeRouteName
+            activeRouteName = activeRouteName,
+            failureReason = failureReason
         )
     }
 
@@ -538,6 +542,7 @@ fun MovieTorrentShimmerCard(
                 isDownloading = visualState.isDownloading,
                 isPausedOrFailed = visualState.isPausedDownload || visualState.isFailedDownload,
                 canDelete = visualState.canDelete || (isDownloaded && (onDeleteClick != null || onLongClick != null)),
+                isChecking = visualState.isChecking,
                 onPlayClick = onPlayClick ?: onClick,
                 onDownloadClick = onDownloadClick ?: onClick,
                 onDeleteClick = onDeleteClick ?: onLongClick,
@@ -600,10 +605,13 @@ fun EpisodeTorrentShimmerCard(
             mediaController = mediaController
         )
     }
+    val failureReasons by TorrentDownloadService.failureReasons.collectAsStateWithLifecycle()
+    val failureReason = failureReasons[torrentHash.lowercase()]
 
     val statusSnapshot = remember(
         download,
         activeBuffer,
+        failureReason,
         torrentHash,
         visualState.isCurrentPlayerItem,
         visualState.isPlaying,
@@ -617,7 +625,8 @@ fun EpisodeTorrentShimmerCard(
             isCurrentPlayerItem = visualState.isCurrentPlayerItem,
             isPlaying = visualState.isPlaying,
             isCasting = isCasting,
-            activeRouteName = activeRouteName
+            activeRouteName = activeRouteName,
+            failureReason = failureReason
         )
     }
 
@@ -685,6 +694,7 @@ fun EpisodeTorrentShimmerCard(
                 isDownloading = visualState.isDownloading,
                 isPausedOrFailed = visualState.isPausedDownload || visualState.isFailedDownload,
                 canDelete = visualState.canDelete || (isDownloaded && (onDeleteClick != null || onLongClick != null)),
+                isChecking = visualState.isChecking,
                 onPlayClick = onPlayClick ?: onClick,
                 onDownloadClick = onDownloadClick ?: onClick,
                 onDeleteClick = onDeleteClick ?: onLongClick,
@@ -748,10 +758,13 @@ fun TorrentReleaseShimmerCard(
             mediaController = mediaController
         )
     }
+    val failureReasons by TorrentDownloadService.failureReasons.collectAsStateWithLifecycle()
+    val failureReason = failureReasons[torrentHash.lowercase()]
 
     val statusSnapshot = remember(
         download,
         activeBuffer,
+        failureReason,
         torrentHash,
         visualState.isCurrentPlayerItem,
         visualState.isPlaying,
@@ -765,7 +778,8 @@ fun TorrentReleaseShimmerCard(
             isCurrentPlayerItem = visualState.isCurrentPlayerItem,
             isPlaying = visualState.isPlaying,
             isCasting = isCasting,
-            activeRouteName = activeRouteName
+            activeRouteName = activeRouteName,
+            failureReason = failureReason
         )
     }
 
@@ -973,6 +987,7 @@ internal fun TorrentReleaseShimmerCardContent(
                 isDownloading = visualState.isDownloading,
                 isPausedOrFailed = visualState.isPausedDownload || visualState.isFailedDownload,
                 canDelete = visualState.canDelete,
+                isChecking = visualState.isChecking,
                 onPlayClick = onPlayClick,
                 onDownloadClick = onDownloadClick,
                 onDeleteClick = onDeleteClick,
@@ -1033,10 +1048,13 @@ fun NextEpisodeTorrentShimmerCard(
             mediaController = mediaController
         )
     }
+    val failureReasons by TorrentDownloadService.failureReasons.collectAsStateWithLifecycle()
+    val failureReason = failureReasons[torrentHash.lowercase()]
 
     val statusSnapshot = remember(
         download,
         activeBuffer,
+        failureReason,
         torrentHash,
         visualState.isCurrentPlayerItem,
         visualState.isPlaying,
@@ -1050,7 +1068,8 @@ fun NextEpisodeTorrentShimmerCard(
             isCurrentPlayerItem = visualState.isCurrentPlayerItem,
             isPlaying = visualState.isPlaying,
             isCasting = isCasting,
-            activeRouteName = activeRouteName
+            activeRouteName = activeRouteName,
+            failureReason = failureReason
         )
     }
 
@@ -1118,6 +1137,7 @@ fun NextEpisodeTorrentShimmerCard(
                 isDownloading = visualState.isDownloading,
                 isPausedOrFailed = visualState.isPausedDownload || visualState.isFailedDownload,
                 canDelete = visualState.canDelete,
+                isChecking = visualState.isChecking,
                 onPlayClick = onPlayClick ?: onClick,
                 onDownloadClick = onDownloadClick ?: onClick,
                 onDeleteClick = onDeleteClick ?: onLongClick,

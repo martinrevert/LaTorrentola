@@ -894,4 +894,82 @@ class TorrentDownloadServiceTest {
         assertThat(TorrentDownloadService.pendingReadyStreamIntent.value).isNull()
         assertThat(TorrentDownloadService.getReadyPlayerIntent(hash)).isNull()
     }
+
+    @Test
+    fun `isCheckingTorrentStateName recognizes CHECKING_FILES and CHECKING_RESUME_DATA`() {
+        assertThat(TorrentDownloadService.isCheckingTorrentStateName("CHECKING_FILES")).isTrue()
+        assertThat(TorrentDownloadService.isCheckingTorrentStateName("CHECKING_RESUME_DATA")).isTrue()
+        assertThat(TorrentDownloadService.isCheckingTorrentStateName("DOWNLOADING")).isFalse()
+        assertThat(TorrentDownloadService.isCheckingTorrentStateName("DOWNLOADING_METADATA")).isFalse()
+        assertThat(TorrentDownloadService.isCheckingTorrentStateName(null)).isFalse()
+    }
+
+    @Test
+    fun `resolveTransferState prioritizes STATE_CHECKING over STATE_READY and STATE_BUFFERING`() {
+        assertThat(
+            TorrentDownloadService.resolveTransferState(
+                readyIntentPresent = true,
+                isCheckingFiles = true,
+                hasMediaTarget = true
+            )
+        ).isEqualTo(TorrentDownloadService.STATE_CHECKING)
+        assertThat(
+            TorrentDownloadService.resolveTransferState(
+                readyIntentPresent = true,
+                isCheckingFiles = false,
+                hasMediaTarget = true
+            )
+        ).isEqualTo(TorrentDownloadService.STATE_READY)
+        assertThat(
+            TorrentDownloadService.resolveTransferState(
+                readyIntentPresent = false,
+                isCheckingFiles = false,
+                hasMediaTarget = true
+            )
+        ).isEqualTo(TorrentDownloadService.STATE_BUFFERING)
+        assertThat(
+            TorrentDownloadService.resolveTransferState(
+                readyIntentPresent = false,
+                isCheckingFiles = false,
+                hasMediaTarget = false
+            )
+        ).isEqualTo(TorrentDownloadService.STATE_DOWNLOADING)
+    }
+
+    @Test
+    fun `recordFailureReason and clearFailureReason store and clear normalized failure messages`() {
+        val hash = "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"
+        TorrentDownloadService.recordFailureReason(hash, "Insufficient storage space")
+        assertThat(TorrentDownloadService.failureReasons.value[hash.lowercase()])
+            .isEqualTo("Insufficient storage space")
+
+        TorrentDownloadService.clearFailureReason(hash.lowercase())
+        assertThat(TorrentDownloadService.failureReasons.value).doesNotContainKey(hash.lowercase())
+    }
+
+    @Test
+    fun `deleteTorrentSynchronously preserves deleting guard when service start succeeds and releases on failure`() = runTest {
+        val hashOk = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        val hashFail = "ffffffffffffffffffffffffffffffffffffffff"
+        val dao = mockk<TorrentDownloadDao>(relaxed = true)
+        coEvery { dao.get(any()) } returns null
+
+        val okContext = mockk<Context>(relaxed = true) {
+            every { filesDir } returns tempFolder.root
+        }
+        TorrentDownloadService.deleteTorrentSynchronously(okContext, hashOk, dao)
+        assertThat(TorrentDownloadService.isDeletingHashForTesting(hashOk)).isTrue()
+
+        val failingContext = mockk<Context>(relaxed = true) {
+            every { filesDir } returns tempFolder.root
+            every { startService(any()) } throws IllegalStateException("Background start blocked")
+        }
+        TorrentDownloadService.deleteTorrentSynchronously(failingContext, hashFail, dao)
+        assertThat(TorrentDownloadService.isDeletingHashForTesting(hashFail)).isFalse()
+
+        TorrentDownloadService.recordFailureReason(hashOk, "Disk error")
+        TorrentDownloadService.clearTestStreamTracking()
+        assertThat(TorrentDownloadService.isDeletingHashForTesting(hashOk)).isFalse()
+        assertThat(TorrentDownloadService.failureReasons.value).isEmpty()
+    }
 }

@@ -275,4 +275,60 @@ class TorrentCardStatusResolverTest {
         assertThat(snapshot.transferKind).isEqualTo(TorrentTransferStatusKind.DOWNLOADING)
         assertThat(snapshot.playerKind).isEqualTo(TorrentPlayerStatusKind.IDLE)
     }
+
+    @Test
+    fun `resolve maps STATE_CHECKING to CHECKING kinds rather than STALLED`() {
+        val buffer = TorrentBufferState(
+            infoHash = "hash123",
+            title = "Inception",
+            state = TorrentDownloadService.STATE_CHECKING,
+            readyProgress = 0.05f,
+            totalProgress = 0.42f,
+            downloadSpeedBytes = 0L,
+            numSeeds = 0,
+            numPeers = 0
+        )
+
+        val snapshot = TorrentCardStatusResolver.resolve(
+            download = download(state = TorrentDownloadService.STATE_CHECKING, progressPercent = 42, numSeeds = 0, numPeers = 0),
+            activeBuffer = buffer,
+            releaseHash = "hash123",
+            isCurrentPlayerItem = false,
+            isPlaying = false,
+            isCasting = false
+        )
+
+        assertThat(snapshot).isNotNull()
+        assertThat(snapshot!!.playerKind).isEqualTo(TorrentPlayerStatusKind.CHECKING)
+        assertThat(snapshot.transferKind).isEqualTo(TorrentTransferStatusKind.CHECKING)
+        assertThat(snapshot.progressPercent).isEqualTo(42)
+        assertThat(snapshot.numSeeds).isEqualTo(0)
+        assertThat(snapshot.numPeers).isEqualTo(0)
+    }
+
+    @Test
+    fun `resolve attaches failureReason on STATE_FAILED and omits it on healthy states`() {
+        val failed = TorrentCardStatusResolver.resolve(
+            download = download(state = TorrentDownloadService.STATE_FAILED, progressPercent = 18),
+            activeBuffer = null,
+            releaseHash = "hash123",
+            isCurrentPlayerItem = false,
+            isPlaying = false,
+            isCasting = false,
+            failureReason = "Insufficient storage space"
+        )
+        val downloading = TorrentCardStatusResolver.resolve(
+            download = download(state = TorrentDownloadService.STATE_DOWNLOADING, progressPercent = 18, numSeeds = 5, numPeers = 2),
+            activeBuffer = null,
+            releaseHash = "hash123",
+            isCurrentPlayerItem = false,
+            isPlaying = false,
+            isCasting = false,
+            failureReason = "Insufficient storage space"
+        )
+
+        assertThat(failed!!.transferKind).isEqualTo(TorrentTransferStatusKind.FAILED)
+        assertThat(failed.errorMessage).isEqualTo("Insufficient storage space")
+        assertThat(downloading!!.errorMessage).isNull()
+    }
 }

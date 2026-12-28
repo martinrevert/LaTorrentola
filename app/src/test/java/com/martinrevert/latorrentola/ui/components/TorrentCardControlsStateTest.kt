@@ -4,11 +4,17 @@ import android.app.Application
 import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.compose.foundation.layout.Column
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
@@ -540,5 +546,71 @@ class TorrentCardControlsStateTest {
         assertThat(playIntent.action).isEqualTo(TorrentDownloadService.ACTION_DOWNLOAD)
         assertThat(playIntent.getBooleanExtra(TorrentDownloadService.EXTRA_AUTO_OPEN_PLAYER, false)).isTrue()
         assertThat(clickCount).isEqualTo(2)
+    }
+
+    @Test
+    fun actionButtons_disablePlayAndDownloadWhileChecking_butKeepDeleteEnabled() {
+        var playClicks = 0
+        var downloadClicks = 0
+        var deleteClicks = 0
+
+        composeTestRule.setContent {
+            TorrentActionButtonsRow(
+                isTv = false,
+                isExternalMode = false,
+                hasLocalState = true,
+                isCurrentPlayerItem = false,
+                isPlaying = false,
+                isCasting = false,
+                isPlayable = false,
+                isCompleted = false,
+                isDownloading = false,
+                isPausedOrFailed = false,
+                canDelete = true,
+                isChecking = true,
+                onPlayClick = { playClicks++ },
+                onDownloadClick = { downloadClicks++ },
+                onDeleteClick = { deleteClicks++ }
+            )
+        }
+
+        composeTestRule.onNodeWithContentDescription("Play video").assertIsNotEnabled().performClick()
+        composeTestRule.onNodeWithContentDescription("Delete torrent download").assertIsEnabled().performClick()
+        composeTestRule.waitForIdle()
+
+        assertThat(playClicks).isEqualTo(0)
+        assertThat(downloadClicks).isEqualTo(0)
+        assertThat(deleteClicks).isEqualTo(1)
+    }
+
+    @Test
+    fun actionButtons_tvFocusRequesterTargetsDeleteWhileChecking() {
+        composeTestRule.setContent {
+            val focusRequester = remember { FocusRequester() }
+            LaunchedEffect(Unit) {
+                focusRequester.requestFocus()
+            }
+            TorrentActionButtonsRow(
+                isTv = true,
+                isExternalMode = false,
+                hasLocalState = true,
+                isCurrentPlayerItem = false,
+                isPlaying = false,
+                isCasting = false,
+                isPlayable = false,
+                isCompleted = false,
+                isDownloading = false,
+                isPausedOrFailed = false,
+                canDelete = true,
+                isChecking = true,
+                firstActionFocusRequester = focusRequester,
+                onPlayClick = {},
+                onDownloadClick = {},
+                onDeleteClick = {}
+            )
+        }
+
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithContentDescription("Delete torrent download").assertIsFocused()
     }
 }

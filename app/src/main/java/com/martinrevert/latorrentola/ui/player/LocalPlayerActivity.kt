@@ -6306,7 +6306,7 @@ fun RemoteCastCanvas(
         }
     }
 
-    val seekDelta = { deltaMs: Long ->
+    val seekDelta: (Long) -> Unit = { deltaMs ->
         val dur = duration.coerceAtLeast(0L)
         val newPos = (currentPosition + deltaMs).coerceIn(0L, if (dur > 0L) dur else Long.MAX_VALUE)
         currentPosition = newPos

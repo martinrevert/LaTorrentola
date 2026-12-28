@@ -12,6 +12,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.google.common.truth.Truth.assertThat
 import com.google.common.util.concurrent.Futures
 import com.martinrevert.latorrentola.model.torrent.TorrentDownload
+import com.martinrevert.latorrentola.service.TorrentBufferState
 import com.martinrevert.latorrentola.service.TorrentDownloadService
 import com.martinrevert.latorrentola.ui.player.LocalPlayerActivity
 import com.martinrevert.latorrentola.utils.MediaControllerHelper
@@ -177,5 +178,35 @@ class TorrentDownloadsScreenTest {
         assertThat(setItems.single().second).isEqualTo(45_000L)
         verify(exactly = 1) { controller.prepare() }
         verify(exactly = 1) { controller.play() }
+    }
+
+    @Test
+    fun resolveEffectiveDownloadState_prioritizesCheckingOverCompletedAt100Percent() {
+        val hash = "cccccccccccccccccccccccccccccccccccccccc"
+        val checkingDownloadAt100 = TorrentDownload(
+            infoHash = hash,
+            magnetUri = "magnet:?xt=urn:btih:$hash",
+            title = "Checking Movie",
+            state = TorrentDownloadService.STATE_CHECKING,
+            progressPercent = 100,
+            mediaPath = "/tmp/checking.mkv",
+            castWhenReady = false,
+            updatedAtMillis = 1_000L
+        )
+        val checkingBufferAt100 = TorrentBufferState(
+            infoHash = hash,
+            title = "Checking Movie",
+            state = TorrentDownloadService.STATE_CHECKING,
+            readyProgress = 0.05f,
+            totalProgress = 1.0f,
+            downloadSpeedBytes = 0L,
+            numSeeds = 0,
+            numPeers = 0
+        )
+
+        assertThat(resolveEffectiveDownloadState(checkingDownloadAt100, checkingBufferAt100))
+            .isEqualTo(TorrentDownloadService.STATE_CHECKING)
+        assertThat(resolveEffectiveDownloadState(checkingDownloadAt100, null))
+            .isEqualTo(TorrentDownloadService.STATE_CHECKING)
     }
 }
